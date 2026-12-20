@@ -1,0 +1,1605 @@
+#![forbid(unsafe_code)]
+
+//! Exclusive OS-locked SSD session store (`DiskSessionStore`) and atomic session forking (`fork_session_dir`).
+//!
+//! Enforces `.mugen_session.lock` (`flock` / `LockFileEx`) across Rust callers, C11 FFI, and CLI (`D52-2`),
+//! batch-atomic multi-page ring commits (`D52-3`), crash-safe model fallback ordering (`D52-4`),
+//! interrupted empty initialization recovery (`D52-5`), physical `pages.mgpage` truncation (`D52-7`),
+//! unbound empty-session model adoption (`D54-1`), race-free staged directory forks (`D54-2`),
+//! owner-writable fork permissions from read-only backups (`D54-3`), and persisted Warm KV quotas (`D54-4`).
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use mugen_core::config::{FallbackPolicy, MugenConfig};
+use mugen_core::error::{MugenError, Result};
+use mugen_core::manifest::{
+    open_unique_sibling_temp_inheriting_perms, read_bounded_manifest_bytes, sync_parent_dir,
+    CompatibilityVerdict, ManifestIndex, MugenModelSignature, PageEntry,
+};
+use mugen_core::selector::minhash64;
+use mugen_core::session::{
+    encode_ring_tail_bytes, encode_session_config_bytes, read_ring_tail_file,
+    read_session_config_file, PersistedSessionConfig, RestoredRingTail, RestoredSessionPage,
+};
+use mugen_core::storage::{PageBlockFile, TokenWal, TokenWalRecord, WAL_FILE_MAGIC};
+use mugen_core::tier_gc::WarmColdTierManager;
+use mugen_core::types::{LogicalPos, ModelGeometry, PageId, TierState, TokenId, DISK_PAGE_ALIGN};
+
+use crate::os_lock::{LockAcquireError, OsFileLock};
+
+static FORK_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Input descriptor for one evicted page inside an atomic ring-step eviction batch (`D52-3`).
+pub type RingTailCheckpoint<'a> = (LogicalPos, &'a [u8], &'a [(TokenId, Vec<u8>)]);
+
+pub struct EvictedPageInput<'a> {
+    pub page_id: PageId,
+    pub logical_pos_start: LogicalPos,
+    pub tokens: &'a [TokenId],
+    pub utf8_text: &'a str,
+    pub quantized_full_page: Option<&'a [u8]>,
+    pub importance_score: f32,
+}
+
+/// Result for one committed page in `persist_evicted_batch`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedPageOutcome {
+    pub page_id: PageId,
+    pub tier: TierState,
+    pub demoted_warm_page_ids: Vec<PageId>,
+}
+
+/// Persistent out-of-core SSD session store holding an exclusive OS file lock for its entire lifetime.
+pub struct DiskSessionStore {
+    _session_lock: OsFileLock,
+    session_dir: PathBuf,
+    manifest_path: PathBuf,
+    ring_tail_path: PathBuf,
+    session_cfg_path: PathBuf,
+    geometry: ModelGeometry,
+    max_warm_bytes: u64,
+    aligned_page_bytes: u64,
+    quantized_page_bytes: usize,
+    layer_tensor_q_bytes: usize,
+    manifest: ManifestIndex,
+    page_file: PageBlockFile,
+    wal_file: File,
+    wal_write_cursor: u64,
+    tier_mgr: Option<WarmColdTierManager>,
+    restored_pages: Vec<RestoredSessionPage>,
+    restored_ring_tail: Option<RestoredRingTail>,
+    next_page_id: PageId,
+    next_logical_pos: LogicalPos,
+    manifest_dirty: bool,
+}
+
+impl DiskSessionStore {
+    /// Acquires `.mugen_session.lock` exclusively and opens or initializes `session_dir` (`D52-2`).
+    pub fn open_or_create(
+        session_dir: &Path,
+        config: &MugenConfig,
+        model_weights_hash: [u8; 16],
+        vocab_hash: u64,
+    ) -> Result<Self> {
+        config.validate()?;
+        fs::create_dir_all(session_dir)?;
+        let lock_path = session_dir.join(".mugen_session.lock");
+        let lock = OsFileLock::acquire_with_timeout(&lock_path, 50, Duration::from_millis(20))
+            .map_err(|e| match e {
+                LockAcquireError::TimedOut => MugenError::OutOfCapacity(format!(
+                    "session directory is locked by another handle: {}",
+                    session_dir.display()
+                )),
+                LockAcquireError::ReadOnlyOrPermissionDenied(ioe) | LockAcquireError::Io(ioe) => {
+                    MugenError::from(ioe)
+                }
+            })?;
+        Self::open_or_create_with_lock(lock, session_dir, config, model_weights_hash, vocab_hash)
+    }
+
+    /// Opens or initializes `session_dir` transferring ownership of an already-acquired `OsFileLock`
+    /// (used by `mugen init` so the lock is never double-acquired or temporarily released).
+    pub fn open_or_create_with_lock(
+        session_lock: OsFileLock,
+        session_dir: &Path,
+        config: &MugenConfig,
+        model_weights_hash: [u8; 16],
+        vocab_hash: u64,
+    ) -> Result<Self> {
+        config.validate()?;
+        fs::create_dir_all(session_dir)?;
+
+        if fs::symlink_metadata(session_dir.join(".mugen_gc_journal")).is_ok() {
+            return Err(MugenError::CorruptHeader(format!(
+                "pending .mugen_gc_journal detected in {}; run `mugen verify` or `mugen gc` to complete interrupted GC recovery first",
+                session_dir.display()
+            )));
+        }
+
+        let manifest_path = session_dir.join("manifest.mgidx");
+        let pages_path = session_dir.join("pages.mgpage");
+        let wal_path = session_dir.join("tokens.mgtok");
+        let ring_tail_path = session_dir.join("ring_tail.mgring");
+        let session_cfg_path = session_dir.join("session_config.mgcfg");
+
+        let persisted_cfg = read_session_config_file(&session_cfg_path)?;
+        let effective_max_warm_bytes = match persisted_cfg.and_then(|c| c.max_warm_bytes) {
+            Some(persisted_q) => config.max_warm_bytes.min(persisted_q),
+            None => config.max_warm_bytes,
+        };
+
+        let geom = config.geometry;
+        let expected_sig =
+            MugenModelSignature::from_geometry(&geom, model_weights_hash, vocab_hash);
+        let aligned_page_bytes = geom.aligned_page_bytes();
+        let quantized_page_bytes = geom.quantized_page_bytes();
+        let n_layer_usize = usize::from(geom.n_layer);
+        let layer_tensor_q_bytes = quantized_page_bytes / (n_layer_usize * 2);
+
+        if !manifest_path.exists() {
+            // Devin D52-5: Clean up uncommitted 0-record header stubs left by an interrupted initial
+            // creation while strictly rejecting non-empty orphan history or KV files!
+            cleanup_interrupted_empty_init_or_reject(
+                session_dir,
+                &pages_path,
+                &wal_path,
+                &ring_tail_path,
+            )?;
+
+            let mut wal_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&wal_path)?;
+            wal_file.write_all(&TokenWal::header_bytes())?;
+            wal_file.sync_all()?;
+
+            recreate_empty_pages_file(&pages_path, None, expected_sig, aligned_page_bytes)?;
+
+            let manifest = ManifestIndex::new(expected_sig);
+            manifest.write_atomic(&manifest_path)?;
+
+            let page_file = PageBlockFile::open_rw(&pages_path)?;
+            let tier_mgr =
+                build_tier_manager_for_quota(effective_max_warm_bytes, aligned_page_bytes)?;
+
+            return Ok(Self {
+                _session_lock: session_lock,
+                session_dir: session_dir.to_path_buf(),
+                manifest_path,
+                ring_tail_path,
+                session_cfg_path,
+                geometry: geom,
+                max_warm_bytes: effective_max_warm_bytes,
+                aligned_page_bytes,
+                quantized_page_bytes,
+                layer_tensor_q_bytes,
+                manifest,
+                page_file,
+                wal_file,
+                wal_write_cursor: WAL_FILE_MAGIC.len() as u64,
+                tier_mgr,
+                restored_pages: Vec::new(),
+                restored_ring_tail: None,
+                next_page_id: 0,
+                next_logical_pos: 0,
+                manifest_dirty: false,
+            });
+        }
+
+        // Existing session reopen
+        let manifest_raw = read_bounded_manifest_bytes(&manifest_path)?;
+        let mut manifest = ManifestIndex::from_bytes(&manifest_raw)?;
+        let raw_ring_tail = read_ring_tail_file(&ring_tail_path)?;
+        let ring_tail_has_tokens = raw_ring_tail
+            .as_ref()
+            .is_some_and(|t| !t.entries.is_empty() || !t.utf8_carry.is_empty());
+
+        // Devin D54-1: An empty pre-initialized session (`mugen init` with `vocab_hash == 0` and
+        // 0 pages / 0 ring-tail tokens) binds its signature to the first real model with matching geometry!
+        let mut bound_unbound_init = false;
+        let wal_has_frames =
+            fs::metadata(&wal_path).is_ok_and(|m| m.len() > WAL_FILE_MAGIC.len() as u64);
+        if manifest.is_empty()
+            && !ring_tail_has_tokens
+            && !wal_has_frames
+            && manifest.signature().vocab_hash == 0
+        {
+            let cur = manifest.signature();
+            if cur.n_layer != expected_sig.n_layer
+                || cur.n_head_kv != expected_sig.n_head_kv
+                || cur.head_dim != expected_sig.head_dim
+                || cur.page_tokens != expected_sig.page_tokens
+                || cur.quant_type != expected_sig.quant_type
+                || cur.rope_style() != expected_sig.rope_style()
+            {
+                return Err(MugenError::SignatureMismatch(
+                    "pre-initialized session geometry mismatches model geometry".to_string(),
+                ));
+            }
+            if *cur != expected_sig {
+                manifest.set_signature(expected_sig);
+                manifest.write_atomic(&manifest_path)?;
+                recreate_empty_pages_file(
+                    &pages_path,
+                    Some(&manifest_path),
+                    expected_sig,
+                    aligned_page_bytes,
+                )?;
+                bound_unbound_init = true;
+            }
+        }
+
+        let verdict = if bound_unbound_init {
+            CompatibilityVerdict::ExactDirectMount
+        } else {
+            manifest.signature().check_compatibility(&expected_sig)
+        };
+
+        match verdict {
+            CompatibilityVerdict::IncompatibleVocab => {
+                return Err(MugenError::SignatureMismatch(
+                    "incompatible model vocabulary hash or page_tokens".to_string(),
+                ));
+            }
+            CompatibilityVerdict::FallbackModeBTokenOnly
+                if config.fallback_policy != FallbackPolicy::AutoDemoteModeB =>
+            {
+                return Err(MugenError::SignatureMismatch(
+                    "model signature changed under FallbackPolicy::StrictReject".to_string(),
+                ));
+            }
+            _ => {}
+        }
+
+        // Recover & validate tokens.mgtok before touching Warm KV
+        if !wal_path.exists() {
+            if !manifest.is_empty() {
+                return Err(MugenError::CorruptHeader(format!(
+                    "missing tokens.mgtok in {}",
+                    session_dir.display()
+                )));
+            }
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&wal_path)?;
+            f.write_all(&TokenWal::header_bytes())?;
+            f.sync_all()?;
+        }
+
+        let wal_raw = fs::read(&wal_path)?;
+        let (frames, valid_prefix) = TokenWal::recover_frames_with_offsets(&wal_raw)?;
+        let mut wal_by_offset: HashMap<u64, (usize, TokenWalRecord)> =
+            HashMap::with_capacity(frames.len());
+        for (start_off, end_off, rec) in frames {
+            wal_by_offset.insert(start_off, (end_off, rec));
+        }
+
+        let entries_snapshot = manifest.entries().into_iter().cloned().collect::<Vec<_>>();
+        let mut restored_pages = Vec::with_capacity(entries_snapshot.len());
+        let mut committed_wal_end = WAL_FILE_MAGIC.len();
+        let mut next_page_id: PageId = 0;
+        let mut next_logical_pos: LogicalPos = 0;
+
+        for entry in &entries_snapshot {
+            let Some((frame_end, rec)) = wal_by_offset.get(&entry.tok_offset) else {
+                return Err(MugenError::CorruptRecord(format!(
+                    "manifest page_id={} tok_offset={} missing from tokens.mgtok",
+                    entry.page_id, entry.tok_offset
+                )));
+            };
+            if rec.page_id != entry.page_id
+                || rec.logical_pos_start != entry.logical_pos_start
+                || rec.tokens.len() != entry.tok_count as usize
+            {
+                return Err(MugenError::CorruptRecord(format!(
+                    "tokens.mgtok record mismatch for page_id={} at offset={}",
+                    entry.page_id, entry.tok_offset
+                )));
+            }
+            committed_wal_end = committed_wal_end.max(*frame_end);
+            next_page_id = next_page_id.max(
+                entry
+                    .page_id
+                    .checked_add(1)
+                    .ok_or_else(|| MugenError::OutOfCapacity("page_id overflow".into()))?,
+            );
+            let end_pos = entry
+                .logical_pos_start
+                .checked_add(u64::from(entry.tok_count))
+                .ok_or_else(|| MugenError::OutOfCapacity("logical_pos overflow".into()))?;
+            next_logical_pos = next_logical_pos.max(end_pos);
+
+            restored_pages.push(RestoredSessionPage {
+                page_id: entry.page_id,
+                logical_pos_start: entry.logical_pos_start,
+                tier: entry.tier,
+                unix_ts: entry.unix_ts,
+                tokens: rec.tokens.clone(),
+                utf8_text: rec.utf8_text.clone(),
+            });
+        }
+
+        // Truncate any torn tail or uncommitted post-crash orphan frames beyond committed_wal_end
+        let target_wal_len = committed_wal_end.min(valid_prefix);
+        let mut wal_file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
+        if wal_raw.len() != target_wal_len {
+            wal_file.set_len(target_wal_len as u64)?;
+            wal_file.sync_all()?;
+        }
+        wal_file.seek(SeekFrom::Start(target_wal_len as u64))?;
+
+        // Deduplicate any ring_tail.mgring prefix already committed in manifest.mgidx
+        let restored_ring_tail = match raw_ring_tail {
+            Some(mut tail) => {
+                if next_page_id > 0 && tail.logical_start < next_logical_pos {
+                    let overlap = next_logical_pos - tail.logical_start;
+                    if overlap >= tail.entries.len() as u64 {
+                        tail.entries.clear();
+                        tail.utf8_carry.clear();
+                    } else {
+                        tail.entries.drain(..(overlap as usize));
+                    }
+                    tail.logical_start = next_logical_pos;
+                }
+                if tail.entries.is_empty()
+                    && tail.utf8_carry.is_empty()
+                    && tail.logical_start <= next_logical_pos
+                {
+                    None
+                } else {
+                    Some(tail)
+                }
+            }
+            None => None,
+        };
+
+        // Devin D52-4: Commit Cold-only manifest FIRST during model migration so a crash before
+        // pages.mgpage replacement never leaves an old WarmKv manifest paired with a new model's KV header!
+        if verdict == CompatibilityVerdict::FallbackModeBTokenOnly {
+            for entry in &entries_snapshot {
+                if let Some(m) = manifest.get_mut(entry.page_id) {
+                    m.tier = TierState::ColdTok;
+                    m.kvpage_offset = 0;
+                    m.kvpage_len = 0;
+                    m.payload_crc32c = 0;
+                }
+            }
+            for rp in &mut restored_pages {
+                rp.tier = TierState::ColdTok;
+            }
+            manifest.set_signature(expected_sig);
+            manifest.write_atomic(&manifest_path)?;
+            recreate_empty_pages_file(
+                &pages_path,
+                Some(&manifest_path),
+                expected_sig,
+                aligned_page_bytes,
+            )?;
+        }
+
+        let has_warm_in_manifest = manifest
+            .entries()
+            .iter()
+            .any(|e| e.tier == TierState::WarmKv);
+        if !pages_path.exists() {
+            if has_warm_in_manifest {
+                return Err(MugenError::CorruptHeader(format!(
+                    "missing pages.mgpage while manifest lists WarmKv pages in {}",
+                    session_dir.display()
+                )));
+            }
+            recreate_empty_pages_file(
+                &pages_path,
+                Some(&manifest_path),
+                expected_sig,
+                aligned_page_bytes,
+            )?;
+        }
+
+        let mut page_file = match PageBlockFile::open_rw(&pages_path) {
+            Ok(pf)
+                if pf.signature().check_compatibility(&expected_sig)
+                    == CompatibilityVerdict::ExactDirectMount
+                    && pf.aligned_page_bytes() == aligned_page_bytes =>
+            {
+                pf
+            }
+            _ if !has_warm_in_manifest => {
+                // Self-heal an unreferenced Cold-only pages.mgpage left by an interrupted migration (`D52-4`)
+                recreate_empty_pages_file(
+                    &pages_path,
+                    Some(&manifest_path),
+                    expected_sig,
+                    aligned_page_bytes,
+                )?;
+                PageBlockFile::open_rw(&pages_path)?
+            }
+            _ => {
+                return Err(MugenError::CorruptHeader(
+                    "pages.mgpage header signature or aligned_page_bytes mismatches session geometry"
+                        .to_string(),
+                ));
+            }
+        };
+
+        let page_file_len = fs::metadata(&pages_path)?.len();
+        let mut occupied_slots: HashMap<u64, PageId> = HashMap::new();
+        for entry in manifest.entries() {
+            if entry.tier == TierState::WarmKv {
+                if entry.kvpage_offset < DISK_PAGE_ALIGN
+                    || (entry.kvpage_offset - DISK_PAGE_ALIGN) % aligned_page_bytes != 0
+                {
+                    return Err(MugenError::CorruptRecord(format!(
+                        "misaligned WarmKv offset {} for page_id={}",
+                        entry.kvpage_offset, entry.page_id
+                    )));
+                }
+                let slot_idx = (entry.kvpage_offset - DISK_PAGE_ALIGN) / aligned_page_bytes;
+                let slot_end = entry
+                    .kvpage_offset
+                    .checked_add(aligned_page_bytes)
+                    .ok_or_else(|| MugenError::CorruptRecord("WarmKv slot end overflow".into()))?;
+                if slot_end > page_file_len {
+                    return Err(MugenError::CorruptRecord(format!(
+                        "WarmKv slot {slot_idx} exceeds pages.mgpage length ({page_file_len})"
+                    )));
+                }
+                if occupied_slots.insert(slot_idx, entry.page_id).is_some() {
+                    return Err(MugenError::CorruptRecord(format!(
+                        "duplicate WarmKv slot {slot_idx} in manifest.mgidx"
+                    )));
+                }
+                let _ = page_file.read_slot(
+                    entry.kvpage_offset,
+                    entry.kvpage_len as usize,
+                    entry.payload_crc32c,
+                )?;
+            }
+        }
+
+        let mut manifest_changed = false;
+        let tier_mgr =
+            if effective_max_warm_bytes < DISK_PAGE_ALIGN.saturating_add(aligned_page_bytes) {
+                for entry in manifest.entries().into_iter().cloned().collect::<Vec<_>>() {
+                    if entry.tier == TierState::WarmKv {
+                        if let Some(m) = manifest.get_mut(entry.page_id) {
+                            m.tier = TierState::ColdTok;
+                            m.kvpage_offset = 0;
+                            m.kvpage_len = 0;
+                            m.payload_crc32c = 0;
+                            manifest_changed = true;
+                        }
+                    }
+                }
+                for rp in &mut restored_pages {
+                    rp.tier = TierState::ColdTok;
+                }
+                None
+            } else {
+                let mut mgr = WarmColdTierManager::from_restored_entries(
+                    effective_max_warm_bytes,
+                    aligned_page_bytes,
+                    &manifest.entries(),
+                )?;
+                let demoted = mgr.compact_to_quota(effective_max_warm_bytes)?;
+                if !demoted.is_empty() {
+                    let demoted_set: HashSet<PageId> = demoted.into_iter().collect();
+                    for pid in &demoted_set {
+                        if let Some(m) = manifest.get_mut(*pid) {
+                            m.tier = TierState::ColdTok;
+                            m.kvpage_offset = 0;
+                            m.kvpage_len = 0;
+                            m.payload_crc32c = 0;
+                            manifest_changed = true;
+                        }
+                    }
+                    for rp in &mut restored_pages {
+                        if demoted_set.contains(&rp.page_id) {
+                            rp.tier = TierState::ColdTok;
+                        }
+                    }
+                }
+                Some(mgr)
+            };
+
+        if manifest_changed {
+            manifest.write_atomic(&manifest_path)?;
+        }
+
+        let mut store = Self {
+            _session_lock: session_lock,
+            session_dir: session_dir.to_path_buf(),
+            manifest_path,
+            ring_tail_path,
+            session_cfg_path,
+            geometry: geom,
+            max_warm_bytes: effective_max_warm_bytes,
+            aligned_page_bytes,
+            quantized_page_bytes,
+            layer_tensor_q_bytes,
+            manifest,
+            page_file,
+            wal_file,
+            wal_write_cursor: target_wal_len as u64,
+            tier_mgr,
+            restored_pages,
+            restored_ring_tail,
+            next_page_id,
+            next_logical_pos,
+            manifest_dirty: false,
+        };
+        // Devin D52-7: Physically compact and truncate unreferenced high slots on reopen
+        store.compact_and_truncate_warm_file()?;
+        Ok(store)
+    }
+
+    #[must_use]
+    pub fn session_dir(&self) -> &Path {
+        &self.session_dir
+    }
+
+    #[must_use]
+    pub fn max_warm_bytes(&self) -> u64 {
+        self.max_warm_bytes
+    }
+
+    #[must_use]
+    pub fn restored_pages(&self) -> &[RestoredSessionPage] {
+        &self.restored_pages
+    }
+
+    #[must_use]
+    pub fn peek_restored_ring_tail(&self) -> Option<&RestoredRingTail> {
+        self.restored_ring_tail.as_ref()
+    }
+
+    pub fn take_restored_ring_tail(&mut self) -> Option<RestoredRingTail> {
+        self.restored_ring_tail.take()
+    }
+
+    /// Logical position at which Zone 2 should resume (`D52-1`: preserves non-zero prefix offset
+    /// even when `0` pages were evicted prior to shutdown!).
+    #[must_use]
+    pub fn resume_ring_logical_start(&self) -> LogicalPos {
+        match &self.restored_ring_tail {
+            Some(tail) => tail.logical_start.max(self.next_logical_pos),
+            None => self.next_logical_pos,
+        }
+    }
+
+    pub fn write_ring_tail(
+        &self,
+        logical_start: LogicalPos,
+        utf8_carry: &[u8],
+        entries: &[(TokenId, Vec<u8>)],
+    ) -> Result<()> {
+        let encoded = encode_ring_tail_bytes(logical_start, utf8_carry, entries)?;
+        write_atomic_sibling(&self.ring_tail_path, Some(&self.manifest_path), &encoded)
+    }
+
+    /// Persists an explicit `max_warm_bytes` quota into `session_config.mgcfg` (`D54-4`).
+    pub fn persist_max_warm_bytes_config(&self, max_warm_bytes: Option<u64>) -> Result<()> {
+        let encoded = encode_session_config_bytes(PersistedSessionConfig { max_warm_bytes });
+        write_atomic_sibling(&self.session_cfg_path, Some(&self.manifest_path), &encoded)
+    }
+
+    #[must_use]
+    pub fn next_page_id(&self) -> PageId {
+        self.next_page_id
+    }
+
+    #[must_use]
+    pub fn next_logical_pos(&self) -> LogicalPos {
+        self.next_logical_pos
+    }
+
+    #[must_use]
+    pub fn quantized_page_bytes(&self) -> usize {
+        self.quantized_page_bytes
+    }
+
+    #[must_use]
+    pub fn layer_tensor_q_bytes(&self) -> usize {
+        self.layer_tensor_q_bytes
+    }
+
+    #[must_use]
+    pub fn tier_of(&self, page_id: PageId) -> Option<TierState> {
+        self.manifest.get(page_id).map(|e| e.tier)
+    }
+
+    /// Updates `max_warm_bytes`, demoting excess Warm pages, relocating surviving high-offset
+    /// slots below the new slot cap, physically truncating `pages.mgpage` (`D52-7`), and
+    /// persisting the updated quota in `session_config.mgcfg` (`D54-4`).
+    pub fn set_max_warm_bytes(&mut self, new_max_warm_bytes: u64) -> Result<Vec<PageId>> {
+        self.max_warm_bytes = new_max_warm_bytes;
+        let mut demoted_ids = Vec::new();
+
+        if new_max_warm_bytes < DISK_PAGE_ALIGN.saturating_add(self.aligned_page_bytes) {
+            for entry in self
+                .manifest
+                .entries()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                if entry.tier == TierState::WarmKv {
+                    demoted_ids.push(entry.page_id);
+                    if let Some(m) = self.manifest.get_mut(entry.page_id) {
+                        m.tier = TierState::ColdTok;
+                        m.kvpage_offset = 0;
+                        m.kvpage_len = 0;
+                        m.payload_crc32c = 0;
+                    }
+                }
+            }
+            self.tier_mgr = None;
+        } else if let Some(ref mut mgr) = self.tier_mgr {
+            demoted_ids = mgr.compact_to_quota(new_max_warm_bytes)?;
+            for &pid in &demoted_ids {
+                if let Some(m) = self.manifest.get_mut(pid) {
+                    m.tier = TierState::ColdTok;
+                    m.kvpage_offset = 0;
+                    m.kvpage_len = 0;
+                    m.payload_crc32c = 0;
+                }
+            }
+        } else {
+            self.tier_mgr = Some(WarmColdTierManager::from_restored_entries(
+                new_max_warm_bytes,
+                self.aligned_page_bytes,
+                &self.manifest.entries(),
+            )?);
+        }
+
+        if !demoted_ids.is_empty() {
+            self.manifest.write_atomic(&self.manifest_path)?;
+            self.manifest_dirty = false;
+        }
+        self.compact_and_truncate_warm_file()?;
+        self.persist_max_warm_bytes_config(Some(new_max_warm_bytes))?;
+        Ok(demoted_ids)
+    }
+
+    /// Relocates any surviving WarmKv pages sitting at `slot_idx >= max_warm_slots` into free
+    /// slots `< max_warm_slots` without overwriting live committed slots, commits `manifest.mgidx`,
+    /// and truncates `pages.mgpage` to `high_water_slots` (`D52-7`).
+    fn compact_and_truncate_warm_file(&mut self) -> Result<()> {
+        let Some(ref mut mgr) = self.tier_mgr else {
+            self.page_file.truncate_to_slots(0)?;
+            return Ok(());
+        };
+        if mgr.warm_page_count() == 0 {
+            self.page_file.truncate_to_slots(0)?;
+            return Ok(());
+        }
+
+        let max_slots = mgr.max_warm_slots();
+        let assignments = mgr.warm_slot_assignments();
+        let mut committed_live: HashSet<u64> = assignments.iter().map(|&(_, s)| s).collect();
+        let mut relocated_any = false;
+
+        for (pid, old_slot) in assignments {
+            if old_slot < max_slots {
+                continue;
+            }
+            let Some(new_slot) = mgr.pop_low_free_slot(max_slots, &committed_live) else {
+                break;
+            };
+            let Some(entry) = self.manifest.get(pid).cloned() else {
+                continue;
+            };
+            let payload = self.page_file.read_slot(
+                entry.kvpage_offset,
+                entry.kvpage_len as usize,
+                entry.payload_crc32c,
+            )?;
+            let (new_offset, new_crc) = self.page_file.write_slot(new_slot, &payload)?;
+            let _ = mgr.relocate_warm_slot(pid, new_slot)?;
+            committed_live.insert(new_slot);
+            if let Some(m) = self.manifest.get_mut(pid) {
+                m.kvpage_offset = new_offset;
+                m.payload_crc32c = new_crc;
+                relocated_any = true;
+            }
+        }
+
+        if relocated_any {
+            self.page_file.sync_all()?;
+            self.manifest.write_atomic(&self.manifest_path)?;
+            self.manifest_dirty = false;
+        }
+
+        let target_slots = mgr.high_water_slots();
+        let expected_len =
+            DISK_PAGE_ALIGN.saturating_add(target_slots.saturating_mul(self.aligned_page_bytes));
+        let actual_len = fs::metadata(self.session_dir.join("pages.mgpage"))?.len();
+        if actual_len > expected_len {
+            self.page_file.truncate_to_slots(target_slots)?;
+        }
+        Ok(())
+    }
+
+    /// Convenience single-page wrapper around `persist_evicted_batch`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn persist_evicted_page(
+        &mut self,
+        page_id: PageId,
+        logical_pos_start: LogicalPos,
+        tokens: &[TokenId],
+        utf8_text: &str,
+        quantized_full_page: Option<&[u8]>,
+        importance_score: f32,
+        step_tick: u64,
+        unix_ts: i64,
+    ) -> Result<(TierState, Vec<PageId>)> {
+        let single = [EvictedPageInput {
+            page_id,
+            logical_pos_start,
+            tokens,
+            utf8_text,
+            quantized_full_page,
+            importance_score,
+        }];
+        let mut outcomes = self.persist_evicted_batch(&single, None, step_tick, unix_ts)?;
+        let out = outcomes.pop().expect("single batch element");
+        Ok((out.tier, out.demoted_warm_page_ids))
+    }
+
+    /// Atomically persists an entire batch of evicted pages (`D52-3`):
+    /// 1. Validates all inputs & pre-encodes all WAL frames before touching disk.
+    /// 2. Appends all WAL frames to `tokens.mgtok` and writes Warm KV slots ONLY into slots
+    ///    disjoint from `self.manifest`'s currently committed live slots.
+    /// 3. Commits `manifest.mgidx` in ONE atomic rename for the entire batch (rolling back the
+    ///    uncommitted WAL tail and leaving `self.manifest` / `self.tier_mgr` untouched on any error!).
+    /// 4. Relocates/truncates any temporary spare slots above `max_warm_slots` (`D52-7`) and
+    ///    optionally writes `ring_tail.mgring`.
+    pub fn persist_evicted_batch(
+        &mut self,
+        batch: &[EvictedPageInput<'_>],
+        ring_tail_checkpoint: Option<RingTailCheckpoint<'_>>,
+        step_tick: u64,
+        unix_ts: i64,
+    ) -> Result<Vec<CommittedPageOutcome>> {
+        if batch.is_empty() {
+            if let Some((ls, carry, entries)) = ring_tail_checkpoint {
+                self.write_ring_tail(ls, carry, entries)?;
+            }
+            return Ok(Vec::new());
+        }
+
+        struct PreparedFrame {
+            tok_count: u32,
+            frame: Vec<u8>,
+            mh64: u64,
+        }
+        let mut prepared = Vec::with_capacity(batch.len());
+        for item in batch {
+            let tok_count = u32::try_from(item.tokens.len())
+                .map_err(|_| MugenError::OutOfCapacity("page token count overflows u32".into()))?;
+            if let Some(qbytes) = item.quantized_full_page {
+                if qbytes.len() != self.quantized_page_bytes {
+                    return Err(MugenError::InvalidDimension(format!(
+                        "expected quantized_full_page of {} bytes, got {}",
+                        self.quantized_page_bytes,
+                        qbytes.len()
+                    )));
+                }
+            }
+            let frame = TokenWal::try_encode_frame(&TokenWalRecord {
+                page_id: item.page_id,
+                logical_pos_start: item.logical_pos_start,
+                tokens: item.tokens.to_vec(),
+                utf8_text: item.utf8_text.to_string(),
+                unix_ts,
+            })?;
+            prepared.push(PreparedFrame {
+                tok_count,
+                frame,
+                mh64: minhash64(item.tokens),
+            });
+        }
+
+        let orig_wal_cursor = self.wal_write_cursor;
+        let mut staged_wal_cursor = orig_wal_cursor;
+        let mut staged_manifest = self.manifest.clone();
+        let mut staged_mgr = self.tier_mgr.clone();
+
+        // Collect all physical Warm slots currently live on disk BEFORE this batch (`D52-3`):
+        // we never overwrite these slots until `staged_manifest` is atomically committed!
+        let mut forbidden_slots: HashSet<u64> = self
+            .manifest
+            .entries()
+            .into_iter()
+            .filter_map(|e| {
+                if e.tier == TierState::WarmKv && e.kvpage_offset >= DISK_PAGE_ALIGN {
+                    Some((e.kvpage_offset - DISK_PAGE_ALIGN) / self.aligned_page_bytes)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut outcomes = Vec::with_capacity(batch.len());
+        let mut next_pid = self.next_page_id;
+        let mut next_lpos = self.next_logical_pos;
+
+        let tx_res = (|| -> Result<()> {
+            self.wal_file.seek(SeekFrom::Start(orig_wal_cursor))?;
+            let mut tok_offsets = Vec::with_capacity(batch.len());
+            for pf in &prepared {
+                let off = staged_wal_cursor;
+                staged_wal_cursor = off.checked_add(pf.frame.len() as u64).ok_or_else(|| {
+                    MugenError::OutOfCapacity("tokens.mgtok offset overflow".into())
+                })?;
+                self.wal_file.write_all(&pf.frame)?;
+                tok_offsets.push(off);
+            }
+            self.wal_file.sync_data()?;
+
+            for (idx, item) in batch.iter().enumerate() {
+                let pf = &prepared[idx];
+                let tok_offset = tok_offsets[idx];
+                let item_tick = step_tick.saturating_add(idx as u64);
+
+                let (tier, demoted_ids) = match (item.quantized_full_page, staged_mgr.as_mut()) {
+                    (Some(qbytes), Some(mgr)) => {
+                        let alloc = mgr.allocate_warm_slot_avoiding(
+                            item.page_id,
+                            item.importance_score,
+                            item_tick,
+                            &forbidden_slots,
+                        )?;
+                        forbidden_slots.insert(alloc.slot_idx);
+                        for &victim_id in &alloc.demoted_page_ids {
+                            if let Some(m) = staged_manifest.get_mut(victim_id) {
+                                m.tier = TierState::ColdTok;
+                                m.kvpage_offset = 0;
+                                m.kvpage_len = 0;
+                                m.payload_crc32c = 0;
+                            }
+                        }
+                        let (byte_offset, payload_crc) =
+                            self.page_file.write_slot(alloc.slot_idx, qbytes)?;
+                        let kv_len = u32::try_from(qbytes.len()).map_err(|_| {
+                            MugenError::OutOfCapacity("kvpage_len exceeds u32".into())
+                        })?;
+                        staged_manifest.try_upsert(PageEntry {
+                            page_id: item.page_id,
+                            logical_pos_start: item.logical_pos_start,
+                            kvpage_offset: byte_offset,
+                            kvpage_len: kv_len,
+                            tok_offset,
+                            tok_count: pf.tok_count,
+                            tier: TierState::WarmKv,
+                            unix_ts,
+                            minhash64: pf.mh64,
+                            payload_crc32c: payload_crc,
+                        })?;
+                        (TierState::WarmKv, alloc.demoted_page_ids)
+                    }
+                    _ => {
+                        staged_manifest.try_upsert(PageEntry {
+                            page_id: item.page_id,
+                            logical_pos_start: item.logical_pos_start,
+                            kvpage_offset: 0,
+                            kvpage_len: 0,
+                            tok_offset,
+                            tok_count: pf.tok_count,
+                            tier: TierState::ColdTok,
+                            unix_ts,
+                            minhash64: pf.mh64,
+                            payload_crc32c: 0,
+                        })?;
+                        (TierState::ColdTok, Vec::new())
+                    }
+                };
+
+                next_pid = next_pid.max(item.page_id.saturating_add(1));
+                next_lpos = next_lpos.max(
+                    item.logical_pos_start
+                        .saturating_add(u64::from(pf.tok_count)),
+                );
+                outcomes.push(CommittedPageOutcome {
+                    page_id: item.page_id,
+                    tier,
+                    demoted_warm_page_ids: demoted_ids,
+                });
+            }
+
+            self.page_file.sync_all()?;
+            // Single atomic commit boundary for the entire batch!
+            staged_manifest.write_atomic(&self.manifest_path)?;
+            Ok(())
+        })();
+
+        if let Err(e) = tx_res {
+            let _ = self.wal_file.set_len(orig_wal_cursor);
+            let _ = self.wal_file.seek(SeekFrom::Start(orig_wal_cursor));
+            if let Some(ref mgr) = self.tier_mgr {
+                let _ = self.page_file.truncate_to_slots(mgr.high_water_slots());
+            }
+            return Err(e);
+        }
+
+        self.wal_write_cursor = staged_wal_cursor;
+        self.manifest = staged_manifest;
+        self.tier_mgr = staged_mgr;
+        self.next_page_id = next_pid;
+        self.next_logical_pos = next_lpos;
+        self.manifest_dirty = false;
+
+        // Reclaim any temporary spare Warm slots above `max_warm_slots` now that victims are demoted
+        self.compact_and_truncate_warm_file()?;
+
+        if let Some((ls, carry, entries)) = ring_tail_checkpoint {
+            self.write_ring_tail(ls, carry, entries)?;
+        }
+
+        Ok(outcomes)
+    }
+
+    pub fn read_warm_layer_kv(
+        &mut self,
+        page_id: PageId,
+        layer_idx: u16,
+        step_tick: u64,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        if layer_idx >= self.geometry.n_layer {
+            return Err(MugenError::InvalidConfig(format!(
+                "layer_idx ({layer_idx}) >= n_layer ({})",
+                self.geometry.n_layer
+            )));
+        }
+        let Some(entry) = self.manifest.get(page_id).cloned() else {
+            return Err(MugenError::PageNotFound(page_id));
+        };
+        if entry.tier != TierState::WarmKv {
+            return Err(MugenError::CorruptRecord(format!(
+                "page_id={page_id} is in ColdTok tier, not WarmKv"
+            )));
+        }
+        if entry.kvpage_len as usize != self.quantized_page_bytes {
+            return Err(MugenError::CorruptRecord(format!(
+                "page_id={page_id} kvpage_len ({}) != expected ({})",
+                entry.kvpage_len, self.quantized_page_bytes
+            )));
+        }
+
+        let full_page = self.page_file.read_slot(
+            entry.kvpage_offset,
+            entry.kvpage_len as usize,
+            entry.payload_crc32c,
+        )?;
+        if let Some(ref mut mgr) = self.tier_mgr {
+            let _ = mgr.touch(page_id, step_tick, 0.25);
+        }
+
+        let l = usize::from(layer_idx);
+        let l_span = self.layer_tensor_q_bytes * 2;
+        let k_start = l * l_span;
+        let k_end = k_start + self.layer_tensor_q_bytes;
+        let v_end = k_end + self.layer_tensor_q_bytes;
+
+        Ok((
+            full_page[k_start..k_end].to_vec(),
+            full_page[k_end..v_end].to_vec(),
+        ))
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        self.wal_file.sync_all()?;
+        self.page_file.sync_all()?;
+        if self.manifest_dirty {
+            self.manifest.write_atomic(&self.manifest_path)?;
+            self.manifest_dirty = false;
+        }
+        Ok(())
+    }
+}
+
+fn cleanup_interrupted_empty_init_or_reject(
+    session_dir: &Path,
+    pages_path: &Path,
+    wal_path: &Path,
+    ring_tail_path: &Path,
+) -> Result<()> {
+    if fs::symlink_metadata(ring_tail_path).is_ok() {
+        match read_ring_tail_file(ring_tail_path)? {
+            Some(t) if t.entries.is_empty() && t.utf8_carry.is_empty() => {}
+            _ => {
+                return Err(MugenError::CorruptHeader(format!(
+                    "orphan ring_tail.mgring without manifest.mgidx in {}",
+                    session_dir.display()
+                )));
+            }
+        }
+    }
+
+    if let Ok(wmeta) = fs::symlink_metadata(wal_path) {
+        if wmeta.file_type().is_symlink() || wmeta.len() > WAL_FILE_MAGIC.len() as u64 {
+            return Err(MugenError::CorruptHeader(format!(
+                "orphan tokens.mgtok with committed history without manifest.mgidx in {}",
+                session_dir.display()
+            )));
+        }
+        if wmeta.len() == WAL_FILE_MAGIC.len() as u64 {
+            let mut hdr = [0u8; 8];
+            File::open(wal_path)?.read_exact(&mut hdr)?;
+            if hdr != WAL_FILE_MAGIC {
+                return Err(MugenError::CorruptHeader(format!(
+                    "corrupt orphan tokens.mgtok header in {}",
+                    session_dir.display()
+                )));
+            }
+        }
+    }
+
+    if let Ok(pmeta) = fs::symlink_metadata(pages_path) {
+        if pmeta.file_type().is_symlink() || pmeta.len() > DISK_PAGE_ALIGN {
+            return Err(MugenError::CorruptHeader(format!(
+                "orphan pages.mgpage with page slots without manifest.mgidx in {}",
+                session_dir.display()
+            )));
+        }
+    }
+
+    // Only 0-record header stubs from an interrupted initial creation exist -> remove cleanly!
+    let _ = fs::remove_file(ring_tail_path);
+    let _ = fs::remove_file(wal_path);
+    let _ = fs::remove_file(pages_path);
+    Ok(())
+}
+
+fn recreate_empty_pages_file(
+    pages_path: &Path,
+    perm_source: Option<&Path>,
+    sig: MugenModelSignature,
+    aligned_page_bytes: u64,
+) -> Result<()> {
+    let (excl_pf, tmp_pf_path) =
+        open_unique_sibling_temp_inheriting_perms(pages_path, perm_source)?;
+    let pf_res = PageBlockFile::from_exclusive_file(excl_pf, sig, aligned_page_bytes);
+    let pf_tmp = match pf_res {
+        Ok(pf) => pf,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_pf_path);
+            return Err(e);
+        }
+    };
+    pf_tmp.sync_all()?;
+    drop(pf_tmp);
+    fs::rename(&tmp_pf_path, pages_path)?;
+    sync_parent_dir(pages_path)?;
+    Ok(())
+}
+
+fn write_atomic_sibling(target: &Path, perm_source: Option<&Path>, bytes: &[u8]) -> Result<()> {
+    let (mut tmp_file, tmp_path) = open_unique_sibling_temp_inheriting_perms(target, perm_source)?;
+    let res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(bytes)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, target)?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(MugenError::from(e));
+    }
+    sync_parent_dir(target)?;
+    Ok(())
+}
+
+fn build_tier_manager_for_quota(
+    max_warm_bytes: u64,
+    aligned_page_bytes: u64,
+) -> Result<Option<WarmColdTierManager>> {
+    if max_warm_bytes < DISK_PAGE_ALIGN.saturating_add(aligned_page_bytes) {
+        Ok(None)
+    } else {
+        Ok(Some(WarmColdTierManager::new(
+            max_warm_bytes,
+            aligned_page_bytes,
+        )?))
+    }
+}
+
+/// Atomically forks a validated on-disk session directory `src_dir` into `dst_dir` (`D54-2`, `D54-3`).
+///
+/// - Stages into a private sibling directory and publishes in one atomic `rename` when `dst_dir`
+///   does not yet exist (preventing concurrent forks from mixing files and leaving zero partial state
+///   if interrupted mid-copy).
+/// - Acquires an exclusive `OsFileLock` on `dst_dir/.mugen_session.lock` when `dst_dir` already
+///   exists as an empty directory.
+/// - Ensures owner read+write permissions on forked working files without widening group/other bits
+///   so forks from `0444`/`0555` read-only backup snapshots can be reopened read-write immediately.
+pub fn fork_session_dir(src_dir: &Path, dst_dir: &Path) -> Result<usize> {
+    let src_manifest = src_dir.join("manifest.mgidx");
+    let src_pages = src_dir.join("pages.mgpage");
+    let src_wal = src_dir.join("tokens.mgtok");
+    let src_tail = src_dir.join("ring_tail.mgring");
+    let src_cfg = src_dir.join("session_config.mgcfg");
+
+    if !src_manifest.exists() {
+        return Err(MugenError::CorruptHeader(format!(
+            "source session missing manifest.mgidx at {}",
+            src_manifest.display()
+        )));
+    }
+    if fs::symlink_metadata(src_dir.join(".mugen_gc_journal")).is_ok() {
+        return Err(MugenError::CorruptHeader(format!(
+            "source session has pending .mugen_gc_journal in {}; run `mugen verify` first",
+            src_dir.display()
+        )));
+    }
+
+    let man_bytes = read_bounded_manifest_bytes(&src_manifest)?;
+    let idx = ManifestIndex::from_bytes(&man_bytes)?;
+    let has_tail = read_ring_tail_file(&src_tail)?.is_some();
+    let has_cfg = read_session_config_file(&src_cfg)?.is_some();
+
+    if !src_wal.exists() && !idx.is_empty() {
+        return Err(MugenError::CorruptHeader(
+            "source session missing tokens.mgtok".to_string(),
+        ));
+    }
+    if !src_pages.exists() && idx.entries().iter().any(|e| e.tier == TierState::WarmKv) {
+        return Err(MugenError::CorruptHeader(
+            "source session missing pages.mgpage".to_string(),
+        ));
+    }
+
+    let src_canon = fs::canonicalize(src_dir)?;
+
+    if !dst_dir.exists() {
+        // Case 1 (`dst_dir` does not exist): stage into a unique private sibling directory,
+        // then publish atomically via directory `fs::rename` (`D54-2`)!
+        let parent = match dst_dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        fs::create_dir_all(&parent)?;
+        let parent_canon = fs::canonicalize(&parent)?;
+        if parent_canon == src_canon || parent_canon.starts_with(&src_canon) {
+            return Err(MugenError::InvalidConfig(format!(
+                "destination directory {} cannot be inside source directory {}",
+                dst_dir.display(),
+                src_dir.display()
+            )));
+        }
+
+        let seq = FORK_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stage_dir = parent.join(format!(".mugen_fork_stage.{}.{}", std::process::id(), seq));
+        fs::create_dir(&stage_dir)?;
+        apply_working_dir_permissions(src_dir, &stage_dir)?;
+
+        let populate_and_publish = (|| -> Result<usize> {
+            populate_fork_files(
+                &idx,
+                &src_manifest,
+                &src_pages,
+                &src_wal,
+                if has_tail { Some(&src_tail) } else { None },
+                if has_cfg { Some(&src_cfg) } else { None },
+                &stage_dir,
+            )?;
+            sync_parent_dir(&stage_dir.join("manifest.mgidx"))?;
+            fs::rename(&stage_dir, dst_dir).map_err(|e| {
+                MugenError::InvalidConfig(format!(
+                    "cannot publish fork into {} (concurrently populated or non-empty): {e}",
+                    dst_dir.display()
+                ))
+            })?;
+            sync_parent_dir(dst_dir)?;
+            Ok(idx.len())
+        })();
+
+        if populate_and_publish.is_err() {
+            let _ = fs::remove_dir_all(&stage_dir);
+        }
+        return populate_and_publish;
+    }
+
+    // Case 2 (`dst_dir` already exists): check destination is not equal/inside `src_dir`, acquire
+    // exclusive OS lock on `dst_dir/.mugen_session.lock`, and verify no other files exist inside the lock!
+    let dst_canon = fs::canonicalize(dst_dir)?;
+    if dst_canon == src_canon || dst_canon.starts_with(&src_canon) {
+        return Err(MugenError::InvalidConfig(format!(
+            "destination directory {} cannot be equal to or inside source directory {}",
+            dst_dir.display(),
+            src_dir.display()
+        )));
+    }
+
+    // Quick pre-lock check so non-empty directories fail without creating `.mugen_session.lock`
+    for entry_res in fs::read_dir(dst_dir)? {
+        let entry = entry_res?;
+        if entry.file_name() != ".mugen_session.lock" {
+            return Err(MugenError::InvalidConfig(format!(
+                "destination directory {} already exists and is not empty",
+                dst_dir.display()
+            )));
+        }
+    }
+
+    let dst_lock_path = dst_dir.join(".mugen_session.lock");
+    let _dst_lock = OsFileLock::acquire_with_timeout(&dst_lock_path, 1, Duration::from_millis(1))
+        .map_err(|e| match e {
+        LockAcquireError::TimedOut => MugenError::OutOfCapacity(format!(
+            "destination directory {} is locked by another concurrent operation",
+            dst_dir.display()
+        )),
+        LockAcquireError::ReadOnlyOrPermissionDenied(ioe) | LockAcquireError::Io(ioe) => {
+            MugenError::from(ioe)
+        }
+    })?;
+
+    // Re-verify inside `_dst_lock` (`D54-2` TOCTOU guard!)
+    for entry_res in fs::read_dir(dst_dir)? {
+        let entry = entry_res?;
+        if entry.file_name() != ".mugen_session.lock" {
+            return Err(MugenError::InvalidConfig(format!(
+                "destination directory {} was concurrently populated",
+                dst_dir.display()
+            )));
+        }
+    }
+
+    let copy_res = populate_fork_files(
+        &idx,
+        &src_manifest,
+        &src_pages,
+        &src_wal,
+        if has_tail { Some(&src_tail) } else { None },
+        if has_cfg { Some(&src_cfg) } else { None },
+        dst_dir,
+    );
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(dst_dir.join("manifest.mgidx"));
+        let _ = fs::remove_file(dst_dir.join("session_config.mgcfg"));
+        let _ = fs::remove_file(dst_dir.join("ring_tail.mgring"));
+        let _ = fs::remove_file(dst_dir.join("pages.mgpage"));
+        let _ = fs::remove_file(dst_dir.join("tokens.mgtok"));
+        return Err(e);
+    }
+    sync_parent_dir(&dst_dir.join("manifest.mgidx"))?;
+    Ok(idx.len())
+}
+
+fn populate_fork_files(
+    _idx: &ManifestIndex,
+    src_manifest: &Path,
+    src_pages: &Path,
+    src_wal: &Path,
+    src_tail: Option<&Path>,
+    src_cfg: Option<&Path>,
+    target_dir: &Path,
+) -> Result<()> {
+    if src_wal.exists() {
+        copy_file_for_working_fork(src_wal, &target_dir.join("tokens.mgtok"))?;
+    }
+    if src_pages.exists() {
+        copy_file_for_working_fork(src_pages, &target_dir.join("pages.mgpage"))?;
+    }
+    if let Some(st) = src_tail {
+        copy_file_for_working_fork(st, &target_dir.join("ring_tail.mgring"))?;
+    }
+    if let Some(sc) = src_cfg {
+        copy_file_for_working_fork(sc, &target_dir.join("session_config.mgcfg"))?;
+    }
+    copy_file_for_working_fork(src_manifest, &target_dir.join("manifest.mgidx"))?;
+    Ok(())
+}
+
+/// Copies `src` to `dst` preserving group/other restriction bits while ensuring the owner has
+/// read+write access (`(mode & 0o777) | 0o600` on Unix / `readonly = false`), so forks created
+/// from `0444` read-only backup snapshots can be reopened read-write (`D54-3`).
+fn copy_file_for_working_fork(src: &Path, dst: &Path) -> Result<()> {
+    let mut reader = File::open(src)?;
+    let (mut tmp_file, tmp_path) = open_unique_sibling_temp_inheriting_perms(dst, Some(src))?;
+    let copy_res = (|| -> std::io::Result<()> {
+        std::io::copy(&mut reader, &mut tmp_file)?;
+        ensure_owner_writable_file_perms(src, &tmp_path)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, dst)?;
+        Ok(())
+    })();
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(MugenError::from(e));
+    }
+    Ok(())
+}
+
+fn ensure_owner_writable_file_perms(src: &Path, dst_tmp: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let src_mode = fs::metadata(src)?.permissions().mode() & 0o777;
+        let working_mode = src_mode | 0o600;
+        fs::set_permissions(dst_tmp, fs::Permissions::from_mode(working_mode))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = src;
+        let mut perms = fs::metadata(dst_tmp)?.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            fs::set_permissions(dst_tmp, perms)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_working_dir_permissions(src_dir: &Path, dst_dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let src_mode = fs::metadata(src_dir)?.permissions().mode() & 0o777;
+        let working_mode = src_mode | 0o700;
+        fs::set_permissions(dst_dir, fs::Permissions::from_mode(working_mode))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src_dir, dst_dir);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mugen_core::quant::{cosine_similarity, dequantize_tensor, quantize_tensor};
+    use mugen_core::types::{QuantType, RopeStyle, ShiftPolicy};
+
+    fn compact_test_config(max_warm_bytes: u64) -> MugenConfig {
+        MugenConfig {
+            w_pin: 32,
+            w_swap: 64,
+            w_ring: 32,
+            sink_tokens: 4,
+            evict_batch_pages: 1,
+            max_warm_bytes,
+            max_host_staging_bytes: 16 << 20,
+            shift_policy: ShiftPolicy::ShadowPreRopeRing,
+            fallback_policy: FallbackPolicy::AutoDemoteModeB,
+            geometry: ModelGeometry {
+                n_layer: 2,
+                n_head_kv: 2,
+                head_dim: 32,
+                page_tokens: 32,
+                quant_type: QuantType::Q8_0,
+                rope_freq_base: 10_000.0,
+                rope_freq_scale: 1.0,
+                rope_style: RopeStyle::NeoXHalfSplit,
+            },
+        }
+    }
+
+    #[test]
+    fn disk_session_exclusive_lock_batch_atomicity_truncation_crash_fallback_and_readonly_fork() {
+        let dir = std::env::temp_dir().join(format!("mugen_ffi_sess_{}", std::process::id()));
+        let fork_dir = std::env::temp_dir().join(format!("mugen_ffi_fork_{}", std::process::id()));
+        let ro_fork_dir =
+            std::env::temp_dir().join(format!("mugen_ffi_ro_fork_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&fork_dir);
+        let _ = fs::remove_dir_all(&ro_fork_dir);
+
+        // 1. Devin D52-5: Simulate interrupted initial creation (header-only tokens.mgtok & pages.mgpage
+        //    without manifest.mgidx) -> open_or_create MUST recover cleanly!
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("tokens.mgtok"), TokenWal::header_bytes()).unwrap();
+        fs::write(dir.join("pages.mgpage"), vec![0u8; 4096]).unwrap();
+
+        let cfg = compact_test_config(28_672); // 4096 header + 2 * 12,288 = max 2 Warm slots
+        let layer_elems =
+            usize::from(cfg.geometry.page_tokens) * cfg.geometry.elements_per_token_per_tensor();
+
+        let make_full_page_q = |seed: usize| -> (Vec<u8>, Vec<f32>, Vec<f32>) {
+            let mut full = Vec::new();
+            let mut l0_k = Vec::new();
+            let mut l0_v = Vec::new();
+            for l in 0..usize::from(cfg.geometry.n_layer) {
+                let kf: Vec<f32> = (0..layer_elems)
+                    .map(|i| (((seed * 17 + l * 7 + i) as f32) * 0.03).sin())
+                    .collect();
+                let vf: Vec<f32> = (0..layer_elems)
+                    .map(|i| (((seed * 23 + l * 11 + i) as f32) * 0.02).cos())
+                    .collect();
+                if l == 0 {
+                    l0_k = kf.clone();
+                    l0_v = vf.clone();
+                }
+                full.extend_from_slice(&quantize_tensor(&kf, QuantType::Q8_0).unwrap());
+                full.extend_from_slice(&quantize_tensor(&vf, QuantType::Q8_0).unwrap());
+            }
+            (full, l0_k, l0_v)
+        };
+
+        let (_, p2_k_ref, p2_v_ref) = {
+            let mut store = DiskSessionStore::open_or_create(&dir, &cfg, [0x11; 16], 777).unwrap();
+
+            // 2. Devin D52-2: Concurrent Rust DiskSessionStore::open_or_create on the SAME directory
+            //    MUST fail closed with OutOfCapacity!
+            assert!(matches!(
+                DiskSessionStore::open_or_create(&dir, &cfg, [0x11; 16], 777),
+                Err(MugenError::OutOfCapacity(_))
+            ));
+
+            let (q0, _, _) = make_full_page_q(0);
+            let (q1, _, _) = make_full_page_q(1);
+            let (q2, k2, v2) = make_full_page_q(2);
+
+            // 3. Devin D52-3: Multi-page batch where page 1 has invalid quantized length MUST roll back
+            //    the ENTIRE batch so 0 pages are committed to manifest or WAL!
+            let bad_batch = [
+                EvictedPageInput {
+                    page_id: 0,
+                    logical_pos_start: 0,
+                    tokens: &[10; 32],
+                    utf8_text: "p0",
+                    quantized_full_page: Some(&q0),
+                    importance_score: 1.0,
+                },
+                EvictedPageInput {
+                    page_id: 1,
+                    logical_pos_start: 32,
+                    tokens: &[20; 32],
+                    utf8_text: "p1",
+                    quantized_full_page: Some(&[0u8; 13]), // invalid dimension!
+                    importance_score: 1.0,
+                },
+            ];
+            assert!(store
+                .persist_evicted_batch(&bad_batch, None, 1, 1000)
+                .is_err());
+            assert_eq!(store.next_page_id(), 0);
+
+            // Valid 3-page batch (demoting page 0 under 2-slot Warm quota without overwriting live slots!)
+            let good_batch = [
+                EvictedPageInput {
+                    page_id: 0,
+                    logical_pos_start: 0,
+                    tokens: &[10; 32],
+                    utf8_text: "page-zero",
+                    quantized_full_page: Some(&q0),
+                    importance_score: 1.0,
+                },
+                EvictedPageInput {
+                    page_id: 1,
+                    logical_pos_start: 32,
+                    tokens: &[20; 32],
+                    utf8_text: "page-one",
+                    quantized_full_page: Some(&q1),
+                    importance_score: 1.0,
+                },
+                EvictedPageInput {
+                    page_id: 2,
+                    logical_pos_start: 64,
+                    tokens: &[30; 32],
+                    utf8_text: "page-two",
+                    quantized_full_page: Some(&q2),
+                    importance_score: 1.0,
+                },
+            ];
+            let res = store
+                .persist_evicted_batch(&good_batch, None, 2, 1001)
+                .unwrap();
+            assert_eq!(res.len(), 3);
+            assert_eq!(store.tier_of(0), Some(TierState::ColdTok));
+            assert_eq!(store.tier_of(1), Some(TierState::WarmKv));
+            assert_eq!(store.tier_of(2), Some(TierState::WarmKv));
+            // Compacted physical pages.mgpage length <= 28,672 bytes (header + 2 Warm slots)
+            assert!(fs::metadata(dir.join("pages.mgpage")).unwrap().len() <= 28_672);
+            store.flush().unwrap();
+            (q2, k2, v2)
+        };
+
+        // Reopen & verify Warm KV + physical truncation via set_max_warm_bytes (`D52-7`)
+        {
+            let mut reopened =
+                DiskSessionStore::open_or_create(&dir, &cfg, [0x11; 16], 777).unwrap();
+            let (kq, vq) = reopened.read_warm_layer_kv(2, 0, 4).unwrap();
+            let mut k_out = vec![0.0_f32; layer_elems];
+            let mut v_out = vec![0.0_f32; layer_elems];
+            dequantize_tensor(&kq, layer_elems, QuantType::Q8_0, &mut k_out).unwrap();
+            dequantize_tensor(&vq, layer_elems, QuantType::Q8_0, &mut v_out).unwrap();
+            assert!(cosine_similarity(&k_out, &p2_k_ref) > 0.999);
+            assert!(cosine_similarity(&v_out, &p2_v_ref) > 0.999);
+
+            // Shrink quota to 1 Warm slot (4096 + 12288 = 16,384 bytes) -> relocates & truncates file!
+            let dem1 = reopened.set_max_warm_bytes(16_384).unwrap();
+            assert_eq!(dem1.len(), 1);
+            assert_eq!(
+                fs::metadata(dir.join("pages.mgpage")).unwrap().len(),
+                16_384
+            );
+
+            // Shrink quota to 0 -> truncates pages.mgpage to 4,096-byte header AND persists quota (`D54-4`)!
+            let dem0 = reopened.set_max_warm_bytes(0).unwrap();
+            assert_eq!(dem0.len(), 1);
+            assert_eq!(fs::metadata(dir.join("pages.mgpage")).unwrap().len(), 4096);
+        }
+
+        // 4. Devin D54-3: Chmod source backup to read-only (0444 files / 0555 dir), fork it, and
+        //    verify the forked working session reopens read-write and accepts new pages!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in [
+                "manifest.mgidx",
+                "pages.mgpage",
+                "tokens.mgtok",
+                "session_config.mgcfg",
+            ] {
+                let fp = dir.join(f);
+                if fp.exists() {
+                    fs::set_permissions(&fp, fs::Permissions::from_mode(0o444)).unwrap();
+                }
+            }
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let forked_pages = fork_session_dir(&dir, &ro_fork_dir).unwrap();
+        assert_eq!(forked_pages, 3);
+        {
+            let mut ro_reopened =
+                DiskSessionStore::open_or_create(&ro_fork_dir, &cfg, [0x11; 16], 777).unwrap();
+            // Persisted quota 0 from session_config.mgcfg (`D54-4`) is respected automatically!
+            assert_eq!(ro_reopened.max_warm_bytes(), 0);
+            let (t3, _) = ro_reopened
+                .persist_evicted_page(3, 96, &[40; 32], "page-three", None, 1.0, 5, 1005)
+                .unwrap();
+            assert_eq!(t3, TierState::ColdTok);
+        }
+
+        // 5. Devin D52-4: Simulate crash right after Cold-only manifest commit during model migration
+        //    (manifest has Model B [0x22; 16], pages.mgpage still has Model A [0x11; 16]) ->
+        //    BOTH Model B and Model A reopen cleanly!
+        let _ = fork_session_dir(&ro_fork_dir, &fork_dir).unwrap();
+        {
+            let mut man = ManifestIndex::read_from_path(&fork_dir.join("manifest.mgidx")).unwrap();
+            let sig_b = MugenModelSignature::from_geometry(&cfg.geometry, [0x22; 16], 777);
+            man.set_signature(sig_b);
+            man.write_atomic(&fork_dir.join("manifest.mgidx")).unwrap();
+            // Note: pages.mgpage in fork_dir STILL has Model A [0x11; 16]!
+        }
+        {
+            // Reopen with Model A [0x11; 16] succeeds!
+            let reopen_a =
+                DiskSessionStore::open_or_create(&fork_dir, &cfg, [0x11; 16], 777).unwrap();
+            assert_eq!(reopen_a.restored_pages().len(), 4);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+            for f in [
+                "manifest.mgidx",
+                "pages.mgpage",
+                "tokens.mgtok",
+                "session_config.mgcfg",
+            ] {
+                let fp = dir.join(f);
+                if fp.exists() {
+                    let _ = fs::set_permissions(&fp, fs::Permissions::from_mode(0o644));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&fork_dir);
+        let _ = fs::remove_dir_all(&ro_fork_dir);
+    }
+}

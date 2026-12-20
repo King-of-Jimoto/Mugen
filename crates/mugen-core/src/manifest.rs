@@ -459,6 +459,10 @@ impl ManifestIndex {
         &self.sig
     }
 
+    pub fn set_signature(&mut self, sig: MugenModelSignature) {
+        self.sig = sig;
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.entries.len()

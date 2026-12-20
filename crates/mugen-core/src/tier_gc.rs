@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::error::{MugenError, Result};
+use crate::manifest::PageEntry;
 use crate::types::{PageId, TierState, DISK_PAGE_ALIGN};
 
 const RECENCY_DECAY_PER_TICK: f32 = 0.1;
@@ -39,6 +40,79 @@ pub struct WarmColdTierManager {
 }
 
 impl WarmColdTierManager {
+    pub fn from_restored_entries(
+        max_warm_bytes: u64,
+        aligned_page_bytes: u64,
+        entries: &[&PageEntry],
+    ) -> Result<Self> {
+        let mut mgr = Self::new(max_warm_bytes, aligned_page_bytes)?;
+        let mut occupied = std::collections::HashSet::new();
+        let mut max_slot_plus_one = 0u64;
+
+        for (tick_idx, entry) in entries.iter().enumerate() {
+            let tick = (tick_idx as u64) + 1;
+            mgr.latest_tick = mgr.latest_tick.max(tick);
+            match entry.tier {
+                TierState::WarmKv => {
+                    if entry.kvpage_offset < DISK_PAGE_ALIGN
+                        || (entry.kvpage_offset - DISK_PAGE_ALIGN) % aligned_page_bytes != 0
+                    {
+                        return Err(MugenError::CorruptRecord(format!(
+                            "misaligned WarmKv offset {} on page_id={}",
+                            entry.kvpage_offset, entry.page_id
+                        )));
+                    }
+                    let slot_idx = (entry.kvpage_offset - DISK_PAGE_ALIGN) / aligned_page_bytes;
+                    if !occupied.insert(slot_idx) {
+                        return Err(MugenError::CorruptRecord(format!(
+                            "duplicate WarmKv slot {slot_idx}"
+                        )));
+                    }
+                    max_slot_plus_one = max_slot_plus_one.max(slot_idx + 1);
+                    mgr.pages.insert(
+                        entry.page_id,
+                        TierPageMeta {
+                            page_id: entry.page_id,
+                            tier: TierState::WarmKv,
+                            slot_idx: Some(slot_idx),
+                            last_access_tick: tick,
+                            importance_score: 1.0,
+                        },
+                    );
+                    mgr.warm_count += 1;
+                }
+                TierState::ColdTok => {
+                    mgr.pages.insert(
+                        entry.page_id,
+                        TierPageMeta {
+                            page_id: entry.page_id,
+                            tier: TierState::ColdTok,
+                            slot_idx: None,
+                            last_access_tick: tick,
+                            importance_score: 1.0,
+                        },
+                    );
+                    mgr.cold_count += 1;
+                }
+                TierState::Resident => {
+                    return Err(MugenError::CorruptRecord(format!(
+                        "on-disk manifest cannot contain Resident tier for page_id={}",
+                        entry.page_id
+                    )));
+                }
+            }
+        }
+
+        mgr.high_water_slots = max_slot_plus_one;
+        for slot in 0..max_slot_plus_one {
+            if !occupied.contains(&slot) {
+                mgr.push_free_slot(slot);
+            }
+        }
+        mgr.trim_high_water_slots();
+        Ok(mgr)
+    }
+
     pub fn new(max_warm_bytes: u64, aligned_page_bytes: u64) -> Result<Self> {
         if aligned_page_bytes < DISK_PAGE_ALIGN || aligned_page_bytes % DISK_PAGE_ALIGN != 0 {
             return Err(MugenError::InvalidConfig(format!(
@@ -295,6 +369,165 @@ impl WarmColdTierManager {
     #[must_use]
     pub fn meta_of(&self, page_id: PageId) -> Option<&TierPageMeta> {
         self.pages.get(&page_id)
+    }
+
+    #[must_use]
+    pub fn max_warm_slots(&self) -> u64 {
+        self.max_warm_slots
+    }
+
+    #[must_use]
+    pub fn high_water_slots(&self) -> u64 {
+        self.high_water_slots
+    }
+
+    /// Allocates a Warm slot while avoiding any slot index in `forbidden_slots` (so currently
+    /// committed live slots in `manifest.mgidx` are never overwritten before manifest commit, `D52-3`).
+    pub fn allocate_warm_slot_avoiding(
+        &mut self,
+        page_id: PageId,
+        importance_score: f32,
+        tick: u64,
+        forbidden_slots: &std::collections::HashSet<u64>,
+    ) -> Result<AllocationOutcome> {
+        self.latest_tick = self.latest_tick.max(tick);
+        let clean_score = Self::sanitize_score(importance_score);
+
+        let mut demoted_page_ids = Vec::new();
+        while (self.warm_count as u64) >= self.max_warm_slots {
+            let victim_id = self
+                .select_victim_page_id(self.latest_tick)
+                .ok_or_else(|| {
+                    MugenError::InvalidConfig(
+                        "no warm page available for demotion at capacity".to_string(),
+                    )
+                })?;
+            let recycled_slot = self.demote_page(victim_id).ok_or_else(|| {
+                MugenError::InvalidConfig("failed to demote selected victim page".to_string())
+            })?;
+            self.push_free_slot(recycled_slot);
+            self.trim_high_water_slots();
+            demoted_page_ids.push(victim_id);
+        }
+
+        let mut chosen_pos: Option<usize> = None;
+        for (idx, &slot) in self.freelist.iter().enumerate().rev() {
+            if !forbidden_slots.contains(&slot) {
+                chosen_pos = Some(idx);
+                break;
+            }
+        }
+        let (slot_idx, reused_freelist_slot) = if let Some(pos) = chosen_pos {
+            (self.freelist.remove(pos), true)
+        } else {
+            while forbidden_slots.contains(&self.high_water_slots) {
+                let skipped = self.high_water_slots;
+                self.high_water_slots += 1;
+                self.push_free_slot(skipped);
+            }
+            let new_slot = self.high_water_slots;
+            self.high_water_slots += 1;
+            (new_slot, false)
+        };
+
+        let byte_offset = self.slot_byte_offset(slot_idx)?;
+        let mut old_slot_to_free = None;
+        if let Some(existing) = self.pages.get_mut(&page_id) {
+            if existing.tier == TierState::ColdTok {
+                self.cold_count = self.cold_count.saturating_sub(1);
+            } else if existing.tier == TierState::WarmKv {
+                old_slot_to_free = existing.slot_idx.take();
+                self.warm_count = self.warm_count.saturating_sub(1);
+            }
+            existing.tier = TierState::WarmKv;
+            existing.slot_idx = Some(slot_idx);
+            existing.last_access_tick = tick;
+            existing.importance_score = clean_score;
+        }
+        if let Some(old_s) = old_slot_to_free {
+            self.push_free_slot(old_s);
+            self.trim_high_water_slots();
+        } else {
+            self.pages.insert(
+                page_id,
+                TierPageMeta {
+                    page_id,
+                    tier: TierState::WarmKv,
+                    slot_idx: Some(slot_idx),
+                    last_access_tick: tick,
+                    importance_score: clean_score,
+                },
+            );
+        }
+        self.warm_count += 1;
+
+        Ok(AllocationOutcome {
+            slot_idx,
+            byte_offset,
+            demoted_page_ids,
+            reused_freelist_slot,
+        })
+    }
+
+    #[must_use]
+    pub fn warm_slot_assignments(&self) -> Vec<(PageId, u64)> {
+        let mut out: Vec<(PageId, u64)> = self
+            .pages
+            .values()
+            .filter_map(|m| {
+                if m.tier == TierState::WarmKv {
+                    m.slot_idx.map(|s| (m.page_id, s))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        out.sort_unstable_by_key(|&(_, s)| s);
+        out
+    }
+
+    pub fn pop_low_free_slot(
+        &mut self,
+        max_target_slot: u64,
+        forbidden_slots: &std::collections::HashSet<u64>,
+    ) -> Option<u64> {
+        let mut found: Option<usize> = None;
+        for (idx, &slot) in self.freelist.iter().enumerate().rev() {
+            if slot < max_target_slot && !forbidden_slots.contains(&slot) {
+                found = Some(idx);
+                break;
+            }
+        }
+        found.map(|i| self.freelist.remove(i))
+    }
+
+    pub fn relocate_warm_slot(&mut self, page_id: PageId, new_slot: u64) -> Result<u64> {
+        let new_offset = self.slot_byte_offset(new_slot)?;
+        let Some(meta) = self.pages.get_mut(&page_id) else {
+            return Err(MugenError::PageNotFound(page_id));
+        };
+        if meta.tier != TierState::WarmKv {
+            return Err(MugenError::InvalidConfig(
+                "cannot relocate non-WarmKv page".to_string(),
+            ));
+        }
+        let old_slot = meta.slot_idx.replace(new_slot);
+        if let Some(pos) = self.freelist.iter().position(|&s| s == new_slot) {
+            self.freelist.remove(pos);
+        }
+        if new_slot >= self.high_water_slots {
+            for gap in self.high_water_slots..new_slot {
+                self.push_free_slot(gap);
+            }
+            self.high_water_slots = new_slot + 1;
+        }
+        if let Some(old_s) = old_slot {
+            if old_s != new_slot {
+                self.push_free_slot(old_s);
+            }
+        }
+        self.trim_high_water_slots();
+        Ok(new_offset)
     }
 }
 

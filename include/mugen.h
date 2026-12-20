@@ -105,11 +105,55 @@ typedef struct {
     uint32_t n_prefill_tokens;
 } mugen_turn_plan_t;
 
+typedef enum {
+    MUGEN_REPACK_NONE             = 0,
+    MUGEN_REPACK_THINK_START      = 1,
+    MUGEN_REPACK_THINK_END        = 2,
+    MUGEN_REPACK_DELIMITER        = 3,
+    MUGEN_REPACK_NOVEL_IDENTIFIER = 4
+} mugen_repack_reason_t;
+
 mugen_status_t mugen_default_config(mugen_config_c_t *out_cfg);
 
 mugen_status_t mugen_engine_create(
     const mugen_config_c_t *cfg,
     mugen_engine_t        **out_engine
+);
+
+mugen_status_t mugen_engine_open_session(
+    const mugen_config_c_t *cfg,
+    const char             *session_dir_utf8,
+    const uint8_t          *model_weights_hash_16b,
+    uint64_t                vocab_hash,
+    mugen_engine_t        **out_engine
+);
+
+mugen_status_t mugen_engine_flush_session(mugen_engine_t *engine);
+
+mugen_status_t mugen_get_restored_session_info(
+    const mugen_engine_t *engine,
+    uint64_t             *out_evicted_pages,
+    uint64_t             *out_next_logical_pos
+);
+
+mugen_status_t mugen_take_restored_ring_tail(
+    mugen_engine_t *engine,
+    uint64_t       *out_logical_start,
+    uint32_t       *out_tokens,
+    uint32_t       *out_token_utf8_lens,
+    uint32_t        max_tokens,
+    uint32_t       *out_token_count,
+    char           *out_utf8,
+    size_t          max_utf8_bytes,
+    size_t         *out_utf8_len
+);
+
+mugen_status_t mugen_get_page_tokens(
+    const mugen_engine_t *engine,
+    uint64_t              page_id,
+    uint32_t             *out_tokens,
+    uint32_t              max_tokens,
+    uint32_t             *out_count
 );
 
 void mugen_engine_destroy(mugen_engine_t *engine);
@@ -154,6 +198,27 @@ mugen_status_t mugen_step_ring(
     uint32_t       *out_shifted_tokens
 );
 
+mugen_status_t mugen_step_ring_with_text(
+    mugen_engine_t *engine,
+    const uint32_t *new_tokens,
+    uint32_t        n_new_tokens,
+    const char     *utf8_text,
+    size_t          utf8_len,
+    uint32_t       *out_evicted_pages,
+    uint32_t       *out_shifted_tokens
+);
+
+mugen_status_t mugen_step_ring_with_token_texts(
+    mugen_engine_t *engine,
+    const uint32_t *new_tokens,
+    const uint32_t *token_utf8_lens,
+    uint32_t        n_new_tokens,
+    const char     *utf8_bytes,
+    size_t          utf8_len,
+    uint32_t       *out_evicted_pages,
+    uint32_t       *out_shifted_tokens
+);
+
 mugen_status_t mugen_get_last_ring_actions(
     const mugen_engine_t *engine,
     mugen_ring_action_t  *out_actions,
@@ -175,6 +240,16 @@ mugen_status_t mugen_prepare_turn_or_stream(
     const uint32_t    *latest_tokens,
     uint32_t           n_tokens,
     mugen_turn_plan_t *out_plan
+);
+
+mugen_status_t mugen_observe_stream_token(
+    mugen_engine_t        *engine,
+    uint32_t               token_id,
+    const char            *utf8_fragment,
+    size_t                 utf8_len,
+    uint8_t                is_novel_token,
+    uint8_t               *out_should_repack,
+    mugen_repack_reason_t *out_reason
 );
 
 mugen_status_t mugen_get_turn_mounts(

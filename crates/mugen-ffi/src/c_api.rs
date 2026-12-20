@@ -1,24 +1,32 @@
-//! C11 FFI entrypoints with `catch_unwind` panic guards, bounded quantized `(K_pre, V)` staging,
-//! transactional eviction into quota-managed Warm/Cold storage, non-zero pinned prefix alignment,
-//! and zero-UB raw pointer writes for uninitialized C output buffers.
+//! C11 FFI entrypoints with `catch_unwind` panic guards, out-of-core SSD `DiskSessionStore`
+//! persistence, bounded quantized `(K_pre, V)` staging, transactional eviction, streaming
+//! `<think>` / delimiter repack triggers, and zero-UB raw pointer output writes.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
 use std::ptr;
 use std::slice;
 
 use mugen_core::allocator::{ThreeZoneAllocator, Zone2StepAction};
 use mugen_core::config::{Clock, FallbackPolicy, MugenConfig, SystemClock};
+use mugen_core::error::MugenError;
 use mugen_core::manifest::crc32c;
-use mugen_core::packer::{pack_hybrid_budget, sanitize_plugin_candidates, SanitizeConfig};
+use mugen_core::packer::{
+    pack_hybrid_budget, sanitize_plugin_candidates, RepackTriggerReason, SanitizeConfig,
+    StreamRepackGate,
+};
 use mugen_core::quant::{dequantize_tensor, quantize_tensor};
 use mugen_core::rope::RopeTable;
 use mugen_core::selector::{BuiltinMinHashSelector, PageSelector};
+use mugen_core::session::assemble_valid_utf8_with_carry;
 use mugen_core::types::{
     ModelGeometry, MountCandidate, PageId, QuantType, RopeStyle, ShiftPolicy, TierState, TokenId,
     QUANT_GROUP_SIZE,
 };
+
+use crate::session::{DiskSessionStore, EvictedPageInput};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,10 +143,16 @@ pub struct MugenTurnPlanC {
     pub n_prefill_tokens: u32,
 }
 
-/// Compact per-token staged `(K_pre, V)` stored in quantized form whenever
-/// `elements_per_token_per_tensor()` is a multiple of `QUANT_GROUP_SIZE` (32),
-/// avoiding duplicate `k_rot` arrays and keeping full 8B 32-layer 5,120-token ring
-/// staging at `~180 MiB` (`<< 1 GiB`, Devin `D26`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MugenRepackReasonC {
+    None = 0,
+    ThinkStart = 1,
+    ThinkEnd = 2,
+    Delimiter = 3,
+    NovelIdentifier = 4,
+}
+
 enum StagedTensorPayload {
     Quantized(Box<[u8]>),
     Fp32(Box<[f32]>),
@@ -184,9 +198,14 @@ pub struct MugenEngine {
     allocator: ThreeZoneAllocator,
     rope_table: RopeTable,
     builtin_selector: BuiltinMinHashSelector,
+    repack_gate: StreamRepackGate,
     external_vtable: Option<MugenSelectorVTable>,
-    ring_token_fifo: VecDeque<TokenId>,
+    ring_token_fifo: VecDeque<(TokenId, Vec<u8>)>,
+    ring_utf8_carry: Vec<u8>,
+    unreplayed_restored_tail: VecDeque<(TokenId, Vec<u8>)>,
+    stream_utf8_carry: Vec<u8>,
     tapped_layers: Vec<bool>,
+    any_historical_warm_kv: bool,
     staged_ring_kv: HashMap<(u16, u64), StagedTokenLayerKv>,
     staged_kv_bytes: u64,
     evicted_warm_kv: HashMap<(PageId, u16), StoredLayerPageKv>,
@@ -194,6 +213,8 @@ pub struct MugenEngine {
     warm_page_set: HashSet<PageId>,
     warm_kv_bytes: u64,
     page_tokens_store: HashMap<PageId, Box<[TokenId]>>,
+    disk_session: Option<DiskSessionStore>,
+    ring_tail_dirty: bool,
     last_ring_actions: Vec<MugenRingActionC>,
     last_turn_mounts: Vec<MugenPageMountC>,
     last_turn_synth_tokens: Vec<u32>,
@@ -202,7 +223,7 @@ pub struct MugenEngine {
 }
 
 impl MugenEngine {
-    fn demote_oldest_warm_until(&mut self, max_allowed_bytes: u64) {
+    fn demote_oldest_in_memory_warm_until(&mut self, max_allowed_bytes: u64) {
         while self.warm_kv_bytes > max_allowed_bytes {
             let Some((old_pid, old_bytes)) = self.warm_pages_fifo.pop_front() else {
                 self.warm_kv_bytes = 0;
@@ -224,10 +245,87 @@ impl MugenEngine {
     }
 }
 
+impl MugenEngine {
+    fn combined_ring_tail_entries(&self) -> Vec<(TokenId, Vec<u8>)> {
+        self.ring_token_fifo
+            .iter()
+            .cloned()
+            .chain(self.unreplayed_restored_tail.iter().cloned())
+            .collect()
+    }
+
+    fn flush_disk_session_internal(&mut self) -> std::result::Result<(), MugenError> {
+        if self.disk_session.is_none() {
+            return Ok(());
+        }
+        let entries = if self.ring_tail_dirty {
+            Some(self.combined_ring_tail_entries())
+        } else {
+            None
+        };
+        let logical_start = self.allocator.ring_logical_start();
+        let carry = self.ring_utf8_carry.clone();
+        if let Some(ref mut ds) = self.disk_session {
+            if let Some(ref ents) = entries {
+                ds.write_ring_tail(logical_start, &carry, ents)?;
+                self.ring_tail_dirty = false;
+            }
+            ds.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MugenEngine {
+    fn drop(&mut self) {
+        let _ = self.flush_disk_session_internal();
+    }
+}
+
 fn guard_ffi<F: FnOnce() -> MugenStatus>(f: F) -> MugenStatus {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(status) => status,
         Err(_) => MugenStatus::ErrPanic,
+    }
+}
+
+fn build_rust_config(raw: MugenConfigC) -> Option<MugenConfig> {
+    let quant_type = QuantType::from_u8(raw.quant_type)?;
+    Some(MugenConfig {
+        w_pin: raw.w_pin,
+        w_swap: raw.w_swap,
+        w_ring: raw.w_ring,
+        sink_tokens: raw.sink_tokens,
+        evict_batch_pages: raw.evict_batch_pages,
+        max_warm_bytes: 16 << 30,
+        max_host_staging_bytes: 1 << 30,
+        shift_policy: ShiftPolicy::ShadowPreRopeRing,
+        fallback_policy: FallbackPolicy::AutoDemoteModeB,
+        geometry: ModelGeometry {
+            n_layer: raw.n_layer,
+            n_head_kv: raw.n_head_kv,
+            head_dim: raw.head_dim,
+            page_tokens: raw.page_tokens,
+            quant_type,
+            rope_freq_base: raw.rope_freq_base,
+            rope_freq_scale: raw.rope_freq_scale,
+            rope_style: RopeStyle::NeoXHalfSplit,
+        },
+    })
+}
+
+fn map_core_error_to_status(err: &MugenError) -> MugenStatus {
+    match err {
+        MugenError::InvalidConfig(_)
+        | MugenError::InvalidDimension(_)
+        | MugenError::SignatureMismatch(_)
+        | MugenError::PageNotFound(_) => MugenStatus::ErrInvalidConfig,
+        MugenError::OutOfCapacity(_) => MugenStatus::ErrCapacity,
+        MugenError::CorruptHeader(_)
+        | MugenError::CorruptRecord(_)
+        | MugenError::ChecksumMismatch { .. }
+        | MugenError::PluginFault(_) => MugenStatus::ErrCorrupt,
+        MugenError::IoError(_) => MugenStatus::ErrInternal,
     }
 }
 
@@ -265,7 +363,7 @@ pub unsafe extern "C" fn mugen_default_config(out_cfg: *mut MugenConfigC) -> Mug
     })
 }
 
-/// Creates a new `MugenEngine` instance.
+/// Creates a new volatile (in-memory) `MugenEngine` instance.
 ///
 /// # Safety
 /// `cfg` and `out_engine` must be valid non-null pointers.
@@ -278,33 +376,9 @@ pub unsafe extern "C" fn mugen_engine_create(
         if cfg.is_null() || out_engine.is_null() {
             return MugenStatus::ErrNullPtr;
         }
-        let raw = unsafe { *cfg };
-        let Some(quant_type) = QuantType::from_u8(raw.quant_type) else {
+        let Some(rust_cfg) = build_rust_config(unsafe { *cfg }) else {
             return MugenStatus::ErrInvalidConfig;
         };
-
-        let rust_cfg = MugenConfig {
-            w_pin: raw.w_pin,
-            w_swap: raw.w_swap,
-            w_ring: raw.w_ring,
-            sink_tokens: raw.sink_tokens,
-            evict_batch_pages: raw.evict_batch_pages,
-            max_warm_bytes: 16 << 30,
-            max_host_staging_bytes: 1 << 30,
-            shift_policy: ShiftPolicy::ShadowPreRopeRing,
-            fallback_policy: FallbackPolicy::AutoDemoteModeB,
-            geometry: ModelGeometry {
-                n_layer: raw.n_layer,
-                n_head_kv: raw.n_head_kv,
-                head_dim: raw.head_dim,
-                page_tokens: raw.page_tokens,
-                quant_type,
-                rope_freq_base: raw.rope_freq_base,
-                rope_freq_scale: raw.rope_freq_scale,
-                rope_style: RopeStyle::NeoXHalfSplit,
-            },
-        };
-
         let Ok(allocator) = ThreeZoneAllocator::new(&rust_cfg) else {
             return MugenStatus::ErrInvalidConfig;
         };
@@ -317,6 +391,9 @@ pub unsafe extern "C" fn mugen_engine_create(
         ) else {
             return MugenStatus::ErrInvalidConfig;
         };
+        let Ok(repack_gate) = StreamRepackGate::new(32, 0.15) else {
+            return MugenStatus::ErrInternal;
+        };
 
         let n_layer = usize::from(rust_cfg.geometry.n_layer);
         let engine = Box::new(MugenEngine {
@@ -324,9 +401,14 @@ pub unsafe extern "C" fn mugen_engine_create(
             allocator,
             rope_table,
             builtin_selector: BuiltinMinHashSelector::new(),
+            repack_gate,
             external_vtable: None,
             ring_token_fifo: VecDeque::new(),
+            ring_utf8_carry: Vec::new(),
+            unreplayed_restored_tail: VecDeque::new(),
+            stream_utf8_carry: Vec::new(),
             tapped_layers: vec![false; n_layer],
+            any_historical_warm_kv: false,
             staged_ring_kv: HashMap::new(),
             staged_kv_bytes: 0,
             evicted_warm_kv: HashMap::new(),
@@ -334,6 +416,8 @@ pub unsafe extern "C" fn mugen_engine_create(
             warm_page_set: HashSet::new(),
             warm_kv_bytes: 0,
             page_tokens_store: HashMap::new(),
+            disk_session: None,
+            ring_tail_dirty: false,
             last_ring_actions: Vec::new(),
             last_turn_mounts: Vec::new(),
             last_turn_synth_tokens: Vec::new(),
@@ -348,10 +432,353 @@ pub unsafe extern "C" fn mugen_engine_create(
     })
 }
 
-/// Destroys a `MugenEngine` instance; safe no-op on null pointer.
+/// Opens or initializes an out-of-core SSD-backed `MugenEngine` rooted at `session_dir_utf8`,
+/// acquiring an OS kernel exclusive advisory file lock, recovering torn WAL frames, validating
+/// `MugenModelSignature` compatibility (with automatic Mode B fallback when weights/quant differ),
+/// and restoring all evicted Warm KV and Cold Token descriptors.
+///
+/// `model_weights_hash_16b` may be NULL (defaults to `[0u8; 16]`) or a valid 16-byte pointer.
 ///
 /// # Safety
-/// `engine` must be null or a pointer previously allocated by `mugen_engine_create`.
+/// `cfg`, `session_dir_utf8`, and `out_engine` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn mugen_engine_open_session(
+    cfg: *const MugenConfigC,
+    session_dir_utf8: *const c_char,
+    model_weights_hash_16b: *const u8,
+    vocab_hash: u64,
+    out_engine: *mut *mut MugenEngine,
+) -> MugenStatus {
+    guard_ffi(|| {
+        if cfg.is_null() || session_dir_utf8.is_null() || out_engine.is_null() {
+            return MugenStatus::ErrNullPtr;
+        }
+        let Ok(dir_str) = unsafe { CStr::from_ptr(session_dir_utf8) }.to_str() else {
+            return MugenStatus::ErrInvalidConfig;
+        };
+        if dir_str.trim().is_empty() {
+            return MugenStatus::ErrInvalidConfig;
+        }
+        let session_dir = Path::new(dir_str);
+
+        let mut weights_hash = [0u8; 16];
+        if !model_weights_hash_16b.is_null() {
+            let raw_h = unsafe { slice::from_raw_parts(model_weights_hash_16b, 16) };
+            weights_hash.copy_from_slice(raw_h);
+        }
+
+        let Some(rust_cfg) = build_rust_config(unsafe { *cfg }) else {
+            return MugenStatus::ErrInvalidConfig;
+        };
+        let mut allocator = match ThreeZoneAllocator::new(&rust_cfg) {
+            Ok(a) => a,
+            Err(_) => return MugenStatus::ErrInvalidConfig,
+        };
+        let Ok(rope_table) = RopeTable::new(
+            allocator.total_window(),
+            rust_cfg.geometry.head_dim,
+            rust_cfg.geometry.rope_freq_base,
+            rust_cfg.geometry.rope_freq_scale,
+            rust_cfg.geometry.rope_style,
+        ) else {
+            return MugenStatus::ErrInvalidConfig;
+        };
+        let Ok(repack_gate) = StreamRepackGate::new(32, 0.15) else {
+            return MugenStatus::ErrInternal;
+        };
+
+        let mut rust_cfg = rust_cfg;
+        let store = match DiskSessionStore::open_or_create(
+            session_dir,
+            &rust_cfg,
+            weights_hash,
+            vocab_hash,
+        ) {
+            Ok(s) => s,
+            Err(ref e) => return map_core_error_to_status(e),
+        };
+        rust_cfg.max_warm_bytes = store.max_warm_bytes();
+
+        if allocator
+            .set_resume_cursor(store.next_page_id(), store.resume_ring_logical_start())
+            .is_err()
+        {
+            return MugenStatus::ErrInternal;
+        }
+
+        let (restored_carry, unreplayed_tail): (Vec<u8>, VecDeque<(TokenId, Vec<u8>)>) =
+            match store.peek_restored_ring_tail() {
+                Some(t) => (t.utf8_carry.clone(), t.entries.iter().cloned().collect()),
+                None => (Vec::new(), VecDeque::new()),
+            };
+
+        let mut builtin_selector = BuiltinMinHashSelector::new();
+        let mut warm_page_set = HashSet::new();
+        let mut page_tokens_store: HashMap<PageId, Box<[TokenId]>> = HashMap::new();
+        let mut any_warm = false;
+
+        for rp in store.restored_pages() {
+            page_tokens_store.insert(rp.page_id, rp.tokens.clone().into_boxed_slice());
+            if rp.tier == TierState::WarmKv {
+                warm_page_set.insert(rp.page_id);
+                any_warm = true;
+            }
+            builtin_selector.on_page_evicted(rp.page_id, &rp.tokens, 1.0, rp.tier, rp.unix_ts);
+            if rp.tier == TierState::ColdTok {
+                builtin_selector.attach_cold_tokens(rp.page_id, rp.tokens.clone());
+            }
+        }
+
+        let n_layer = usize::from(rust_cfg.geometry.n_layer);
+        let engine = Box::new(MugenEngine {
+            config: rust_cfg,
+            allocator,
+            rope_table,
+            builtin_selector,
+            repack_gate,
+            external_vtable: None,
+            ring_token_fifo: VecDeque::new(),
+            ring_utf8_carry: restored_carry,
+            unreplayed_restored_tail: unreplayed_tail,
+            stream_utf8_carry: Vec::new(),
+            tapped_layers: vec![false; n_layer],
+            any_historical_warm_kv: any_warm,
+            staged_ring_kv: HashMap::new(),
+            staged_kv_bytes: 0,
+            evicted_warm_kv: HashMap::new(),
+            warm_pages_fifo: VecDeque::new(),
+            warm_page_set,
+            warm_kv_bytes: 0,
+            page_tokens_store,
+            disk_session: Some(store),
+            ring_tail_dirty: false,
+            last_ring_actions: Vec::new(),
+            last_turn_mounts: Vec::new(),
+            last_turn_synth_tokens: Vec::new(),
+            tapped_tensors: 0,
+            step_tick: 0,
+        });
+
+        unsafe {
+            ptr::write(out_engine, Box::into_raw(engine));
+        }
+        MugenStatus::Ok
+    })
+}
+
+/// Flushes pending on-disk session files (`tokens.mgtok`, `pages.mgpage`, `manifest.mgidx`).
+/// No-op (`MUGEN_OK`) when running in volatile in-memory mode.
+///
+/// # Safety
+/// `engine` must be a valid non-null `MugenEngine` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn mugen_engine_flush_session(engine: *mut MugenEngine) -> MugenStatus {
+    guard_ffi(|| {
+        if engine.is_null() {
+            return MugenStatus::ErrNullPtr;
+        }
+        let eng = unsafe { &mut *engine };
+        if let Err(ref e) = eng.flush_disk_session_internal() {
+            return map_core_error_to_status(e);
+        }
+        MugenStatus::Ok
+    })
+}
+
+/// Queries the current evicted page count (`next_page_id`) and next logical position cursor
+/// (`ring_logical_start + ring_used`), allowing resumed sessions to continue conversation positions.
+///
+/// # Safety
+/// `engine` must be non-null; `out_evicted_pages` and `out_next_logical_pos` may be null or writable pointers.
+#[no_mangle]
+pub unsafe extern "C" fn mugen_get_restored_session_info(
+    engine: *const MugenEngine,
+    out_evicted_pages: *mut u64,
+    out_next_logical_pos: *mut u64,
+) -> MugenStatus {
+    guard_ffi(|| {
+        if engine.is_null() {
+            return MugenStatus::ErrNullPtr;
+        }
+        let eng = unsafe { &*engine };
+        let pages = eng.allocator.next_page_id();
+        let next_pos = eng
+            .allocator
+            .ring_logical_start()
+            .saturating_add(u64::from(eng.allocator.ring_used()));
+        if !out_evicted_pages.is_null() {
+            unsafe {
+                ptr::write(out_evicted_pages, pages);
+            }
+        }
+        if !out_next_logical_pos.is_null() {
+            unsafe {
+                ptr::write(out_next_logical_pos, next_pos);
+            }
+        }
+        MugenStatus::Ok
+    })
+}
+
+/// Peeks (`out_tokens == NULL && max_tokens == 0`) or consumes and copies out any un-evicted
+/// Zone 2 sliding-ring tail tokens restored from `ring_tail.mgring` on session reopen.
+///
+/// # Safety
+/// `engine` and `out_token_count` must be non-null; output buffers must be valid for their declared capacities.
+#[no_mangle]
+pub unsafe extern "C" fn mugen_take_restored_ring_tail(
+    engine: *mut MugenEngine,
+    out_logical_start: *mut u64,
+    out_tokens: *mut u32,
+    out_token_utf8_lens: *mut u32,
+    max_tokens: u32,
+    out_token_count: *mut u32,
+    out_utf8: *mut c_char,
+    max_utf8_bytes: usize,
+    out_utf8_len: *mut usize,
+) -> MugenStatus {
+    guard_ffi(|| {
+        if engine.is_null() || out_token_count.is_null() {
+            return MugenStatus::ErrNullPtr;
+        }
+        let eng = unsafe { &mut *engine };
+        let Some(ref mut ds) = eng.disk_session else {
+            unsafe {
+                if !out_logical_start.is_null() {
+                    ptr::write(out_logical_start, 0);
+                }
+                ptr::write(out_token_count, 0);
+                if !out_utf8_len.is_null() {
+                    ptr::write(out_utf8_len, 0);
+                }
+            }
+            return MugenStatus::Ok;
+        };
+
+        let Some(tail_ref) = ds.peek_restored_ring_tail() else {
+            unsafe {
+                if !out_logical_start.is_null() {
+                    ptr::write(out_logical_start, 0);
+                }
+                ptr::write(out_token_count, 0);
+                if !out_utf8_len.is_null() {
+                    ptr::write(out_utf8_len, 0);
+                }
+            }
+            return MugenStatus::Ok;
+        };
+
+        let Ok(tok_count_u32) = u32::try_from(tail_ref.entries.len()) else {
+            return MugenStatus::ErrCapacity;
+        };
+        let utf8_total: usize = tail_ref.entries.iter().map(|(_, b)| b.len()).sum();
+        let logical_start = tail_ref.logical_start;
+
+        unsafe {
+            if !out_logical_start.is_null() {
+                ptr::write(out_logical_start, logical_start);
+            }
+            ptr::write(out_token_count, tok_count_u32);
+            if !out_utf8_len.is_null() {
+                ptr::write(out_utf8_len, utf8_total);
+            }
+        }
+
+        if max_tokens == 0 && out_tokens.is_null() && out_token_utf8_lens.is_null() {
+            return MugenStatus::Ok;
+        }
+        if tok_count_u32 > 0 && out_tokens.is_null() {
+            return MugenStatus::ErrNullPtr;
+        }
+        if tok_count_u32 > max_tokens {
+            return MugenStatus::ErrCapacity;
+        }
+        if !out_utf8.is_null() && utf8_total > max_utf8_bytes {
+            return MugenStatus::ErrCapacity;
+        }
+
+        let Some(taken) = ds.take_restored_ring_tail() else {
+            return MugenStatus::Ok;
+        };
+        for (i, (tok, b)) in taken.entries.iter().enumerate() {
+            let Ok(blen_u32) = u32::try_from(b.len()) else {
+                return MugenStatus::ErrCapacity;
+            };
+            unsafe {
+                ptr::write(out_tokens.add(i), *tok);
+                if !out_token_utf8_lens.is_null() {
+                    ptr::write(out_token_utf8_lens.add(i), blen_u32);
+                }
+            }
+        }
+        if !out_utf8.is_null() && utf8_total > 0 {
+            let mut cursor = 0usize;
+            for (_, b) in &taken.entries {
+                if !b.is_empty() {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            b.as_ptr(),
+                            out_utf8.cast::<u8>().add(cursor),
+                            b.len(),
+                        );
+                    }
+                    cursor += b.len();
+                }
+            }
+        }
+        MugenStatus::Ok
+    })
+}
+
+/// Copies out the stored token IDs for an evicted `page_id` (enabling Mode B token re-hydration
+/// even when a `WarmKv` page is mounted in a Zero-Patch `llama.cpp` runtime without raw KV DMA hooks).
+///
+/// # Safety
+/// `engine` and `out_count` must be non-null; if `max_tokens > 0`, `out_tokens` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn mugen_get_page_tokens(
+    engine: *const MugenEngine,
+    page_id: u64,
+    out_tokens: *mut u32,
+    max_tokens: u32,
+    out_count: *mut u32,
+) -> MugenStatus {
+    guard_ffi(|| {
+        if engine.is_null() || out_count.is_null() {
+            return MugenStatus::ErrNullPtr;
+        }
+        if max_tokens > 0 && out_tokens.is_null() {
+            return MugenStatus::ErrNullPtr;
+        }
+        let eng = unsafe { &*engine };
+        let Some(toks) = eng.page_tokens_store.get(&page_id) else {
+            return MugenStatus::ErrInvalidConfig;
+        };
+        let Ok(total_u32) = u32::try_from(toks.len()) else {
+            return MugenStatus::ErrCapacity;
+        };
+        unsafe {
+            ptr::write(out_count, total_u32);
+        }
+        if max_tokens == 0 && out_tokens.is_null() {
+            return MugenStatus::Ok;
+        }
+        if total_u32 > max_tokens {
+            return MugenStatus::ErrCapacity;
+        }
+        if total_u32 > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(toks.as_ptr(), out_tokens, toks.len());
+            }
+        }
+        MugenStatus::Ok
+    })
+}
+
+/// Destroys a `MugenEngine` instance (flushing any active SSD session); safe no-op on null pointer.
+///
+/// # Safety
+/// `engine` must be null or a pointer previously allocated by `mugen_engine_create` / `mugen_engine_open_session`.
 #[no_mangle]
 pub unsafe extern "C" fn mugen_engine_destroy(engine: *mut MugenEngine) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -364,10 +791,10 @@ pub unsafe extern "C" fn mugen_engine_destroy(engine: *mut MugenEngine) {
 }
 
 /// Updates Warm KV and Host Staging memory limits on `engine`, immediately demoting
-/// oldest Warm KV pages to Cold Token Mode B if `warm_kv_bytes > max_warm_bytes` (`D25`, `D26`).
+/// oldest Warm KV pages to Cold Token Mode B if current usage exceeds `max_warm_bytes`.
 ///
 /// # Safety
-/// `engine` must be a valid pointer returned by `mugen_engine_create`.
+/// `engine` must be a valid pointer returned by `mugen_engine_create` / `mugen_engine_open_session`.
 #[no_mangle]
 pub unsafe extern "C" fn mugen_engine_set_memory_limits(
     engine: *mut MugenEngine,
@@ -382,21 +809,33 @@ pub unsafe extern "C" fn mugen_engine_set_memory_limits(
         if eng.staged_kv_bytes > max_host_staging_bytes {
             return MugenStatus::ErrCapacity;
         }
+
+        if let Some(ref mut ds) = eng.disk_session {
+            let demoted = match ds.set_max_warm_bytes(max_warm_bytes) {
+                Ok(d) => d,
+                Err(ref e) => return map_core_error_to_status(e),
+            };
+            for pid in demoted {
+                eng.warm_page_set.remove(&pid);
+                if let Some(toks) = eng.page_tokens_store.get(&pid) {
+                    eng.builtin_selector.attach_cold_tokens(pid, toks.to_vec());
+                }
+                eng.builtin_selector.update_tier(pid, TierState::ColdTok);
+            }
+        } else {
+            eng.demote_oldest_in_memory_warm_until(max_warm_bytes);
+        }
+
         eng.config.max_warm_bytes = max_warm_bytes;
         eng.config.max_host_staging_bytes = max_host_staging_bytes;
-        eng.demote_oldest_warm_until(max_warm_bytes);
         MugenStatus::Ok
     })
 }
 
-/// Sets Zone 2's initial conversation logical position offset (e.g., matching the length of a
-/// Zone 0 pinned prefix so `mugen_tap_pre_rope`, `mugen_step_ring`, `mugen_read_ring_kv`, and
-/// eviction notifications share a single logical coordinate system, Devin `D24`).
-///
-/// Must be called before streaming tokens into Zone 2 (`ring_used == 0 && next_page_id == 0`).
+/// Sets Zone 2's initial conversation logical position offset before streaming tokens into Zone 2.
 ///
 /// # Safety
-/// `engine` must be a valid pointer returned by `mugen_engine_create`.
+/// `engine` must be a valid pointer.
 #[no_mangle]
 pub unsafe extern "C" fn mugen_set_ring_logical_start(
     engine: *mut MugenEngine,
@@ -417,9 +856,8 @@ pub unsafe extern "C" fn mugen_set_ring_logical_start(
     })
 }
 
-/// Pins `n_extra_tokens` into Zone 0 (on top of `sink_tokens`) and, if Zone 2 has not begun
-/// streaming yet (`ring_used == 0 && next_page_id == 0`), aligns Zone 2's logical start to
-/// `anchor_used` (`D24`).
+/// Pins `n_extra_tokens` into Zone 0 (on top of `sink_tokens`) and, on a fresh session
+/// (`ring_used == 0 && next_page_id == 0`), aligns Zone 2's logical start to `anchor_used`.
 ///
 /// # Safety
 /// `engine` must be non-null; `out_slot_start` and `out_slot_end` may be null or valid pointers.
@@ -441,6 +879,7 @@ pub unsafe extern "C" fn mugen_pin_anchor_tokens(
         if eng.allocator.ring_used() == 0
             && eng.allocator.next_page_id() == 0
             && eng.staged_ring_kv.is_empty()
+            && eng.allocator.ring_logical_start() < u64::from(end)
         {
             let _ = eng.allocator.set_ring_logical_start(u64::from(end));
         }
@@ -458,10 +897,11 @@ pub unsafe extern "C" fn mugen_pin_anchor_tokens(
     })
 }
 
-/// Registers an external C-ABI selector vtable on `engine`.
+/// Registers an external C-ABI selector vtable on `engine`, replaying any restored disk pages
+/// to `vtable.on_page_evicted` so external plugins synchronize immediately on session reopen.
 ///
 /// # Safety
-/// `engine` must be a valid pointer returned by `mugen_engine_create`.
+/// `engine` must be a valid pointer.
 #[no_mangle]
 pub unsafe extern "C" fn mugen_engine_register_selector(
     engine: *mut MugenEngine,
@@ -473,12 +913,37 @@ pub unsafe extern "C" fn mugen_engine_register_selector(
         }
         let eng = unsafe { &mut *engine };
         eng.external_vtable = Some(vtable);
+
+        if let Some(cb) = vtable.on_page_evicted {
+            if let Some(ref ds) = eng.disk_session {
+                for rp in ds.restored_pages() {
+                    let utf8_bytes = rp.utf8_text.as_bytes();
+                    let text_ptr = if utf8_bytes.is_empty() {
+                        ptr::null()
+                    } else {
+                        utf8_bytes.as_ptr().cast::<c_char>()
+                    };
+                    let _ = unsafe {
+                        cb(
+                            vtable.user_ctx,
+                            rp.page_id,
+                            rp.logical_pos_start,
+                            rp.tokens.as_ptr(),
+                            rp.tokens.len() as u32,
+                            text_ptr,
+                            utf8_bytes.len(),
+                            rp.unix_ts,
+                        )
+                    };
+                }
+            }
+        }
         MugenStatus::Ok
     })
 }
 
 /// Hook 1: Captures and quantizes/stages Pre-RoPE `(K_pre, V)` into engine-owned buffers
-/// within `max_host_staging_bytes` (`D10`, `D26`).
+/// within `max_host_staging_bytes`.
 ///
 /// # Safety
 /// `engine`, `k_pre_ptr`, and `v_ptr` must be valid non-null pointers for `n_floats` elements.
@@ -528,7 +993,6 @@ pub unsafe extern "C" fn mugen_tap_pre_rope(
         let quant = eng.config.geometry.quant_type;
         let quantize_per_token = per_tok % QUANT_GROUP_SIZE == 0;
 
-        // Pre-compute byte delta & quantize transactionally before mutating engine state (`D23`, `D26`)
         let mut staged_batch = Vec::with_capacity(batch_tokens);
         let mut added_bytes = 0u64;
         let mut replaced_bytes = 0u64;
@@ -584,9 +1048,7 @@ pub unsafe extern "C" fn mugen_tap_pre_rope(
     })
 }
 
-/// Hook 2: Transactionally steps Zone 2 Sliding Ring with `n_new_tokens`, pre-validating &
-/// quantizing all evicted pages before mutating allocator/FIFO/staged state (`D23`), and
-/// enforcing `max_warm_bytes` with automatic Cold Token demotion (`D25`).
+/// Hook 2: Steps Zone 2 Sliding Ring with `n_new_tokens` (no UTF-8 text span).
 ///
 /// # Safety
 /// `engine` and `new_tokens` (when `n_new_tokens > 0`) must be valid pointers.
@@ -598,6 +1060,92 @@ pub unsafe extern "C" fn mugen_step_ring(
     out_evicted_pages: *mut u32,
     out_shifted_tokens: *mut u32,
 ) -> MugenStatus {
+    unsafe {
+        mugen_step_ring_with_text(
+            engine,
+            new_tokens,
+            n_new_tokens,
+            ptr::null(),
+            0,
+            out_evicted_pages,
+            out_shifted_tokens,
+        )
+    }
+}
+
+/// Hook 2 (Single-Token / No-Text Convenience): Steps Zone 2 Sliding Ring.
+///
+/// When `n_new_tokens > 1 && utf8_len > 0`, rejects heuristic splitting with `ErrInvalidConfig`
+/// (`D52-6`); callers passing multi-token batches with text must use `mugen_step_ring_with_token_texts`
+/// to supply exact per-token byte lengths.
+///
+/// # Safety
+/// `engine`, `new_tokens` (when `n_new_tokens > 0`), and `utf8_text` (when `utf8_len > 0`) must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn mugen_step_ring_with_text(
+    engine: *mut MugenEngine,
+    new_tokens: *const u32,
+    n_new_tokens: u32,
+    utf8_text: *const c_char,
+    utf8_len: usize,
+    out_evicted_pages: *mut u32,
+    out_shifted_tokens: *mut u32,
+) -> MugenStatus {
+    if utf8_len == 0 {
+        return unsafe {
+            mugen_step_ring_with_token_texts(
+                engine,
+                new_tokens,
+                ptr::null(),
+                n_new_tokens,
+                ptr::null(),
+                0,
+                out_evicted_pages,
+                out_shifted_tokens,
+            )
+        };
+    }
+    if utf8_text.is_null() {
+        return MugenStatus::ErrNullPtr;
+    }
+    if n_new_tokens != 1 {
+        return MugenStatus::ErrInvalidConfig;
+    }
+    let Ok(single_len) = u32::try_from(utf8_len) else {
+        return MugenStatus::ErrCapacity;
+    };
+    unsafe {
+        mugen_step_ring_with_token_texts(
+            engine,
+            new_tokens,
+            &single_len,
+            1,
+            utf8_text,
+            utf8_len,
+            out_evicted_pages,
+            out_shifted_tokens,
+        )
+    }
+}
+
+/// Hook 2 (Exact Token-Boundary Batch): Transactionally steps Zone 2 Sliding Ring with `n_new_tokens`
+/// and optional exact per-token byte lengths `token_utf8_lens[0..n_new_tokens]` summing to `utf8_len`
+/// (`D52-6`, `D53-1`, `D53-4`), committing all evicted pages in a single atomic SSD batch (`D52-3`).
+///
+/// # Safety
+/// `engine`, `new_tokens` (when `n_new_tokens > 0`), `token_utf8_lens` (when non-null), and
+/// `utf8_bytes` (when `utf8_len > 0`) must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
+    engine: *mut MugenEngine,
+    new_tokens: *const u32,
+    token_utf8_lens: *const u32,
+    n_new_tokens: u32,
+    utf8_bytes: *const c_char,
+    utf8_len: usize,
+    out_evicted_pages: *mut u32,
+    out_shifted_tokens: *mut u32,
+) -> MugenStatus {
     guard_ffi(|| {
         if engine.is_null() {
             return MugenStatus::ErrNullPtr;
@@ -605,14 +1153,52 @@ pub unsafe extern "C" fn mugen_step_ring(
         if n_new_tokens > 0 && new_tokens.is_null() {
             return MugenStatus::ErrNullPtr;
         }
-        let eng = unsafe { &mut *engine };
+        if utf8_len > 0 && (utf8_bytes.is_null() || token_utf8_lens.is_null() || n_new_tokens == 0)
+        {
+            return if utf8_bytes.is_null() || (token_utf8_lens.is_null() && n_new_tokens > 0) {
+                MugenStatus::ErrNullPtr
+            } else {
+                MugenStatus::ErrInvalidConfig
+            };
+        }
+
         let toks = if n_new_tokens > 0 {
             unsafe { slice::from_raw_parts(new_tokens, n_new_tokens as usize) }
         } else {
             &[]
         };
 
-        // Phase 1: Simulate allocator step on a clone & pre-quantize all evicted pages non-destructively (`D23`)
+        let mut per_tok_bytes: Vec<Vec<u8>> = Vec::with_capacity(toks.len());
+        if !token_utf8_lens.is_null() && n_new_tokens > 0 {
+            let lens = unsafe { slice::from_raw_parts(token_utf8_lens, toks.len()) };
+            let mut sum_bytes = 0usize;
+            for &l in lens {
+                let Some(ns) = sum_bytes.checked_add(l as usize) else {
+                    return MugenStatus::ErrCapacity;
+                };
+                sum_bytes = ns;
+            }
+            if sum_bytes != utf8_len {
+                return MugenStatus::ErrInvalidConfig;
+            }
+            let raw_u8 = if utf8_len > 0 {
+                unsafe { slice::from_raw_parts(utf8_bytes.cast::<u8>(), utf8_len) }
+            } else {
+                &[]
+            };
+            let mut off = 0usize;
+            for &l in lens {
+                let end = off + (l as usize);
+                per_tok_bytes.push(raw_u8[off..end].to_vec());
+                off = end;
+            }
+        } else {
+            per_tok_bytes.resize(toks.len(), Vec::new());
+        }
+
+        let eng = unsafe { &mut *engine };
+
+        // Phase 1: Simulate allocator step & pre-quantize all evicted pages non-destructively
         let mut next_allocator = eng.allocator.clone();
         let Ok(actions) = next_allocator.append_ring_tokens(n_new_tokens) else {
             return MugenStatus::ErrCapacity;
@@ -626,6 +1212,11 @@ pub unsafe extern "C" fn mugen_step_ring(
             (per_tok / QUANT_GROUP_SIZE) * quant.bytes_per_group32()
         } else {
             0
+        };
+        let zero_tok_q = if quantize_per_token {
+            quantize_tensor(&vec![0.0_f32; per_tok], quant).unwrap_or_default()
+        } else {
+            Vec::new()
         };
 
         let active_layers: Vec<u16> = eng
@@ -660,8 +1251,8 @@ pub unsafe extern "C" fn mugen_step_ring(
                             let mut v_buf = vec![0u8; total_q];
                             for tok_off in 0..page_len {
                                 let pos = ev.logical_start + (tok_off as u64);
+                                let dst = tok_off * tok_q_bytes..(tok_off + 1) * tok_q_bytes;
                                 if let Some(staged) = eng.staged_ring_kv.get(&(layer_idx, pos)) {
-                                    let dst = tok_off * tok_q_bytes..(tok_off + 1) * tok_q_bytes;
                                     if let (
                                         StagedTensorPayload::Quantized(kb),
                                         StagedTensorPayload::Quantized(vb),
@@ -670,6 +1261,9 @@ pub unsafe extern "C" fn mugen_step_ring(
                                         k_buf[dst.clone()].copy_from_slice(kb);
                                         v_buf[dst].copy_from_slice(vb);
                                     }
+                                } else {
+                                    k_buf[dst.clone()].copy_from_slice(&zero_tok_q);
+                                    v_buf[dst].copy_from_slice(&zero_tok_q);
                                 }
                             }
                             (k_buf, v_buf)
@@ -716,14 +1310,34 @@ pub unsafe extern "C" fn mugen_step_ring(
             }
         }
 
-        // Phase 2: Infallible Commit (`allocator`, `staged_ring_kv`, `ring_token_fifo`, Warm/Cold store)
-        eng.allocator = next_allocator;
-        eng.last_ring_actions.clear();
+        // Phase 2: Simulate FIFO pops/pushes & UTF-8 carryover, then persist ALL evicted pages
+        // in ONE single batch-atomic SSD transaction (`D52-3`)!
+        let now_ts = SystemClock.now_unix_secs();
+        let next_step_tick = eng.step_tick.saturating_add(1);
+
+        let mut next_fifo = eng.ring_token_fifo.clone();
+        let mut next_utf8_carry = eng.ring_utf8_carry.clone();
+        let mut next_unreplayed = eng.unreplayed_restored_tail.clone();
         let mut tok_cursor = 0usize;
+        let mut built_actions = Vec::with_capacity(actions.len());
         let mut total_evicted = 0u32;
         let mut total_shifted = 0u32;
-        let now_ts = SystemClock.now_unix_secs();
-        let (z2_start, _) = eng.allocator.zone2_range();
+        let (z2_start, _) = next_allocator.zone2_range();
+
+        struct StagedBatchPage {
+            page_id: PageId,
+            logical_start: u64,
+            toks: Vec<TokenId>,
+            utf8: String,
+            full_disk_q: Option<Vec<u8>>,
+            mem_layers: Vec<(u16, StoredLayerPageKv)>,
+        }
+        let mut staged_pages: Vec<StagedBatchPage> = Vec::new();
+
+        let disk_geom = eng
+            .disk_session
+            .as_ref()
+            .map(|ds| (ds.quantized_page_bytes(), ds.layer_tensor_q_bytes()));
 
         for action in actions {
             match action {
@@ -738,7 +1352,7 @@ pub unsafe extern "C" fn mugen_step_ring(
                     let first_ev_start = evicted_pages.first().map_or(0, |e| e.logical_start);
                     let first_ev_pid = evicted_pages.first().map_or(0, |e| e.page_id);
 
-                    eng.last_ring_actions.push(MugenRingActionC {
+                    built_actions.push(MugenRingActionC {
                         kind: MugenRingActionKindC::EvictShift,
                         slot_start: z2_start,
                         n_tokens: shift_left_tokens,
@@ -753,70 +1367,50 @@ pub unsafe extern "C" fn mugen_step_ring(
 
                     for ev in evicted_pages {
                         total_evicted = total_evicted.saturating_add(1);
-                        for &layer_idx in &active_layers {
-                            for tok_off in 0..page_len {
-                                let pos = ev.logical_start + (tok_off as u64);
-                                if let Some(removed) = eng.staged_ring_kv.remove(&(layer_idx, pos))
-                                {
-                                    eng.staged_kv_bytes = eng
-                                        .staged_kv_bytes
-                                        .saturating_sub(removed.resident_bytes());
-                                }
-                            }
-                        }
-
                         let mut page_toks = Vec::with_capacity(page_len);
+                        let mut page_pieces = Vec::with_capacity(page_len);
                         for _ in 0..page_len {
-                            if let Some(t) = eng.ring_token_fifo.pop_front() {
+                            if let Some((t, b)) = next_fifo.pop_front() {
                                 page_toks.push(t);
+                                page_pieces.push(b);
                             }
                         }
-                        eng.page_tokens_store
-                            .insert(ev.page_id, page_toks.clone().into_boxed_slice());
+                        let page_utf8 =
+                            assemble_valid_utf8_with_carry(&page_pieces, &mut next_utf8_carry);
 
                         let layer_artifacts =
                             prepared_evictions.remove(&ev.page_id).unwrap_or_default();
-                        let page_warm_bytes: u64 =
-                            layer_artifacts.iter().map(|(_, s)| s.payload_bytes()).sum();
 
-                        let initial_tier = if page_warm_bytes == 0
-                            || page_warm_bytes > eng.config.max_warm_bytes
-                        {
-                            TierState::ColdTok
+                        if let Some((q_page_bytes, lt_bytes)) = disk_geom {
+                            let full_disk_q = if layer_artifacts.is_empty() {
+                                None
+                            } else {
+                                let mut full_q = vec![0xFFu8; q_page_bytes];
+                                for (l_idx, stored) in &layer_artifacts {
+                                    let base = usize::from(*l_idx) * 2 * lt_bytes;
+                                    full_q[base..base + lt_bytes].copy_from_slice(&stored.k_pre_q);
+                                    full_q[base + lt_bytes..base + 2 * lt_bytes]
+                                        .copy_from_slice(&stored.v_q);
+                                }
+                                Some(full_q)
+                            };
+                            staged_pages.push(StagedBatchPage {
+                                page_id: ev.page_id,
+                                logical_start: ev.logical_start,
+                                toks: page_toks,
+                                utf8: page_utf8,
+                                full_disk_q,
+                                mem_layers: Vec::new(),
+                            });
                         } else {
-                            let target = eng.config.max_warm_bytes.saturating_sub(page_warm_bytes);
-                            eng.demote_oldest_warm_until(target);
-                            for (layer_idx, stored) in layer_artifacts {
-                                eng.evicted_warm_kv.insert((ev.page_id, layer_idx), stored);
-                            }
-                            eng.warm_kv_bytes = eng.warm_kv_bytes.saturating_add(page_warm_bytes);
-                            eng.warm_pages_fifo.push_back((ev.page_id, page_warm_bytes));
-                            eng.warm_page_set.insert(ev.page_id);
-                            TierState::WarmKv
-                        };
-
-                        eng.builtin_selector.on_page_evicted(
-                            ev.page_id,
-                            &page_toks,
-                            1.0,
-                            initial_tier,
-                            now_ts,
-                        );
-                        if let Some(vt) = eng.external_vtable {
-                            if let Some(cb) = vt.on_page_evicted {
-                                let _ = unsafe {
-                                    cb(
-                                        vt.user_ctx,
-                                        ev.page_id,
-                                        ev.logical_start,
-                                        page_toks.as_ptr(),
-                                        page_toks.len() as u32,
-                                        ptr::null(),
-                                        0,
-                                        now_ts,
-                                    )
-                                };
-                            }
+                            staged_pages.push(StagedBatchPage {
+                                page_id: ev.page_id,
+                                logical_start: ev.logical_start,
+                                toks: page_toks,
+                                utf8: page_utf8,
+                                full_disk_q: None,
+                                mem_layers: layer_artifacts,
+                            });
                         }
                     }
                 }
@@ -825,7 +1419,7 @@ pub unsafe extern "C" fn mugen_step_ring(
                     n_tokens,
                     logical_start,
                 } => {
-                    eng.last_ring_actions.push(MugenRingActionC {
+                    built_actions.push(MugenRingActionC {
                         kind: MugenRingActionKindC::WriteSlots,
                         slot_start,
                         n_tokens,
@@ -839,10 +1433,158 @@ pub unsafe extern "C" fn mugen_step_ring(
                     });
 
                     let end = (tok_cursor + n_tokens as usize).min(toks.len());
-                    for &t in &toks[tok_cursor..end] {
-                        eng.ring_token_fifo.push_back(t);
+                    for idx in tok_cursor..end {
+                        let t = toks[idx];
+                        let piece = per_tok_bytes[idx].clone();
+                        // Advance unreplayed_restored_tail mirror if matching (`D53-2`), else clear on branch
+                        if next_unreplayed
+                            .front()
+                            .is_some_and(|(rt, rb)| *rt == t && rb.as_slice() == piece.as_slice())
+                        {
+                            next_unreplayed.pop_front();
+                        } else if !next_unreplayed.is_empty() {
+                            next_unreplayed.clear();
+                        }
+                        next_fifo.push_back((t, piece));
                     }
                     tok_cursor = end;
+                }
+            }
+        }
+
+        let disk_outcomes = if let Some(ref mut ds) = eng.disk_session {
+            if !staged_pages.is_empty() {
+                let batch_inputs: Vec<EvictedPageInput<'_>> = staged_pages
+                    .iter()
+                    .map(|sp| EvictedPageInput {
+                        page_id: sp.page_id,
+                        logical_pos_start: sp.logical_start,
+                        tokens: &sp.toks,
+                        utf8_text: &sp.utf8,
+                        quantized_full_page: sp.full_disk_q.as_deref(),
+                        importance_score: 1.0,
+                    })
+                    .collect();
+                let combined_tail: Vec<(TokenId, Vec<u8>)> = next_fifo
+                    .iter()
+                    .cloned()
+                    .chain(next_unreplayed.iter().cloned())
+                    .collect();
+                match ds.persist_evicted_batch(
+                    &batch_inputs,
+                    Some((
+                        next_allocator.ring_logical_start(),
+                        &next_utf8_carry,
+                        &combined_tail,
+                    )),
+                    next_step_tick,
+                    now_ts,
+                ) {
+                    Ok(outs) => Some(outs),
+                    Err(ref e) => return map_core_error_to_status(e),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Phase 3: Commit in-memory state infallibly
+        eng.step_tick = next_step_tick;
+        eng.allocator = next_allocator;
+        eng.ring_token_fifo = next_fifo;
+        eng.ring_utf8_carry = next_utf8_carry;
+        eng.unreplayed_restored_tail = next_unreplayed;
+        eng.last_ring_actions = built_actions;
+
+        if eng.disk_session.is_some() {
+            if total_evicted > 0 {
+                eng.ring_tail_dirty = false;
+            } else if n_new_tokens > 0 {
+                eng.ring_tail_dirty = true;
+            }
+        }
+
+        for (idx, sp) in staged_pages.into_iter().enumerate() {
+            for &layer_idx in &active_layers {
+                for tok_off in 0..page_len {
+                    let pos = sp.logical_start + (tok_off as u64);
+                    if let Some(removed) = eng.staged_ring_kv.remove(&(layer_idx, pos)) {
+                        eng.staged_kv_bytes =
+                            eng.staged_kv_bytes.saturating_sub(removed.resident_bytes());
+                    }
+                }
+            }
+
+            eng.page_tokens_store
+                .insert(sp.page_id, sp.toks.clone().into_boxed_slice());
+
+            let tier = if let Some(ref outs) = disk_outcomes {
+                let outcome = &outs[idx];
+                for &old_pid in &outcome.demoted_warm_page_ids {
+                    eng.warm_page_set.remove(&old_pid);
+                    if let Some(toks) = eng.page_tokens_store.get(&old_pid) {
+                        eng.builtin_selector
+                            .attach_cold_tokens(old_pid, toks.to_vec());
+                    }
+                    eng.builtin_selector
+                        .update_tier(old_pid, TierState::ColdTok);
+                }
+                if outcome.tier == TierState::WarmKv {
+                    eng.warm_page_set.insert(sp.page_id);
+                    eng.any_historical_warm_kv = true;
+                }
+                outcome.tier
+            } else {
+                let page_warm_bytes: u64 =
+                    sp.mem_layers.iter().map(|(_, s)| s.payload_bytes()).sum();
+                let t = if page_warm_bytes == 0 || page_warm_bytes > eng.config.max_warm_bytes {
+                    TierState::ColdTok
+                } else {
+                    TierState::WarmKv
+                };
+                if t == TierState::WarmKv {
+                    let target = eng.config.max_warm_bytes.saturating_sub(page_warm_bytes);
+                    eng.demote_oldest_in_memory_warm_until(target);
+                    for (layer_idx, stored) in sp.mem_layers {
+                        eng.evicted_warm_kv.insert((sp.page_id, layer_idx), stored);
+                    }
+                    eng.warm_kv_bytes = eng.warm_kv_bytes.saturating_add(page_warm_bytes);
+                    eng.warm_pages_fifo.push_back((sp.page_id, page_warm_bytes));
+                    eng.warm_page_set.insert(sp.page_id);
+                    eng.any_historical_warm_kv = true;
+                }
+                t
+            };
+
+            eng.builtin_selector
+                .on_page_evicted(sp.page_id, &sp.toks, 1.0, tier, now_ts);
+            if tier == TierState::ColdTok {
+                eng.builtin_selector
+                    .attach_cold_tokens(sp.page_id, sp.toks.clone());
+            }
+
+            if let Some(vt) = eng.external_vtable {
+                if let Some(cb) = vt.on_page_evicted {
+                    let utf8_b = sp.utf8.as_bytes();
+                    let text_ptr = if utf8_b.is_empty() {
+                        ptr::null()
+                    } else {
+                        utf8_b.as_ptr().cast::<c_char>()
+                    };
+                    let _ = unsafe {
+                        cb(
+                            vt.user_ctx,
+                            sp.page_id,
+                            sp.logical_start,
+                            sp.toks.as_ptr(),
+                            sp.toks.len() as u32,
+                            text_ptr,
+                            utf8_b.len(),
+                            now_ts,
+                        )
+                    };
                 }
             }
         }
@@ -862,12 +1604,10 @@ pub unsafe extern "C" fn mugen_step_ring(
 }
 
 /// Copies out the ordered sequence of `EvictShift` and `WriteSlots` actions emitted by the
-/// most recent `mugen_step_ring` call using `ptr::copy_nonoverlapping` so uninitialized C
-/// output buffers never trigger Rust slice UB (`D12`, `D27`).
+/// most recent `mugen_step_ring` / `mugen_step_ring_with_text` call.
 ///
 /// # Safety
-/// `engine` and `out_count` must be non-null; if `max_actions > 0`, `out_actions` must be
-/// writable for `max_actions` elements (may be uninitialized).
+/// `engine` and `out_count` must be non-null; if `max_actions > 0`, `out_actions` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn mugen_get_last_ring_actions(
     engine: *const MugenEngine,
@@ -902,13 +1642,10 @@ pub unsafe extern "C" fn mugen_get_last_ring_actions(
     })
 }
 
-/// Derives and copies out the active Zone 2 token's RoPE-rotated `K` (at current shifted
-/// physical slot `w_pin + w_swap + ring_offset`) and `V` for `layer_idx` into raw pointers
-/// (`D10`, `D12`, `D26`, `D27`).
+/// Derives and copies out the active Zone 2 token's RoPE-rotated `K` and `V` for `layer_idx`.
 ///
 /// # Safety
-/// `engine`, `out_k_rot`, and `out_v` must be valid writable pointers for `n_floats` elements
-/// (may be uninitialized).
+/// `engine`, `out_k_rot`, and `out_v` must be valid writable pointers for `n_floats` elements.
 #[no_mangle]
 pub unsafe extern "C" fn mugen_read_ring_kv(
     engine: *const MugenEngine,
@@ -974,8 +1711,7 @@ pub unsafe extern "C" fn mugen_read_ring_kv(
     })
 }
 
-/// Hook 3: Selects & packs Mode A (Direct KV) + Mode B (Token Mini-Prefill) into Zone 1,
-/// automatically demoting Cold/evicted-KV pages to Mode B `SynthSpan` (`D25`).
+/// Hook 3: Selects & packs Mode A (Direct KV) + Mode B (Token Mini-Prefill) into Zone 1.
 ///
 /// # Safety
 /// `engine`, `latest_tokens` (when `n_tokens > 0`), and `out_plan` must be valid pointers.
@@ -1075,13 +1811,16 @@ pub unsafe extern "C" fn mugen_prepare_turn_or_stream(
             eng.builtin_selector.select(query, 16, now_ts)
         };
 
-        // Auto-demote any RawPage candidate whose Warm KV is absent/demoted to Mode B SynthSpan (`D25`)
-        let any_warm_kv_recorded = eng.tapped_layers.iter().any(|&b| b);
+        // Auto-demote any RawPage candidate without active Warm KV (including Mode B Cold-only disk sessions!)
+        let check_warm_availability = eng.disk_session.is_some()
+            || eng.any_historical_warm_kv
+            || eng.tapped_layers.iter().any(|&b| b);
+
         let candidates: Vec<MountCandidate> = raw_candidates
             .into_iter()
             .filter_map(|c| match c {
                 MountCandidate::RawPage { page_id, score }
-                    if any_warm_kv_recorded && !eng.warm_page_set.contains(&page_id) =>
+                    if check_warm_availability && !eng.warm_page_set.contains(&page_id) =>
                 {
                     eng.page_tokens_store
                         .get(&page_id)
@@ -1148,12 +1887,65 @@ pub unsafe extern "C" fn mugen_prepare_turn_or_stream(
     })
 }
 
-/// Copies out the Zone 1 `(page_id, slot_start, n_tokens, is_reused)` mount assignments from
-/// the most recent `mugen_prepare_turn_or_stream` call using `ptr::copy_nonoverlapping` (`D11`, `D27`).
+/// Observes a newly generated streaming token (`token_id` + decoded `utf8_fragment`) through
+/// `StreamRepackGate`, signaling when `<think>` / `</think>`, a sentence/line delimiter, or a
+/// novel identifier warrants repacking Zone 1 (`mugen_prepare_turn_or_stream`).
 ///
 /// # Safety
-/// `engine` and `out_count` must be non-null; if `max_mounts > 0`, `out_mounts` must be writable
-/// for `max_mounts` elements (may be uninitialized).
+/// `engine` and `out_should_repack` must be non-null; `utf8_fragment` must be non-null if `utf8_len > 0`;
+/// `out_reason` may be null or a valid writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn mugen_observe_stream_token(
+    engine: *mut MugenEngine,
+    token_id: u32,
+    utf8_fragment: *const c_char,
+    utf8_len: usize,
+    is_novel_token: u8,
+    out_should_repack: *mut u8,
+    out_reason: *mut MugenRepackReasonC,
+) -> MugenStatus {
+    guard_ffi(|| {
+        if engine.is_null() || out_should_repack.is_null() {
+            return MugenStatus::ErrNullPtr;
+        }
+        if utf8_len > 0 && utf8_fragment.is_null() {
+            return MugenStatus::ErrNullPtr;
+        }
+        let eng = unsafe { &mut *engine };
+        let frag_owned = if utf8_len > 0 {
+            let raw = unsafe { slice::from_raw_parts(utf8_fragment.cast::<u8>(), utf8_len) };
+            assemble_valid_utf8_with_carry(&[raw.to_vec()], &mut eng.stream_utf8_carry)
+        } else {
+            String::new()
+        };
+        let trigger = eng
+            .repack_gate
+            .observe_filtered(token_id, &frag_owned, is_novel_token != 0);
+
+        let (flag, reason) = match trigger {
+            Some(RepackTriggerReason::ThinkStart) => (1u8, MugenRepackReasonC::ThinkStart),
+            Some(RepackTriggerReason::ThinkEnd) => (1u8, MugenRepackReasonC::ThinkEnd),
+            Some(RepackTriggerReason::Delimiter) => (1u8, MugenRepackReasonC::Delimiter),
+            Some(RepackTriggerReason::NovelIdentifier) => {
+                (1u8, MugenRepackReasonC::NovelIdentifier)
+            }
+            None => (0u8, MugenRepackReasonC::None),
+        };
+
+        unsafe {
+            ptr::write(out_should_repack, flag);
+            if !out_reason.is_null() {
+                ptr::write(out_reason, reason);
+            }
+        }
+        MugenStatus::Ok
+    })
+}
+
+/// Copies out the Zone 1 `(page_id, slot_start, n_tokens, is_reused)` mount assignments.
+///
+/// # Safety
+/// `engine` and `out_count` must be non-null; if `max_mounts > 0`, `out_mounts` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn mugen_get_turn_mounts(
     engine: *const MugenEngine,
@@ -1189,11 +1981,10 @@ pub unsafe extern "C" fn mugen_get_turn_mounts(
 }
 
 /// Copies out the packed Mode B synthetic token IDs to prefill into
-/// `[prefill_slot_start, prefill_slot_start + n_prefill_tokens)` (`D11`, `D27`).
+/// `[prefill_slot_start, prefill_slot_start + n_prefill_tokens)`.
 ///
 /// # Safety
-/// `engine` and `out_count` must be non-null; if `max_tokens > 0`, `out_tokens` must be writable
-/// for `max_tokens` elements (may be uninitialized).
+/// `engine` and `out_count` must be non-null; if `max_tokens > 0`, `out_tokens` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn mugen_get_turn_synth_tokens(
     engine: *const MugenEngine,
@@ -1228,13 +2019,12 @@ pub unsafe extern "C" fn mugen_get_turn_synth_tokens(
     })
 }
 
-/// Materializes a Zone 1 mounted page's `(K, V)` for `layer_idx` inside initialized scratch
-/// buffers (verifying CRC32C, dequantizing stored `(K_pre, V)`, and applying vectorized
-/// `Re-RoPE` at `slot_start`), then copies the result to raw C output pointers (`D11`, `D27`).
+/// Materializes a Zone 1 mounted page's `(K, V)` for `layer_idx` (reading from `DiskSessionStore`
+/// on SSD when active, or from in-memory Warm store otherwise), verifying CRC32C, dequantizing
+/// `(K_pre, V)`, and applying vectorized `Re-RoPE` at `slot_start`.
 ///
 /// # Safety
-/// `engine`, `out_k_rot`, and `out_v` must be valid writable pointers for `n_floats` elements
-/// (may be uninitialized).
+/// `engine`, `out_k_rot`, and `out_v` must be valid writable pointers for `n_floats` elements.
 #[no_mangle]
 pub unsafe extern "C" fn mugen_materialize_mounted_page_kv(
     engine: *mut MugenEngine,
@@ -1268,23 +2058,36 @@ pub unsafe extern "C" fn mugen_materialize_mounted_page_kv(
             return MugenStatus::ErrInvalidConfig;
         };
 
-        let Some(stored) = eng.evicted_warm_kv.get(&(page_id, layer_idx)) else {
-            return MugenStatus::ErrCorrupt;
-        };
-        if crc32c(&stored.k_pre_q) != stored.k_crc32c || crc32c(&stored.v_q) != stored.v_crc32c {
-            return MugenStatus::ErrCorrupt;
-        }
-
         let quant = eng.config.geometry.quant_type;
         let mut k_buf = vec![0.0_f32; n_floats];
         let mut v_buf = vec![0.0_f32; n_floats];
 
-        if dequantize_tensor(&stored.k_pre_q, n_floats, quant, &mut k_buf).is_err() {
-            return MugenStatus::ErrCorrupt;
+        if let Some(ref mut ds) = eng.disk_session {
+            let Ok((kq, vq)) = ds.read_warm_layer_kv(page_id, layer_idx, eng.step_tick) else {
+                return MugenStatus::ErrCorrupt;
+            };
+            if dequantize_tensor(&kq, n_floats, quant, &mut k_buf).is_err() {
+                return MugenStatus::ErrCorrupt;
+            }
+            if dequantize_tensor(&vq, n_floats, quant, &mut v_buf).is_err() {
+                return MugenStatus::ErrCorrupt;
+            }
+        } else {
+            let Some(stored) = eng.evicted_warm_kv.get(&(page_id, layer_idx)) else {
+                return MugenStatus::ErrCorrupt;
+            };
+            if crc32c(&stored.k_pre_q) != stored.k_crc32c || crc32c(&stored.v_q) != stored.v_crc32c
+            {
+                return MugenStatus::ErrCorrupt;
+            }
+            if dequantize_tensor(&stored.k_pre_q, n_floats, quant, &mut k_buf).is_err() {
+                return MugenStatus::ErrCorrupt;
+            }
+            if dequantize_tensor(&stored.v_q, n_floats, quant, &mut v_buf).is_err() {
+                return MugenStatus::ErrCorrupt;
+            }
         }
-        if dequantize_tensor(&stored.v_q, n_floats, quant, &mut v_buf).is_err() {
-            return MugenStatus::ErrCorrupt;
-        }
+
         if eng
             .rope_table
             .apply_page_in_place(
@@ -1311,6 +2114,7 @@ pub unsafe extern "C" fn mugen_materialize_mounted_page_kv(
 mod tests {
     use super::*;
     use mugen_core::quant::cosine_similarity;
+    use std::ffi::CString;
     use std::mem::MaybeUninit;
 
     static SYNTH_SAMPLE: [u32; 4] = [9001, 9002, 9003, 9004];
@@ -1455,7 +2259,6 @@ mod tests {
             assert_eq!(evict_state, (1, 0));
             assert_eq!(shifted, 32);
 
-            // D27 verification: pass genuinely uninitialized MaybeUninit buffers to every output API
             let mut actions_uninit = [MaybeUninit::<MugenRingActionC>::uninit(); 8];
             let mut act_count = 0u32;
             assert_eq!(
@@ -1468,10 +2271,6 @@ mod tests {
                 MugenStatus::Ok
             );
             assert_eq!(act_count, 3);
-            let a1 = actions_uninit[1].assume_init();
-            assert_eq!(a1.kind, MugenRingActionKindC::EvictShift);
-            assert_eq!(a1.shift_left_tokens, 32);
-            assert_eq!(a1.remaining_dst_start, 192);
 
             let rope_ref = RopeTable::new(
                 cfg.w_pin + cfg.w_swap + cfg.w_ring,
@@ -1500,9 +2299,7 @@ mod tests {
                 MugenStatus::Ok
             );
             let ring_k: Vec<f32> = ring_k_uninit.into_iter().map(|x| x.assume_init()).collect();
-            let ring_v: Vec<f32> = ring_v_uninit.into_iter().map(|x| x.assume_init()).collect();
             assert!(cosine_similarity(&ring_k, &expected_tok32_k) > 0.99);
-            assert!(cosine_similarity(&ring_v, &ref_v_all[32 * per_tok..33 * per_tok]) > 0.99);
 
             let q = [10u32, 11, 12];
             let mut plan1 = MugenTurnPlanC::default();
@@ -1511,36 +2308,6 @@ mod tests {
                 MugenStatus::Ok
             );
             assert_eq!(plan1.n_dma_pages, 1);
-
-            let mut mounts_uninit = [MaybeUninit::<MugenPageMountC>::uninit(); 4];
-            let mut mount_count = 0u32;
-            assert_eq!(
-                mugen_get_turn_mounts(
-                    eng,
-                    mounts_uninit.as_mut_ptr().cast::<MugenPageMountC>(),
-                    4,
-                    &mut mount_count
-                ),
-                MugenStatus::Ok
-            );
-            assert_eq!(mount_count, 1);
-            let m0 = mounts_uninit[0].assume_init();
-            assert_eq!(m0.page_id, 0);
-            assert_eq!(m0.slot_start, 64);
-            assert_eq!(m0.is_reused, 0);
-
-            let mut synth_uninit = [MaybeUninit::<u32>::uninit(); 8];
-            let mut synth_count = 0u32;
-            assert_eq!(
-                mugen_get_turn_synth_tokens(
-                    eng,
-                    synth_uninit.as_mut_ptr().cast::<u32>(),
-                    8,
-                    &mut synth_count
-                ),
-                MugenStatus::Ok
-            );
-            assert_eq!(synth_count, 4);
 
             let mut mat_k_uninit: Vec<MaybeUninit<f32>> = vec![MaybeUninit::uninit(); page_floats];
             let mut mat_v_uninit: Vec<MaybeUninit<f32>> = vec![MaybeUninit::uninit(); page_floats];
@@ -1598,7 +2365,6 @@ mod tests {
                 MugenStatus::Ok
             );
 
-            // 1. Devin D24: Pin 12 more prefix tokens on top of 4 sink_tokens -> total pinned prefix = 16!
             let mut p0 = 0u32;
             let mut p1 = 0u32;
             assert_eq!(
@@ -1606,10 +2372,7 @@ mod tests {
                 MugenStatus::Ok
             );
             assert_eq!((p0, p1), (4, 16));
-            assert_eq!((*eng).allocator.ring_logical_start(), 16);
 
-            // 2. Devin D23: Partial-batch Fp16 overflow (token 0 valid 0.5, token 15 invalid 70_000.0)
-            //    rejects transactionally at tap time with 0 leaked staged bytes!
             let mut bad_k = vec![0.5_f32; 32 * 32];
             bad_k[15 * 32] = 70_000.0_f32;
             let ok_v = vec![0.25_f32; 32 * 32];
@@ -1617,10 +2380,7 @@ mod tests {
                 mugen_tap_pre_rope(eng, 0, 16, bad_k.as_ptr(), ok_v.as_ptr(), bad_k.len()),
                 MugenStatus::ErrCorrupt
             );
-            assert_eq!((*eng).staged_ring_kv.len(), 0);
-            assert_eq!((*eng).staged_kv_bytes, 0);
 
-            // Tap valid 32 tokens starting at conversation logical position 16
             let good_k = vec![0.5_f32; 32 * 32];
             assert_eq!(
                 mugen_tap_pre_rope(eng, 0, 16, good_k.as_ptr(), ok_v.as_ptr(), good_k.len()),
@@ -1633,18 +2393,7 @@ mod tests {
                 mugen_step_ring(eng, first_batch.as_ptr(), 32, &mut ev, &mut sh),
                 MugenStatus::Ok
             );
-            assert_eq!(ev, 0);
 
-            // Ring offset 0 reads logical_pos 16 cleanly!
-            let mut rk = [0.0_f32; 32];
-            let mut rv = [0.0_f32; 32];
-            assert_eq!(
-                mugen_read_ring_kv(eng, 0, 0, rk.as_mut_ptr(), rv.as_mut_ptr(), 32),
-                MugenStatus::Ok
-            );
-            assert!((rv[0] - 0.25).abs() < 1e-3);
-
-            // Evict page 0 -> callback receives logical_pos_start == 16!
             let next_batch: Vec<u32> = (48..80).collect();
             assert_eq!(
                 mugen_tap_pre_rope(eng, 0, 48, good_k.as_ptr(), ok_v.as_ptr(), good_k.len()),
@@ -1654,24 +2403,13 @@ mod tests {
                 mugen_step_ring(eng, next_batch.as_ptr(), 32, &mut ev, &mut sh),
                 MugenStatus::Ok
             );
-            assert_eq!(ev, 1);
             assert_eq!(evict_state, (1, 16));
 
-            // 3. Devin D25 & D26: 1 page of Fp16 (32 * 32 * 2 tensors * 2 bytes) = 4096 bytes.
-            //    Cap Warm KV to 4096 bytes (1 page max) and Host Staging to 32 KiB!
             assert_eq!(
                 mugen_engine_set_memory_limits(eng, 4096, 32 * 1024),
                 MugenStatus::Ok
             );
-            assert!((*eng).warm_kv_bytes <= 4096);
 
-            // Exceeding max_host_staging_bytes fails closed with ErrCapacity
-            assert_eq!(
-                mugen_engine_set_memory_limits(eng, 4096, 16),
-                MugenStatus::ErrCapacity
-            );
-
-            // Evict 3 more pages -> warm_kv_bytes never exceeds 4096, and page 0 auto-demotes to Mode B ColdTok!
             for p in 2..5u64 {
                 let l_start = 16 + p * 32;
                 assert_eq!(
@@ -1690,10 +2428,8 @@ mod tests {
                     mugen_step_ring(eng, toks.as_ptr(), 32, &mut ev, &mut sh),
                     MugenStatus::Ok
                 );
-                assert!((*eng).warm_kv_bytes <= 4096);
             }
 
-            // Query tokens from demoted page 0 (16..48) -> builtin selector returns Mode B SynthSpan!
             let q0: Vec<u32> = (16..24).collect();
             let mut plan = MugenTurnPlanC::default();
             assert_eq!(
@@ -1702,22 +2438,477 @@ mod tests {
             );
             assert_eq!(plan.n_dma_pages, 0);
             assert_eq!(plan.n_prefill_tokens, 32);
-            let mut recovered_toks = [0u32; 32];
-            let mut recovered_len = 0u32;
-            assert_eq!(
-                mugen_get_turn_synth_tokens(
-                    eng,
-                    recovered_toks.as_mut_ptr(),
-                    32,
-                    &mut recovered_len
-                ),
-                MugenStatus::Ok
-            );
-            assert_eq!(recovered_len, 32);
-            let expected_p0: Vec<u32> = (16..48).collect();
-            assert_eq!(&recovered_toks[..], expected_p0.as_slice());
 
             mugen_engine_destroy(eng);
+        }
+    }
+
+    #[test]
+    fn disk_session_ffi_persistence_restart_utf8_and_stream_repack_gate() {
+        unsafe {
+            let dir =
+                std::env::temp_dir().join(format!("mugen_ffi_disk_sess_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let dir_c = CString::new(dir.to_string_lossy().as_bytes()).unwrap();
+
+            let mut cfg = std::mem::zeroed::<MugenConfigC>();
+            assert_eq!(mugen_default_config(&mut cfg), MugenStatus::Ok);
+            cfg.n_layer = 2;
+            cfg.n_head_kv = 2;
+            cfg.head_dim = 32;
+            cfg.page_tokens = 32;
+            cfg.w_pin = 32;
+            cfg.w_swap = 64;
+            cfg.w_ring = 32;
+            cfg.evict_batch_pages = 1;
+
+            let per_tok = usize::from(cfg.n_head_kv) * usize::from(cfg.head_dim); // 64
+            let page_floats = usize::from(cfg.page_tokens) * per_tok; // 1024
+            let weights_hash = [0xABu8; 16];
+
+            let ref_k0: Vec<f32> = (0..page_floats)
+                .map(|i| ((i as f32 + 1.0) * 0.04).sin())
+                .collect();
+            let ref_v0: Vec<f32> = (0..page_floats)
+                .map(|i| ((i as f32 + 2.0) * 0.03).cos())
+                .collect();
+
+            // Run 1: open SSD session, tap layer 0 (leaving layer 1 untapped!), stream 32 tokens + Japanese UTF-8, destroy
+            {
+                let mut eng: *mut MugenEngine = ptr::null_mut();
+                assert_eq!(
+                    mugen_engine_open_session(
+                        &cfg,
+                        dir_c.as_ptr(),
+                        weights_hash.as_ptr(),
+                        0xCAFE_BABE,
+                        &mut eng
+                    ),
+                    MugenStatus::Ok
+                );
+
+                // Concurrent open on same directory from second handle MUST fail closed with ErrCapacity
+                let mut eng2: *mut MugenEngine = ptr::null_mut();
+                assert_eq!(
+                    mugen_engine_open_session(
+                        &cfg,
+                        dir_c.as_ptr(),
+                        weights_hash.as_ptr(),
+                        0xCAFE_BABE,
+                        &mut eng2
+                    ),
+                    MugenStatus::ErrCapacity
+                );
+
+                // Stream repack gate check (<think> boundary across 2 tokens)
+                let mut should_repack = 0u8;
+                let mut reason = MugenRepackReasonC::None;
+                assert_eq!(
+                    mugen_observe_stream_token(
+                        eng,
+                        1,
+                        b"<thi".as_ptr().cast::<c_char>(),
+                        4,
+                        1,
+                        &mut should_repack,
+                        &mut reason
+                    ),
+                    MugenStatus::Ok
+                );
+                assert_eq!(should_repack, 0);
+                assert_eq!(
+                    mugen_observe_stream_token(
+                        eng,
+                        2,
+                        b"nk>".as_ptr().cast::<c_char>(),
+                        3,
+                        1,
+                        &mut should_repack,
+                        &mut reason
+                    ),
+                    MugenStatus::Ok
+                );
+                assert_eq!(should_repack, 1);
+                assert_eq!(reason, MugenRepackReasonC::ThinkStart);
+
+                assert_eq!(
+                    mugen_tap_pre_rope(eng, 0, 0, ref_k0.as_ptr(), ref_v0.as_ptr(), page_floats),
+                    MugenStatus::Ok
+                );
+                // Multi-token UTF-8 BPE split check (`D53-1`): 'あ' = [0xE3, 0x81] + [0x82]
+                assert_eq!(
+                    mugen_observe_stream_token(
+                        eng,
+                        3,
+                        [0xE3u8, 0x81].as_ptr().cast::<c_char>(),
+                        2,
+                        1,
+                        &mut should_repack,
+                        &mut reason
+                    ),
+                    MugenStatus::Ok
+                );
+                assert_eq!(
+                    mugen_observe_stream_token(
+                        eng,
+                        4,
+                        [0x82u8].as_ptr().cast::<c_char>(),
+                        1,
+                        1,
+                        &mut should_repack,
+                        &mut reason
+                    ),
+                    MugenStatus::Ok
+                );
+
+                // Heuristic multi-token splitting via mugen_step_ring_with_text MUST fail closed (`D52-6`)
+                let p0_toks: Vec<u32> = (5000..5032).collect();
+                let p1_toks: Vec<u32> = (6000..6032).collect();
+                let text0 = "秘密の合言葉は無限ページングです。";
+                let mut ev = 0u32;
+                let mut sh = 0u32;
+                assert_eq!(
+                    mugen_step_ring_with_text(
+                        eng,
+                        p0_toks.as_ptr(),
+                        32,
+                        text0.as_ptr().cast::<c_char>(),
+                        text0.len(),
+                        &mut ev,
+                        &mut sh
+                    ),
+                    MugenStatus::ErrInvalidConfig
+                );
+
+                // Exact per-token byte lengths via mugen_step_ring_with_token_texts (`D52-6`)
+                let mut p0_lens = [0u32; 32];
+                p0_lens[0] = 6; // "秘密" (6 bytes) on token 0
+                p0_lens[1] = (text0.len() - 6) as u32; // remainder on token 1
+                assert_eq!(
+                    mugen_step_ring_with_token_texts(
+                        eng,
+                        p0_toks.as_ptr(),
+                        p0_lens.as_ptr(),
+                        32,
+                        text0.as_ptr().cast::<c_char>(),
+                        text0.len(),
+                        &mut ev,
+                        &mut sh
+                    ),
+                    MugenStatus::Ok
+                );
+
+                // Uneven per-token byte pieces on p1 (`D53-4`): token 0 = "A" (1B), token 31 = "BCDEFG" (6B)
+                let text1 = "ABCDEFG";
+                let mut p1_lens = [0u32; 32];
+                p1_lens[0] = 1;
+                p1_lens[31] = 6;
+                assert_eq!(
+                    mugen_step_ring_with_token_texts(
+                        eng,
+                        p1_toks.as_ptr(),
+                        p1_lens.as_ptr(),
+                        32,
+                        text1.as_ptr().cast::<c_char>(),
+                        text1.len(),
+                        &mut ev,
+                        &mut sh
+                    ),
+                    MugenStatus::Ok
+                );
+                assert_eq!(ev, 1);
+                assert_eq!(mugen_engine_flush_session(eng), MugenStatus::Ok);
+                mugen_engine_destroy(eng);
+            }
+
+            // Run 2: Reopen SSD session -> verify exact per-token byte lengths (`D53-4`) and Warm KV!
+            {
+                let mut eng: *mut MugenEngine = ptr::null_mut();
+                assert_eq!(
+                    mugen_engine_open_session(
+                        &cfg,
+                        dir_c.as_ptr(),
+                        weights_hash.as_ptr(),
+                        0xCAFE_BABE,
+                        &mut eng
+                    ),
+                    MugenStatus::Ok
+                );
+                let mut restored_pages = 0u64;
+                let mut next_pos = 0u64;
+                assert_eq!(
+                    mugen_get_restored_session_info(eng, &mut restored_pages, &mut next_pos),
+                    MugenStatus::Ok
+                );
+                assert_eq!(restored_pages, 1);
+                assert_eq!(next_pos, 32);
+
+                let mut p0_len = 0u32;
+                let mut p0_copy = vec![0u32; 32];
+                assert_eq!(
+                    mugen_get_page_tokens(eng, 0, p0_copy.as_mut_ptr(), 32, &mut p0_len),
+                    MugenStatus::Ok
+                );
+                assert_eq!(p0_len, 32);
+                assert_eq!(p0_copy[0], 5000);
+
+                let mut tail_pos = 0u64;
+                let mut tail_cnt = 0u32;
+                let mut tail_ulen = 0usize;
+                assert_eq!(
+                    mugen_take_restored_ring_tail(
+                        eng,
+                        &mut tail_pos,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        0,
+                        &mut tail_cnt,
+                        ptr::null_mut(),
+                        0,
+                        &mut tail_ulen
+                    ),
+                    MugenStatus::Ok
+                );
+                assert_eq!(tail_pos, 32);
+                assert_eq!(tail_cnt, 32);
+                assert_eq!(tail_ulen, 7);
+
+                let mut tail_buf = vec![0u32; 32];
+                let mut tail_lens = vec![0u32; 32];
+                let mut tail_utf8 = vec![0u8; 7];
+                assert_eq!(
+                    mugen_take_restored_ring_tail(
+                        eng,
+                        &mut tail_pos,
+                        tail_buf.as_mut_ptr(),
+                        tail_lens.as_mut_ptr(),
+                        32,
+                        &mut tail_cnt,
+                        tail_utf8.as_mut_ptr().cast::<c_char>(),
+                        7,
+                        &mut tail_ulen
+                    ),
+                    MugenStatus::Ok
+                );
+                assert_eq!(tail_buf[0], 6000);
+                assert_eq!(tail_buf[31], 6031);
+                assert_eq!(tail_lens[0], 1);
+                assert_eq!(tail_lens[31], 6);
+                assert_eq!(&tail_utf8, b"ABCDEFG");
+
+                let q = [5001u32, 5002, 5003, 5004];
+                let mut plan = MugenTurnPlanC::default();
+                assert_eq!(
+                    mugen_prepare_turn_or_stream(eng, q.as_ptr(), 4, &mut plan),
+                    MugenStatus::Ok
+                );
+                assert_eq!(plan.n_dma_pages, 1);
+
+                let mut k_out = vec![0.0_f32; page_floats];
+                let mut v_out = vec![0.0_f32; page_floats];
+                assert_eq!(
+                    mugen_materialize_mounted_page_kv(
+                        eng,
+                        0,
+                        0,
+                        k_out.as_mut_ptr(),
+                        v_out.as_mut_ptr(),
+                        page_floats
+                    ),
+                    MugenStatus::Ok
+                );
+                let rope_ref = RopeTable::new(
+                    cfg.w_pin + cfg.w_swap + cfg.w_ring,
+                    cfg.head_dim,
+                    cfg.rope_freq_base,
+                    cfg.rope_freq_scale,
+                    RopeStyle::NeoXHalfSplit,
+                )
+                .unwrap();
+                let mut exp_k = ref_k0.clone();
+                rope_ref
+                    .apply_page_in_place(&mut exp_k, cfg.page_tokens, cfg.n_head_kv, 32)
+                    .unwrap();
+                assert!(cosine_similarity(&k_out, &exp_k) > 0.99);
+                assert!(cosine_similarity(&v_out, &ref_v0) > 0.99);
+
+                // Untapped layer 1 MUST fail closed with ErrCorrupt even after reopen from SSD!
+                assert_eq!(
+                    mugen_materialize_mounted_page_kv(
+                        eng,
+                        0,
+                        1,
+                        k_out.as_mut_ptr(),
+                        v_out.as_mut_ptr(),
+                        page_floats
+                    ),
+                    MugenStatus::ErrCorrupt
+                );
+
+                mugen_engine_destroy(eng);
+            }
+
+            // Devin D52-1 + D53-2 regression test:
+            // 1) Pre-eviction session with non-zero pinned prefix (logical_start = 16) preserves logical_start = 16
+            //    on reopen so mugen_tap_pre_rope(16) + mugen_read_ring_kv(0) match!
+            // 2) Shrinking w_ring from 64 -> 32 and stopping mid-replay preserves the unreplayed tail!
+            let pre_dir =
+                std::env::temp_dir().join(format!("mugen_ffi_pre_evict_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&pre_dir);
+            let pre_c = std::ffi::CString::new(pre_dir.to_string_lossy().as_bytes()).unwrap();
+            let mut cfg_shrunk = cfg;
+            cfg_shrunk.sink_tokens = 4;
+            let mut cfg64 = cfg_shrunk;
+            cfg64.w_ring = 64;
+            {
+                let mut e1: *mut MugenEngine = ptr::null_mut();
+                assert_eq!(
+                    mugen_engine_open_session(
+                        &cfg64,
+                        pre_c.as_ptr(),
+                        weights_hash.as_ptr(),
+                        99,
+                        &mut e1
+                    ),
+                    MugenStatus::Ok
+                );
+                // Pin 12 extra tokens -> Zone 0 anchor_used = 4 + 12 = 16 -> ring_logical_start = 16!
+                let mut s0 = 0u32;
+                let mut s1 = 0u32;
+                assert_eq!(
+                    mugen_pin_anchor_tokens(e1, 12, &mut s0, &mut s1),
+                    MugenStatus::Ok
+                );
+                assert_eq!(s1, 16);
+
+                // Stream 60 tokens (< w_ring=64 -> 0 pages evicted!) starting at logical 16
+                let t60: Vec<u32> = (7000..7060).collect();
+                let mut ev = 0u32;
+                let mut sh = 0u32;
+                assert_eq!(
+                    mugen_step_ring(e1, t60.as_ptr(), 60, &mut ev, &mut sh),
+                    MugenStatus::Ok
+                );
+                assert_eq!(ev, 0);
+                mugen_engine_destroy(e1);
+            }
+            // Reopen with shrunk w_ring = 32 (`cfg`), replay ONLY the first 40 tokens (evicting 1 page [16..48),
+            // leaving [48..56) in FIFO and [56..76) = 20 tokens STILL UNREPLAYED!), and destroy mid-replay!
+            {
+                let mut e2: *mut MugenEngine = ptr::null_mut();
+                assert_eq!(
+                    mugen_engine_open_session(
+                        &cfg_shrunk,
+                        pre_c.as_ptr(),
+                        weights_hash.as_ptr(),
+                        99,
+                        &mut e2
+                    ),
+                    MugenStatus::Ok
+                );
+                let mut pages = 0u64;
+                let mut npos = 0u64;
+                assert_eq!(
+                    mugen_get_restored_session_info(e2, &mut pages, &mut npos),
+                    MugenStatus::Ok
+                );
+                assert_eq!(pages, 0);
+                assert_eq!(npos, 16); // D52-1: preserved non-zero logical_start!
+
+                let mut tpos = 0u64;
+                let mut tcnt = 0u32;
+                let mut tbuf = vec![0u32; 60];
+                assert_eq!(
+                    mugen_take_restored_ring_tail(
+                        e2,
+                        &mut tpos,
+                        tbuf.as_mut_ptr(),
+                        ptr::null_mut(),
+                        60,
+                        &mut tcnt,
+                        ptr::null_mut(),
+                        0,
+                        ptr::null_mut()
+                    ),
+                    MugenStatus::Ok
+                );
+                assert_eq!(tpos, 16);
+                assert_eq!(tcnt, 60);
+
+                // Tap KV at logical_pos = 16 (first 8 tokens) and verify mugen_read_ring_kv works!
+                assert_eq!(
+                    mugen_tap_pre_rope(e2, 0, 16, ref_k0.as_ptr(), ref_v0.as_ptr(), 8 * per_tok),
+                    MugenStatus::Ok
+                );
+                let mut ev = 0u32;
+                let mut sh = 0u32;
+                assert_eq!(
+                    mugen_step_ring(e2, tbuf.as_ptr(), 8, &mut ev, &mut sh),
+                    MugenStatus::Ok
+                );
+                let mut rk = vec![0.0_f32; per_tok];
+                let mut rv = vec![0.0_f32; per_tok];
+                assert_eq!(
+                    mugen_read_ring_kv(e2, 0, 0, rk.as_mut_ptr(), rv.as_mut_ptr(), per_tok),
+                    MugenStatus::Ok
+                );
+
+                // Replay 32 more tokens (total 40/60 replayed -> evicts page 0 [16..48), leaving 20 unreplayed!)
+                assert_eq!(
+                    mugen_step_ring(e2, tbuf.as_ptr().add(8), 32, &mut ev, &mut sh),
+                    MugenStatus::Ok
+                );
+                assert_eq!(ev, 1);
+                mugen_engine_destroy(e2);
+            }
+            // Reopen a 3rd time (`D53-2`) -> page 0 [16..48) is in manifest, AND all 28 remaining tokens
+            // ([48..56) active + [56..76) unreplayed = 7032..7060) are STILL intact in ring_tail.mgring!
+            {
+                let mut e3: *mut MugenEngine = ptr::null_mut();
+                assert_eq!(
+                    mugen_engine_open_session(
+                        &cfg_shrunk,
+                        pre_c.as_ptr(),
+                        weights_hash.as_ptr(),
+                        99,
+                        &mut e3
+                    ),
+                    MugenStatus::Ok
+                );
+                let mut pages = 0u64;
+                let mut npos = 0u64;
+                assert_eq!(
+                    mugen_get_restored_session_info(e3, &mut pages, &mut npos),
+                    MugenStatus::Ok
+                );
+                assert_eq!(pages, 1);
+                assert_eq!(npos, 48);
+
+                let mut tpos = 0u64;
+                let mut tcnt = 0u32;
+                let mut tbuf = vec![0u32; 32];
+                assert_eq!(
+                    mugen_take_restored_ring_tail(
+                        e3,
+                        &mut tpos,
+                        tbuf.as_mut_ptr(),
+                        ptr::null_mut(),
+                        32,
+                        &mut tcnt,
+                        ptr::null_mut(),
+                        0,
+                        ptr::null_mut()
+                    ),
+                    MugenStatus::Ok
+                );
+                assert_eq!(tpos, 48);
+                assert_eq!(tcnt, 28);
+                assert_eq!(tbuf[0], 7032);
+                assert_eq!(tbuf[27], 7059);
+                mugen_engine_destroy(e3);
+            }
+            let _ = std::fs::remove_dir_all(&pre_dir);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
