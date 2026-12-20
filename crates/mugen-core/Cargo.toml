@@ -1,0 +1,9 @@
+[package]
+name = "mugen-core"
+description = "Zero-dependency safe Rust virtual KV & out-of-core context paging core for Mugen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]

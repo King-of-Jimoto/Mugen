@@ -1,0 +1,5 @@
+/target/
+*.mgpage
+*.mgidx
+*.mgtok
+*.tmp
