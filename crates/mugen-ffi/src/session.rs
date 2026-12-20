@@ -79,6 +79,11 @@ pub struct DiskSessionStore {
     next_logical_pos: LogicalPos,
     manifest_dirty: bool,
     pending_dir_sync: bool,
+    pending_compaction: bool,
+    pending_cfg_persist: Option<Option<u64>>,
+    unconfirmed_protected_slots: HashSet<u64>,
+    #[cfg(test)]
+    fail_dir_sync_remaining: usize,
 }
 
 impl DiskSessionStore {
@@ -225,6 +230,11 @@ impl DiskSessionStore {
                 next_logical_pos: 0,
                 manifest_dirty: false,
                 pending_dir_sync: false,
+                pending_compaction: false,
+                pending_cfg_persist: None,
+                unconfirmed_protected_slots: HashSet::new(),
+                #[cfg(test)]
+                fail_dir_sync_remaining: 0,
             });
         }
 
@@ -237,6 +247,9 @@ impl DiskSessionStore {
 
         let manifest_raw = read_bounded_manifest_bytes(&manifest_path)?;
         let mut manifest = ManifestIndex::from_bytes(&manifest_raw)?;
+        // Durably pin the observed `manifest.mgidx` directory entry before any reopen WAL or Warm KV
+        // truncation can shrink files below a not-yet-synced manifest replacement (`D52-R2-1`, `D52-R3-1`).
+        sync_parent_dir(&manifest_path)?;
         let raw_ring_tail = read_ring_tail_file(&ring_tail_path)?;
         let ring_tail_has_tokens = raw_ring_tail
             .as_ref()
@@ -380,7 +393,13 @@ impl DiskSessionStore {
             Some(mut tail) => {
                 if next_page_id > 0 && tail.logical_start < next_logical_pos {
                     let overlap = next_logical_pos - tail.logical_start;
-                    if overlap >= tail.entries.len() as u64 {
+                    if overlap > tail.entries.len() as u64 {
+                        // Devin D52-R3-2: Strictly exceeding `tail.entries.len()` means unrecorded tokens
+                        // were evicted past the end of this stale `ring_tail.mgring`, so any partial UTF-8
+                        // prefix from the old tail must be discarded rather than carried across the gap!
+                        tail.entries.clear();
+                        tail.utf8_carry.clear();
+                    } else if overlap == tail.entries.len() as u64 {
                         let drained_all: Vec<Vec<u8>> =
                             tail.entries.drain(..).map(|(_, b)| b).collect();
                         let _ = assemble_valid_utf8_with_carry(&drained_all, &mut tail.utf8_carry);
@@ -579,6 +598,11 @@ impl DiskSessionStore {
             next_logical_pos,
             manifest_dirty: false,
             pending_dir_sync: false,
+            pending_compaction: false,
+            pending_cfg_persist: None,
+            unconfirmed_protected_slots: HashSet::new(),
+            #[cfg(test)]
+            fail_dir_sync_remaining: 0,
         };
         store.compact_and_truncate_warm_file()?;
         Ok(store)
@@ -663,76 +687,184 @@ impl DiskSessionStore {
         self.manifest.get(page_id).map(|e| e.tier)
     }
 
-    pub fn set_max_warm_bytes(&mut self, new_max_warm_bytes: u64) -> Result<Vec<PageId>> {
-        self.max_warm_bytes = new_max_warm_bytes;
-        let mut demoted_ids = Vec::new();
+    fn warm_slots_of(manifest: &ManifestIndex, aligned_page_bytes: u64) -> HashSet<u64> {
+        manifest
+            .entries()
+            .into_iter()
+            .filter_map(|e| {
+                if e.tier == TierState::WarmKv && e.kvpage_offset >= DISK_PAGE_ALIGN {
+                    Some((e.kvpage_offset - DISK_PAGE_ALIGN) / aligned_page_bytes)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
 
-        if new_max_warm_bytes < DISK_PAGE_ALIGN.saturating_add(self.aligned_page_bytes) {
-            for entry in self
-                .manifest
-                .entries()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>()
-            {
-                if entry.tier == TierState::WarmKv {
-                    demoted_ids.push(entry.page_id);
-                    if let Some(m) = self.manifest.get_mut(entry.page_id) {
+    fn protected_min_slots(&self) -> u64 {
+        self.unconfirmed_protected_slots
+            .iter()
+            .copied()
+            .map(|s| s.saturating_add(1))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn try_confirm_parent_dir_sync(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_dir_sync_remaining > 0 {
+            self.fail_dir_sync_remaining -= 1;
+            self.pending_dir_sync = true;
+            return Err(MugenError::from(std::io::Error::other(
+                "injected parent directory sync failure",
+            )));
+        }
+
+        match sync_parent_dir(&self.manifest_path) {
+            Ok(()) => {
+                self.pending_dir_sync = false;
+                self.unconfirmed_protected_slots.clear();
+                Ok(())
+            }
+            Err(e) => {
+                self.pending_dir_sync = true;
+                Err(e)
+            }
+        }
+    }
+
+    pub fn set_max_warm_bytes(&mut self, new_max_warm_bytes: u64) -> Result<Vec<PageId>> {
+        if self.pending_dir_sync {
+            let _ = self.try_confirm_parent_dir_sync();
+        }
+
+        let mut staged_manifest = self.manifest.clone();
+        let mut demoted_ids = Vec::new();
+        let staged_mgr =
+            if new_max_warm_bytes < DISK_PAGE_ALIGN.saturating_add(self.aligned_page_bytes) {
+                for entry in staged_manifest
+                    .entries()
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                {
+                    if entry.tier == TierState::WarmKv {
+                        demoted_ids.push(entry.page_id);
+                        if let Some(m) = staged_manifest.get_mut(entry.page_id) {
+                            m.tier = TierState::ColdTok;
+                            m.kvpage_offset = 0;
+                            m.kvpage_len = 0;
+                            m.payload_crc32c = 0;
+                        }
+                    }
+                }
+                None
+            } else if let Some(ref cur_mgr) = self.tier_mgr {
+                let mut mgr = cur_mgr.clone();
+                demoted_ids = mgr.compact_to_quota(new_max_warm_bytes)?;
+                for &pid in &demoted_ids {
+                    if let Some(m) = staged_manifest.get_mut(pid) {
                         m.tier = TierState::ColdTok;
                         m.kvpage_offset = 0;
                         m.kvpage_len = 0;
                         m.payload_crc32c = 0;
                     }
                 }
-            }
-            self.tier_mgr = None;
-        } else if let Some(ref mut mgr) = self.tier_mgr {
-            demoted_ids = mgr.compact_to_quota(new_max_warm_bytes)?;
-            for &pid in &demoted_ids {
-                if let Some(m) = self.manifest.get_mut(pid) {
-                    m.tier = TierState::ColdTok;
-                    m.kvpage_offset = 0;
-                    m.kvpage_len = 0;
-                    m.payload_crc32c = 0;
-                }
-            }
-        } else {
-            self.tier_mgr = Some(WarmColdTierManager::from_restored_entries(
-                new_max_warm_bytes,
-                self.aligned_page_bytes,
-                &self.manifest.entries(),
-            )?);
+                Some(mgr)
+            } else {
+                Some(WarmColdTierManager::from_restored_entries(
+                    new_max_warm_bytes,
+                    self.aligned_page_bytes,
+                    &staged_manifest.entries(),
+                )?)
+            };
+
+        // Pre-stage session_config.mgcfg BEFORE committing manifest demotions so pre-commit ENOSPC
+        // leaves both memory and disk untouched!
+        let encoded_cfg = encode_session_config_bytes(PersistedSessionConfig {
+            max_warm_bytes: Some(new_max_warm_bytes),
+        });
+        let (mut cfg_tmp_file, cfg_tmp_path) = open_unique_sibling_temp_inheriting_perms(
+            &self.session_cfg_path,
+            Some(&self.manifest_path),
+        )?;
+        let cfg_stage_res = (|| -> std::io::Result<()> {
+            cfg_tmp_file.write_all(&encoded_cfg)?;
+            cfg_tmp_file.sync_all()?;
+            Ok(())
+        })();
+        drop(cfg_tmp_file);
+        if let Err(ioe) = cfg_stage_res {
+            let _ = fs::remove_file(&cfg_tmp_path);
+            return Err(MugenError::from(ioe));
         }
 
         if !demoted_ids.is_empty() {
-            let tmp_man = self.manifest.stage_to_sibling_temp(&self.manifest_path)?;
+            let prev_warm_slots = Self::warm_slots_of(&self.manifest, self.aligned_page_bytes);
+            let tmp_man = match staged_manifest.stage_to_sibling_temp(&self.manifest_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = fs::remove_file(&cfg_tmp_path);
+                    return Err(e);
+                }
+            };
             if let Err(e) = fs::rename(&tmp_man, &self.manifest_path) {
                 let _ = fs::remove_file(&tmp_man);
+                let _ = fs::remove_file(&cfg_tmp_path);
                 return Err(MugenError::from(e));
             }
+            self.manifest = staged_manifest;
+            self.tier_mgr = staged_mgr;
+            self.max_warm_bytes = new_max_warm_bytes;
             self.manifest_dirty = false;
-            if sync_parent_dir(&self.manifest_path).is_err() {
-                self.pending_dir_sync = true;
+            self.unconfirmed_protected_slots.extend(prev_warm_slots);
+            if self.try_confirm_parent_dir_sync().is_err() {
+                self.pending_compaction = true;
+            }
+        } else {
+            self.tier_mgr = staged_mgr;
+            self.max_warm_bytes = new_max_warm_bytes;
+        }
+
+        if fs::rename(&cfg_tmp_path, &self.session_cfg_path).is_err() {
+            let _ = fs::remove_file(&cfg_tmp_path);
+            self.pending_cfg_persist = Some(Some(new_max_warm_bytes));
+        } else {
+            self.pending_cfg_persist = None;
+            if !self.pending_dir_sync && self.try_confirm_parent_dir_sync().is_err() {
+                self.pending_compaction = true;
             }
         }
-        self.compact_and_truncate_warm_file()?;
-        self.persist_max_warm_bytes_config(Some(new_max_warm_bytes))?;
+
+        if self.compact_and_truncate_warm_file().is_err() {
+            self.pending_compaction = true;
+        }
         Ok(demoted_ids)
     }
 
     fn compact_and_truncate_warm_file(&mut self) -> Result<()> {
+        // Devin D52-R3-1: NEVER relocate or truncate Warm KV slots referenced by a previously
+        // durable manifest until `sync_parent_dir` has confirmed the new manifest directory entry!
+        if self.pending_dir_sync && self.try_confirm_parent_dir_sync().is_err() {
+            self.pending_compaction = true;
+            return Ok(());
+        }
+
         let Some(ref mut mgr) = self.tier_mgr else {
             self.page_file.truncate_to_slots(0)?;
+            self.pending_compaction = false;
             return Ok(());
         };
         if mgr.warm_page_count() == 0 {
             self.page_file.truncate_to_slots(0)?;
+            self.pending_compaction = false;
             return Ok(());
         }
 
         let max_slots = mgr.max_warm_slots();
         let assignments = mgr.warm_slot_assignments();
         let mut committed_live: HashSet<u64> = assignments.iter().map(|&(_, s)| s).collect();
+        committed_live.extend(self.unconfirmed_protected_slots.iter().copied());
         let mut staged_manifest = self.manifest.clone();
         let mut staged_mgr = mgr.clone();
         let mut relocated_any = false;
@@ -763,23 +895,26 @@ impl DiskSessionStore {
         }
 
         if relocated_any {
+            let prev_warm_slots = Self::warm_slots_of(&self.manifest, self.aligned_page_bytes);
             self.page_file.sync_all()?;
             let tmp_man = staged_manifest.stage_to_sibling_temp(&self.manifest_path)?;
             if let Err(e) = fs::rename(&tmp_man, &self.manifest_path) {
                 let _ = fs::remove_file(&tmp_man);
                 return Err(MugenError::from(e));
             }
-            // Rename succeeded -> commit relocated state before parent dir sync (`D52-R2-1`)!
             self.manifest = staged_manifest;
             self.tier_mgr = Some(staged_mgr);
             self.manifest_dirty = false;
-            if sync_parent_dir(&self.manifest_path).is_err() {
-                self.pending_dir_sync = true;
+            self.unconfirmed_protected_slots.extend(prev_warm_slots);
+            // Only proceed to physical truncation once the relocated manifest directory entry is durable!
+            if self.try_confirm_parent_dir_sync().is_err() {
+                self.pending_compaction = true;
+                return Ok(());
             }
         }
 
         if let Some(ref cur_mgr) = self.tier_mgr {
-            let target_slots = cur_mgr.high_water_slots();
+            let target_slots = cur_mgr.high_water_slots().max(self.protected_min_slots());
             let expected_len = DISK_PAGE_ALIGN
                 .saturating_add(target_slots.saturating_mul(self.aligned_page_bytes));
             let actual_len = fs::metadata(self.session_dir.join("pages.mgpage"))?.len();
@@ -787,6 +922,7 @@ impl DiskSessionStore {
                 self.page_file.truncate_to_slots(target_slots)?;
             }
         }
+        self.pending_compaction = false;
         Ok(())
     }
 
@@ -815,14 +951,14 @@ impl DiskSessionStore {
         Ok((out.tier, out.demoted_warm_page_ids))
     }
 
-    /// Two-phase batch-atomic eviction persistence (`D52-3`, `D52-R2-1`, `D52-R2-2`):
-    /// - **Pre-Commit**: Appends WAL frames, writes disjoint Warm slots, and writes + `sync_all()`s
-    ///   BOTH `tmp_ring_tail` (if provided) AND `tmp_manifest`. Any error before or during
+    /// Two-phase batch-atomic eviction persistence (`D52-3`, `D52-R2-1`, `D52-R2-2`, `D52-R3-1`):
+    /// - **Pre-Commit**: Appends WAL frames, writes disjoint Warm slots (avoiding both current live
+    ///   slots and any `unconfirmed_protected_slots` from an earlier unconfirmed directory sync), and
+    ///   stages + `sync_all()`s `tmp_ring_tail` and `tmp_manifest`. Any failure before or during
     ///   `fs::rename(&tmp_manifest, &self.manifest_path)` rolls back WAL and leaves SSD & memory untouched.
-    /// - **Post-Commit**: Once `fs::rename(&tmp_manifest, &self.manifest_path)` succeeds, the batch IS
-    ///   committed (WAL is never truncated back!), `tmp_ring_tail` is renamed into place, and any
-    ///   post-commit directory sync or compaction error is deferred to `flush()` rather than causing
-    ///   `MugenEngine` and SSD to diverge.
+    /// - **Post-Commit**: Once `fs::rename(&tmp_manifest, &self.manifest_path)` succeeds, WAL and
+    ///   prior Warm KV slots are NEVER rolled back or truncated until `sync_parent_dir` confirms
+    ///   the new manifest directory entry is durable on SSD.
     pub fn persist_evicted_batch(
         &mut self,
         batch: &[EvictedPageInput<'_>],
@@ -830,6 +966,10 @@ impl DiskSessionStore {
         step_tick: u64,
         unix_ts: i64,
     ) -> Result<BatchPersistReport> {
+        if self.pending_dir_sync {
+            let _ = self.try_confirm_parent_dir_sync();
+        }
+
         if batch.is_empty() {
             if let Some((ls, carry, entries)) = ring_tail_checkpoint {
                 self.write_ring_tail(ls, carry, entries)?;
@@ -882,18 +1022,9 @@ impl DiskSessionStore {
         let mut staged_manifest = self.manifest.clone();
         let mut staged_mgr = self.tier_mgr.clone();
 
-        let mut forbidden_slots: HashSet<u64> = self
-            .manifest
-            .entries()
-            .into_iter()
-            .filter_map(|e| {
-                if e.tier == TierState::WarmKv && e.kvpage_offset >= DISK_PAGE_ALIGN {
-                    Some((e.kvpage_offset - DISK_PAGE_ALIGN) / self.aligned_page_bytes)
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let prev_warm_slots = Self::warm_slots_of(&self.manifest, self.aligned_page_bytes);
+        let mut forbidden_slots = prev_warm_slots.clone();
+        forbidden_slots.extend(self.unconfirmed_protected_slots.iter().copied());
 
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut next_pid = self.next_page_id;
@@ -986,7 +1117,6 @@ impl DiskSessionStore {
 
             self.page_file.sync_all()?;
 
-            // Stage & sync tmp_ring_tail BEFORE manifest rename so ENOSPC aborts pre-commit (`D52-R2-2`)!
             if let Some(ref rt_bytes) = encoded_ring_tail {
                 let (mut rt_tmp_file, rt_tmp_path) = open_unique_sibling_temp_inheriting_perms(
                     &self.ring_tail_path,
@@ -1023,8 +1153,17 @@ impl DiskSessionStore {
             }
             let _ = self.wal_file.set_len(orig_wal_cursor);
             let _ = self.wal_file.seek(SeekFrom::Start(orig_wal_cursor));
-            if let Some(ref mgr) = self.tier_mgr {
-                let _ = self.page_file.truncate_to_slots(mgr.high_water_slots());
+            let floor_slots = self
+                .tier_mgr
+                .as_ref()
+                .map_or(0, WarmColdTierManager::high_water_slots)
+                .max(self.protected_min_slots());
+            let floor_bytes =
+                DISK_PAGE_ALIGN.saturating_add(floor_slots.saturating_mul(self.aligned_page_bytes));
+            if fs::metadata(self.session_dir.join("pages.mgpage"))
+                .is_ok_and(|m| m.len() > floor_bytes)
+            {
+                let _ = self.page_file.truncate_to_slots(floor_slots);
             }
             return Err(e);
         }
@@ -1036,6 +1175,7 @@ impl DiskSessionStore {
         self.next_page_id = next_pid;
         self.next_logical_pos = next_lpos;
         self.manifest_dirty = false;
+        self.unconfirmed_protected_slots.extend(prev_warm_slots);
 
         let mut ring_tail_persisted = true;
         if let Some(rt_tmp) = staged_ring_tail_tmp {
@@ -1044,10 +1184,13 @@ impl DiskSessionStore {
                 ring_tail_persisted = false;
             }
         }
-        if sync_parent_dir(&self.manifest_path).is_err() {
-            self.pending_dir_sync = true;
+        if self.try_confirm_parent_dir_sync().is_ok() {
+            if self.compact_and_truncate_warm_file().is_err() {
+                self.pending_compaction = true;
+            }
+        } else {
+            self.pending_compaction = true;
         }
-        let _ = self.compact_and_truncate_warm_file();
 
         Ok(BatchPersistReport {
             pages: outcomes,
@@ -1106,13 +1249,29 @@ impl DiskSessionStore {
     pub fn flush(&mut self) -> Result<()> {
         self.wal_file.sync_all()?;
         self.page_file.sync_all()?;
+        if let Some(pending_quota) = self.pending_cfg_persist {
+            self.persist_max_warm_bytes_config(pending_quota)?;
+            self.pending_cfg_persist = None;
+        }
         if self.manifest_dirty {
-            self.manifest.write_atomic(&self.manifest_path)?;
+            let prev_warm_slots = Self::warm_slots_of(&self.manifest, self.aligned_page_bytes);
+            let tmp_man = self.manifest.stage_to_sibling_temp(&self.manifest_path)?;
+            if let Err(e) = fs::rename(&tmp_man, &self.manifest_path) {
+                let _ = fs::remove_file(&tmp_man);
+                return Err(MugenError::from(e));
+            }
             self.manifest_dirty = false;
-            self.pending_dir_sync = false;
+            self.unconfirmed_protected_slots.extend(prev_warm_slots);
+            self.try_confirm_parent_dir_sync()?;
         } else if self.pending_dir_sync {
-            sync_parent_dir(&self.manifest_path)?;
-            self.pending_dir_sync = false;
+            self.try_confirm_parent_dir_sync()?;
+        }
+        if self.pending_compaction {
+            self.compact_and_truncate_warm_file()?;
+            if self.pending_dir_sync {
+                self.try_confirm_parent_dir_sync()?;
+                self.compact_and_truncate_warm_file()?;
+            }
         }
         Ok(())
     }
@@ -1732,5 +1891,102 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&fork_dir);
         let _ = fs::remove_dir_all(&ro_fork_dir);
+    }
+
+    #[test]
+    fn dir_sync_failure_preserves_old_warm_slots_and_stale_gap_discards_utf8_carry() {
+        let dir = std::env::temp_dir().join(format!(
+            "mugen_r3_dirsync_and_gap_{}_{}",
+            std::process::id(),
+            8812
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1-slot Warm KV quota (`4096 + 12288 = 16384` bytes)
+        let cfg = compact_test_config(16384);
+        let layer_elems = 32 * 64;
+        let q_bytes = quantize_tensor(&vec![0.25_f32; layer_elems], QuantType::Q8_0).unwrap();
+        let full_page: Vec<u8> = std::iter::repeat_n(q_bytes.as_slice(), 4)
+            .flatten()
+            .copied()
+            .collect();
+
+        {
+            let mut store = DiskSessionStore::open_or_create(&dir, &cfg, [0x22; 16], 333).unwrap();
+            let (t0, _) = store
+                .persist_evicted_page(0, 0, &[1; 32], "p0", Some(&full_page), 1.0, 1, 100)
+                .unwrap();
+            assert_eq!(t0, TierState::WarmKv);
+            let old_manifest_snapshot = fs::read(dir.join("manifest.mgidx")).unwrap();
+            let old_pages_len = fs::metadata(dir.join("pages.mgpage")).unwrap().len();
+            assert_eq!(old_pages_len, 16384);
+
+            // Inject 2 consecutive parent-dir sync failures:
+            // (1) Batch eviction of page 1 demoting page 0 -> slot 0 MUST remain protected (page 1 spills to slot 1!)
+            // (2) set_max_warm_bytes(0) -> pages.mgpage MUST NOT be truncated while dir sync is unconfirmed!
+            store.fail_dir_sync_remaining = 4;
+            let (t1, dem) = store
+                .persist_evicted_page(1, 32, &[2; 32], "p1", Some(&full_page), 2.0, 2, 101)
+                .unwrap();
+            assert_eq!(t1, TierState::WarmKv);
+            assert_eq!(dem, vec![0]);
+            assert!(store.pending_dir_sync);
+            assert!(store.unconfirmed_protected_slots.contains(&0));
+            // Both slot 0 (old durable manifest) and slot 1 (new unconfirmed manifest) exist intact on disk!
+            assert_eq!(
+                fs::metadata(dir.join("pages.mgpage")).unwrap().len(),
+                4096 + 2 * 12288
+            );
+
+            let dem2 = store.set_max_warm_bytes(0).unwrap();
+            assert_eq!(dem2, vec![1]);
+            assert!(store.pending_dir_sync);
+            assert!(store.pending_compaction);
+            // Still NOT truncated because sync_parent_dir failed! Old manifest snapshot's slot 0 is still valid!
+            assert_eq!(
+                fs::metadata(dir.join("pages.mgpage")).unwrap().len(),
+                4096 + 2 * 12288
+            );
+            let old_idx = ManifestIndex::from_bytes(&old_manifest_snapshot).unwrap();
+            let old_e0 = old_idx.get(0).unwrap();
+            let mut pf_ro = PageBlockFile::open_rw(dir.join("pages.mgpage")).unwrap();
+            let slot0_payload = pf_ro
+                .read_slot(
+                    old_e0.kvpage_offset,
+                    old_e0.kvpage_len as usize,
+                    old_e0.payload_crc32c,
+                )
+                .unwrap();
+            assert_eq!(slot0_payload, full_page);
+
+            // Now dir sync recovers on flush() -> confirms manifest AND truncates pages.mgpage to 4096B!
+            store.flush().unwrap();
+            assert!(!store.pending_dir_sync);
+            assert!(!store.pending_compaction);
+            assert!(store.unconfirmed_protected_slots.is_empty());
+            assert_eq!(fs::metadata(dir.join("pages.mgpage")).unwrap().len(), 4096);
+
+            // Also write a stale ring_tail covering only [32..64) ending in split UTF-8 `E3 81`,
+            // then evict page 2 covering [64..96) WITHOUT updating ring_tail (so overlap = 96 - 32 = 64 > 32)!
+            let mut stale_entries: Vec<(u32, Vec<u8>)> =
+                (0..31).map(|i| (500 + i, b"x".to_vec())).collect();
+            stale_entries.push((531, vec![0xE3, 0x81]));
+            store.write_ring_tail(32, &[], &stale_entries).unwrap();
+
+            // Directly persist page 2 [64..96) without ring_tail checkpoint so ring_tail stays at [32..64)
+            let _ = store
+                .persist_evicted_page(2, 64, &[3; 32], "completed-gap", None, 1.0, 3, 102)
+                .unwrap();
+            store.flush().unwrap();
+        }
+
+        // Reopen: overlap (96 - 32 = 64) > tail.entries.len() (32) -> stale UTF-8 carry MUST be discarded!
+        {
+            let mut reopened =
+                DiskSessionStore::open_or_create(&dir, &cfg, [0x22; 16], 333).unwrap();
+            assert!(reopened.take_restored_ring_tail().is_none());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
