@@ -1351,112 +1351,128 @@ pub fn migrate_legacy_quota_journal_locked(_lock: &OsFileLock, session_dir: &Pat
 
     let cur_idx = ManifestIndex::from_bytes(&read_bounded_manifest_bytes(&manifest_path)?)?;
     if cur_idx.persisted_max_warm_bytes().is_none() {
-        if let Ok(qj_mtime) = meta.modified() {
-            let man_newer = fs::metadata(&manifest_path)
-                .and_then(|m| m.modified())
-                .is_ok_and(|mt| mt > qj_mtime);
-            let pages_newer = fs::metadata(session_dir.join("pages.mgpage"))
-                .and_then(|m| m.modified())
-                .is_ok_and(|mt| mt > qj_mtime);
-            if man_newer || pages_newer {
-                return Err(MugenError::CorruptHeader(format!(
-                    "manifest.mgidx or pages.mgpage in {} was modified after legacy {}; refusing to overwrite newer state",
-                    session_dir.display(),
-                    LEGACY_QUOTA_JOURNAL_FILENAME
-                )));
-            }
-        }
-        if cur_idx.signature() != j_idx.signature() || cur_idx.len() != j_idx.len() {
-            return Err(MugenError::CorruptHeader(format!(
-                "legacy {} does not match manifest.mgidx signature or page count in {}",
-                LEGACY_QUOTA_JOURNAL_FILENAME,
-                session_dir.display()
-            )));
-        }
-        let mut demoted_entries = Vec::new();
-        for je in j_idx.entries() {
-            let Some(ce) = cur_idx.get(je.page_id) else {
-                return Err(MugenError::CorruptHeader(format!(
-                    "legacy {} references unknown page_id={} in {}",
-                    LEGACY_QUOTA_JOURNAL_FILENAME,
-                    je.page_id,
-                    session_dir.display()
-                )));
-            };
-            let immutable_meta_ok = ce.logical_pos_start == je.logical_pos_start
-                && ce.tok_offset == je.tok_offset
-                && ce.tok_count == je.tok_count
-                && ce.minhash64 == je.minhash64
-                && ce.unix_ts == je.unix_ts;
-            let tier_transition_ok = match je.tier {
-                TierState::WarmKv => {
-                    ce.tier == TierState::WarmKv
-                        && ce.kvpage_offset == je.kvpage_offset
-                        && ce.kvpage_len == je.kvpage_len
-                        && ce.payload_crc32c == je.payload_crc32c
-                }
-                TierState::ColdTok => {
-                    (ce.tier == TierState::WarmKv || ce.tier == TierState::ColdTok)
-                        && je.kvpage_offset == 0
-                        && je.kvpage_len == 0
-                        && je.payload_crc32c == 0
-                }
-                _ => false,
-            };
-            if !immutable_meta_ok || !tier_transition_ok {
-                return Err(MugenError::CorruptHeader(format!(
-                    "legacy {} conflicts with current manifest entry page_id={} in {}",
-                    LEGACY_QUOTA_JOURNAL_FILENAME,
-                    je.page_id,
-                    session_dir.display()
-                )));
-            }
-            if ce.tier == TierState::WarmKv && je.tier == TierState::ColdTok {
-                demoted_entries.push(ce.clone());
-            }
-        }
+        // Devin D52-R10-1: If the interrupted legacy quota update had ALREADY replaced both
+        // `session_config.mgcfg` (`Some(target_quota)`) and `manifest.mgidx` (`cur_idx == j_idx`)
+        // right before crashing prior to unlinking `.mugen_quota_journal`, `manifest.mgidx` will
+        // naturally have an `mtime` newer than `.mugen_quota_journal`. Upgrade directly to `MIDQ`
+        // without rejecting on `mtime` or re-running demotion!
+        let already_applied_legacy = cur_idx.signature() == j_idx.signature()
+            && cur_idx.entries() == j_idx.entries()
+            && read_session_config_file(&session_cfg_path)?.and_then(|c| c.max_warm_bytes)
+                == Some(target_quota);
 
-        if !demoted_entries.is_empty() {
-            let wal_meta = fs::symlink_metadata(&wal_path).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    MugenError::CorruptHeader(format!(
-                        "refusing to apply legacy quota demotion without tokens.mgtok at {}",
-                        wal_path.display()
-                    ))
-                } else {
-                    MugenError::from(e)
+        if already_applied_legacy {
+            let mut upgraded = cur_idx;
+            upgraded.set_persisted_max_warm_bytes(Some(target_quota));
+            upgraded.write_atomic(&manifest_path)?;
+        } else {
+            if let Ok(qj_mtime) = meta.modified() {
+                let man_newer = fs::metadata(&manifest_path)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|mt| mt > qj_mtime);
+                let pages_newer = fs::metadata(session_dir.join("pages.mgpage"))
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|mt| mt > qj_mtime);
+                if man_newer || pages_newer {
+                    return Err(MugenError::CorruptHeader(format!(
+                        "manifest.mgidx or pages.mgpage in {} was modified after legacy {}; refusing to overwrite newer state",
+                        session_dir.display(),
+                        LEGACY_QUOTA_JOURNAL_FILENAME
+                    )));
                 }
-            })?;
-            if wal_meta.file_type().is_symlink() || !wal_meta.is_file() {
+            }
+            if cur_idx.signature() != j_idx.signature() || cur_idx.len() != j_idx.len() {
                 return Err(MugenError::CorruptHeader(format!(
-                    "invalid tokens.mgtok file type at {}",
-                    wal_path.display()
+                    "legacy {} does not match manifest.mgidx signature or page count in {}",
+                    LEGACY_QUOTA_JOURNAL_FILENAME,
+                    session_dir.display()
                 )));
             }
-            let wal_raw = fs::read(&wal_path)?;
-            let frames = TokenWal::decode_strict_with_offsets(&wal_raw)?;
-            let wal_by_offset: HashMap<u64, TokenWalRecord> = frames.into_iter().collect();
-            for ce in &demoted_entries {
-                let Some(rec) = wal_by_offset.get(&ce.tok_offset) else {
-                    return Err(MugenError::CorruptRecord(format!(
-                        "missing WAL frame at tok_offset={} for demoted page_id={}",
-                        ce.tok_offset, ce.page_id
+            let mut demoted_entries = Vec::new();
+            for je in j_idx.entries() {
+                let Some(ce) = cur_idx.get(je.page_id) else {
+                    return Err(MugenError::CorruptHeader(format!(
+                        "legacy {} references unknown page_id={} in {}",
+                        LEGACY_QUOTA_JOURNAL_FILENAME,
+                        je.page_id,
+                        session_dir.display()
                     )));
                 };
-                if rec.page_id != ce.page_id
-                    || rec.logical_pos_start != ce.logical_pos_start
-                    || rec.tokens.len() != ce.tok_count as usize
-                {
-                    return Err(MugenError::CorruptRecord(format!(
-                        "WAL record mismatch at tok_offset={} for demoted page_id={}",
-                        ce.tok_offset, ce.page_id
+                let immutable_meta_ok = ce.logical_pos_start == je.logical_pos_start
+                    && ce.tok_offset == je.tok_offset
+                    && ce.tok_count == je.tok_count
+                    && ce.minhash64 == je.minhash64
+                    && ce.unix_ts == je.unix_ts;
+                let tier_transition_ok = match je.tier {
+                    TierState::WarmKv => {
+                        ce.tier == TierState::WarmKv
+                            && ce.kvpage_offset == je.kvpage_offset
+                            && ce.kvpage_len == je.kvpage_len
+                            && ce.payload_crc32c == je.payload_crc32c
+                    }
+                    TierState::ColdTok => {
+                        (ce.tier == TierState::WarmKv || ce.tier == TierState::ColdTok)
+                            && je.kvpage_offset == 0
+                            && je.kvpage_len == 0
+                            && je.payload_crc32c == 0
+                    }
+                    _ => false,
+                };
+                if !immutable_meta_ok || !tier_transition_ok {
+                    return Err(MugenError::CorruptHeader(format!(
+                        "legacy {} conflicts with current manifest entry page_id={} in {}",
+                        LEGACY_QUOTA_JOURNAL_FILENAME,
+                        je.page_id,
+                        session_dir.display()
                     )));
                 }
+                if ce.tier == TierState::WarmKv && je.tier == TierState::ColdTok {
+                    demoted_entries.push(ce.clone());
+                }
             }
-        }
 
-        j_idx.set_persisted_max_warm_bytes(Some(target_quota));
-        j_idx.write_atomic(&manifest_path)?;
+            if !demoted_entries.is_empty() {
+                let wal_meta = fs::symlink_metadata(&wal_path).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        MugenError::CorruptHeader(format!(
+                            "refusing to apply legacy quota demotion without tokens.mgtok at {}",
+                            wal_path.display()
+                        ))
+                    } else {
+                        MugenError::from(e)
+                    }
+                })?;
+                if wal_meta.file_type().is_symlink() || !wal_meta.is_file() {
+                    return Err(MugenError::CorruptHeader(format!(
+                        "invalid tokens.mgtok file type at {}",
+                        wal_path.display()
+                    )));
+                }
+                let wal_raw = fs::read(&wal_path)?;
+                let frames = TokenWal::decode_strict_with_offsets(&wal_raw)?;
+                let wal_by_offset: HashMap<u64, TokenWalRecord> = frames.into_iter().collect();
+                for ce in &demoted_entries {
+                    let Some(rec) = wal_by_offset.get(&ce.tok_offset) else {
+                        return Err(MugenError::CorruptRecord(format!(
+                            "missing WAL frame at tok_offset={} for demoted page_id={}",
+                            ce.tok_offset, ce.page_id
+                        )));
+                    };
+                    if rec.page_id != ce.page_id
+                        || rec.logical_pos_start != ce.logical_pos_start
+                        || rec.tokens.len() != ce.tok_count as usize
+                    {
+                        return Err(MugenError::CorruptRecord(format!(
+                            "WAL record mismatch at tok_offset={} for demoted page_id={}",
+                            ce.tok_offset, ce.page_id
+                        )));
+                    }
+                }
+            }
+
+            j_idx.set_persisted_max_warm_bytes(Some(target_quota));
+            j_idx.write_atomic(&manifest_path)?;
+        }
     }
 
     let _ = fs::remove_file(&session_cfg_path);
@@ -2353,6 +2369,52 @@ mod tests {
             assert_eq!(migrated.tier_of(1), Some(TierState::ColdTok));
             let (kq0, _) = migrated.read_warm_layer_kv(0, 0, 102).unwrap();
             assert!(!kq0.is_empty());
+        }
+        // Devin D52-R10-1: Simulate crash AFTER legacy quota shrink already replaced both
+        // `session_config.mgcfg` (`Some(16384)`) and `manifest.mgidx` (`MIDX` matching `j_idx`,
+        // with `manifest.mgidx` mtime strictly newer than `.mugen_quota_journal`), right before
+        // `.mugen_quota_journal` was deleted -> reopen MUST upgrade cleanly to `MIDQ(16384)`!
+        {
+            let mut qj_buf2 = Vec::new();
+            qj_buf2.extend_from_slice(b"MUGENQJ\x01");
+            qj_buf2.extend_from_slice(&16384u64.to_le_bytes());
+            qj_buf2.extend_from_slice(&(midx_demoted_p1_bytes.len() as u32).to_le_bytes());
+            qj_buf2.extend_from_slice(&midx_demoted_p1_bytes);
+            let crc2 = mugen_core::manifest::crc32c(&qj_buf2);
+            qj_buf2.extend_from_slice(&crc2.to_le_bytes());
+            fs::write(leg_dir.join(LEGACY_QUOTA_JOURNAL_FILENAME), &qj_buf2).unwrap();
+            fs::write(
+                leg_dir.join("session_config.mgcfg"),
+                encode_session_config_bytes(PersistedSessionConfig {
+                    max_warm_bytes: Some(16384),
+                }),
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let post_demote_midx = ManifestIndex::from_bytes(&midx_demoted_p1_bytes).unwrap();
+            assert!(post_demote_midx.persisted_max_warm_bytes().is_none());
+            post_demote_midx
+                .write_atomic(&leg_dir.join("manifest.mgidx"))
+                .unwrap();
+            let qj_mt = fs::metadata(leg_dir.join(LEGACY_QUOTA_JOURNAL_FILENAME))
+                .unwrap()
+                .modified()
+                .unwrap();
+            let man_mt = fs::metadata(leg_dir.join("manifest.mgidx"))
+                .unwrap()
+                .modified()
+                .unwrap();
+            assert!(man_mt > qj_mt);
+
+            let mut reopened_post_man =
+                DiskSessionStore::open_or_create(&leg_dir, &cfg_2slots, [0x44; 16], 555).unwrap();
+            assert!(!leg_dir.join(LEGACY_QUOTA_JOURNAL_FILENAME).exists());
+            assert!(!leg_dir.join("session_config.mgcfg").exists());
+            assert_eq!(reopened_post_man.max_warm_bytes(), 16384);
+            assert_eq!(reopened_post_man.tier_of(0), Some(TierState::WarmKv));
+            assert_eq!(reopened_post_man.tier_of(1), Some(TierState::ColdTok));
+            let (kq0_again, _) = reopened_post_man.read_warm_layer_kv(0, 0, 103).unwrap();
+            assert!(!kq0_again.is_empty());
         }
         let _ = fs::remove_dir_all(&leg_dir);
         let _ = fs::remove_dir_all(&qj_dir);
