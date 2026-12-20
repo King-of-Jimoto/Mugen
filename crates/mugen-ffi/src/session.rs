@@ -1280,9 +1280,22 @@ pub fn migrate_legacy_quota_journal_locked(_lock: &OsFileLock, session_dir: &Pat
             session_dir.display()
         )));
     }
+    if meta.len()
+        > (mugen_core::manifest::MAX_PAGE_ENTRIES as u64)
+            * (mugen_core::manifest::PAGE_ENTRY_LEN as u64)
+            + 512
+    {
+        return Err(MugenError::CorruptHeader(format!(
+            "oversized {} ({} bytes) in {}",
+            LEGACY_QUOTA_JOURNAL_FILENAME,
+            meta.len(),
+            session_dir.display()
+        )));
+    }
 
     let manifest_path = session_dir.join("manifest.mgidx");
     let session_cfg_path = session_dir.join("session_config.mgcfg");
+    let wal_path = session_dir.join("tokens.mgtok");
     let raw = fs::read(&qj_path)?;
     let valid_decoded = (|| -> Option<(u64, ManifestIndex)> {
         if raw.len() < 24 || raw[..8] != LEGACY_QUOTA_JOURNAL_MAGIC {
@@ -1311,29 +1324,100 @@ pub fn migrate_legacy_quota_journal_locked(_lock: &OsFileLock, session_dir: &Pat
 
     if let Some((target_quota, mut j_idx)) = valid_decoded {
         if manifest_path.exists() {
-            let cur_idx = ManifestIndex::read_from_path(&manifest_path)?;
-            let cas_matches = cur_idx.persisted_max_warm_bytes().is_none()
-                && cur_idx.len() == j_idx.len()
-                && j_idx
-                    .entries()
-                    .iter()
-                    .all(|je| match cur_idx.get(je.page_id) {
-                        Some(ce) => {
-                            ce.logical_pos_start == je.logical_pos_start
-                                && ce.tok_offset == je.tok_offset
-                                && ce.tok_count == je.tok_count
-                                && (je.tier != TierState::WarmKv
-                                    || (ce.tier == TierState::WarmKv
-                                        && ce.kvpage_offset == je.kvpage_offset
-                                        && ce.kvpage_len == je.kvpage_len
-                                        && ce.payload_crc32c == je.payload_crc32c))
+            let cur_idx = ManifestIndex::from_bytes(&read_bounded_manifest_bytes(&manifest_path)?)?;
+            if cur_idx.persisted_max_warm_bytes().is_none() {
+                // Only roll forward if `session_config.mgcfg` was ALREADY updated to `Some(target_quota)`
+                // before the interruption (`D52-R8-1`). If the crash occurred right after writing the
+                // journal before `session_config.mgcfg` changed, nothing was published yet -> roll back!
+                let cfg_committed_to_target = read_session_config_file(&session_cfg_path)?
+                    .and_then(|c| c.max_warm_bytes)
+                    == Some(target_quota);
+
+                let mut demoted_entries = Vec::new();
+                let cas_matches = cfg_committed_to_target
+                    && cur_idx.signature() == j_idx.signature()
+                    && cur_idx.len() == j_idx.len()
+                    && j_idx
+                        .entries()
+                        .iter()
+                        .all(|je| match cur_idx.get(je.page_id) {
+                            Some(ce) => {
+                                if ce.tier == TierState::WarmKv && je.tier == TierState::ColdTok {
+                                    demoted_entries.push(ce.clone());
+                                }
+                                let tier_slot_ok = match je.tier {
+                                    TierState::WarmKv => {
+                                        ce.tier == TierState::WarmKv
+                                            && ce.kvpage_offset == je.kvpage_offset
+                                            && ce.kvpage_len == je.kvpage_len
+                                            && ce.payload_crc32c == je.payload_crc32c
+                                    }
+                                    TierState::ColdTok => {
+                                        (ce.tier == TierState::WarmKv
+                                            || ce.tier == TierState::ColdTok)
+                                            && je.kvpage_offset == 0
+                                            && je.kvpage_len == 0
+                                            && je.payload_crc32c == 0
+                                    }
+                                    _ => false,
+                                };
+                                tier_slot_ok
+                                    && ce.logical_pos_start == je.logical_pos_start
+                                    && ce.tok_offset == je.tok_offset
+                                    && ce.tok_count == je.tok_count
+                            }
+                            None => false,
+                        });
+
+                if cas_matches {
+                    // Devin D54-R8-1: Before publishing any WarmKv -> ColdTok demotion from a legacy
+                    // journal, strictly verify `tokens.mgtok` WAL records for every demoted page!
+                    // If `tokens.mgtok` is missing or corrupt, fail closed WITHOUT modifying `manifest.mgidx`,
+                    // `pages.mgpage`, or `.mugen_quota_journal`!
+                    if !demoted_entries.is_empty() {
+                        let wal_meta = fs::symlink_metadata(&wal_path).map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::NotFound {
+                                MugenError::CorruptHeader(format!(
+                                    "refusing to apply legacy quota demotion without tokens.mgtok at {}",
+                                    wal_path.display()
+                                ))
+                            } else {
+                                MugenError::from(e)
+                            }
+                        })?;
+                        if wal_meta.file_type().is_symlink() || !wal_meta.is_file() {
+                            return Err(MugenError::CorruptHeader(format!(
+                                "invalid tokens.mgtok file type at {}",
+                                wal_path.display()
+                            )));
                         }
-                        None => false,
-                    });
-            if cas_matches {
-                j_idx.set_persisted_max_warm_bytes(Some(target_quota));
-                j_idx.write_atomic(&manifest_path)?;
-                let _ = fs::remove_file(&session_cfg_path);
+                        let wal_raw = fs::read(&wal_path)?;
+                        let frames = TokenWal::decode_strict_with_offsets(&wal_raw)?;
+                        let wal_by_offset: HashMap<u64, TokenWalRecord> =
+                            frames.into_iter().collect();
+                        for ce in &demoted_entries {
+                            let Some(rec) = wal_by_offset.get(&ce.tok_offset) else {
+                                return Err(MugenError::CorruptRecord(format!(
+                                    "missing WAL frame at tok_offset={} for demoted page_id={}",
+                                    ce.tok_offset, ce.page_id
+                                )));
+                            };
+                            if rec.page_id != ce.page_id
+                                || rec.logical_pos_start != ce.logical_pos_start
+                                || rec.tokens.len() != ce.tok_count as usize
+                            {
+                                return Err(MugenError::CorruptRecord(format!(
+                                    "WAL record mismatch at tok_offset={} for demoted page_id={}",
+                                    ce.tok_offset, ce.page_id
+                                )));
+                            }
+                        }
+                    }
+
+                    j_idx.set_persisted_max_warm_bytes(Some(target_quota));
+                    j_idx.write_atomic(&manifest_path)?;
+                    let _ = fs::remove_file(&session_cfg_path);
+                }
             }
         }
     }
@@ -2207,6 +2291,21 @@ mod tests {
                 }),
             )
             .unwrap();
+        }
+        // Devin D54-R8-1: Temporarily rename `tokens.mgtok` away -> migration MUST fail closed
+        // without touching `manifest.mgidx`, `pages.mgpage`, or `.mugen_quota_journal`!
+        {
+            let wal_bak = leg_dir.join("tokens.mgtok.bak");
+            fs::rename(leg_dir.join("tokens.mgtok"), &wal_bak).unwrap();
+            assert!(
+                DiskSessionStore::open_or_create(&leg_dir, &cfg_2slots, [0x44; 16], 555).is_err()
+            );
+            assert!(leg_dir.join(LEGACY_QUOTA_JOURNAL_FILENAME).exists());
+            assert_eq!(
+                fs::metadata(leg_dir.join("pages.mgpage")).unwrap().len(),
+                4096 + 2 * 12288
+            );
+            fs::rename(&wal_bak, leg_dir.join("tokens.mgtok")).unwrap();
         }
         {
             let mut migrated =
