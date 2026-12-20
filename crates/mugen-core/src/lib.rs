@@ -8,6 +8,7 @@ pub mod error;
 pub mod manifest;
 pub mod packer;
 pub mod quant;
+pub mod rollup_cow;
 pub mod rope;
 pub mod selector;
 pub mod shift;
