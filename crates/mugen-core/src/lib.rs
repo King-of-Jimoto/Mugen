@@ -6,6 +6,7 @@ pub mod allocator;
 pub mod config;
 pub mod error;
 pub mod manifest;
+pub mod packer;
 pub mod quant;
 pub mod rope;
 pub mod selector;
