@@ -80,7 +80,6 @@ pub struct DiskSessionStore {
     manifest_dirty: bool,
     pending_dir_sync: bool,
     pending_compaction: bool,
-    pending_cfg_persist: Option<Option<u64>>,
     unconfirmed_protected_slots: HashSet<u64>,
     #[cfg(test)]
     fail_dir_sync_remaining: usize,
@@ -231,7 +230,6 @@ impl DiskSessionStore {
                 manifest_dirty: false,
                 pending_dir_sync: false,
                 pending_compaction: false,
-                pending_cfg_persist: None,
                 unconfirmed_protected_slots: HashSet::new(),
                 #[cfg(test)]
                 fail_dir_sync_remaining: 0,
@@ -599,7 +597,6 @@ impl DiskSessionStore {
             manifest_dirty: false,
             pending_dir_sync: false,
             pending_compaction: false,
-            pending_cfg_persist: None,
             unconfirmed_protected_slots: HashSet::new(),
             #[cfg(test)]
             fail_dir_sync_remaining: 0,
@@ -779,8 +776,7 @@ impl DiskSessionStore {
                 )?)
             };
 
-        // Pre-stage session_config.mgcfg BEFORE committing manifest demotions so pre-commit ENOSPC
-        // leaves both memory and disk untouched!
+        let prev_cfg_bytes = fs::read(&self.session_cfg_path).ok();
         let encoded_cfg = encode_session_config_bytes(PersistedSessionConfig {
             max_warm_bytes: Some(new_max_warm_bytes),
         });
@@ -799,7 +795,38 @@ impl DiskSessionStore {
             return Err(MugenError::from(ioe));
         }
 
-        if !demoted_ids.is_empty() {
+        let restore_prev_cfg = |cfg_path: &Path, man_path: &Path, prev: Option<&[u8]>| match prev {
+            Some(bytes) => {
+                let _ = write_atomic_sibling(cfg_path, Some(man_path), bytes);
+            }
+            None => {
+                let _ = fs::remove_file(cfg_path);
+            }
+        };
+
+        // Devin D52-R4-1: NEVER report success if `session_config.mgcfg` could not be committed!
+        // - When `demoted_ids.is_empty()`, both `rename(cfg_tmp -> session_config.mgcfg)` AND parent
+        //   directory sync must succeed before mutating `self.max_warm_bytes`; on failure, restore any
+        //   prior config file and return `Err` with memory untouched!
+        // - When `!demoted_ids.is_empty()`, rename `session_config.mgcfg` BEFORE `manifest.mgidx`
+        //   (rolling back `session_config.mgcfg` if `manifest.mgidx` rename fails), so no committed
+        //   demotion ever leaves an uncommitted quota behind in memory!
+        if demoted_ids.is_empty() {
+            if let Err(e) = fs::rename(&cfg_tmp_path, &self.session_cfg_path) {
+                let _ = fs::remove_file(&cfg_tmp_path);
+                return Err(MugenError::from(e));
+            }
+            if let Err(e) = self.try_confirm_parent_dir_sync() {
+                restore_prev_cfg(
+                    &self.session_cfg_path,
+                    &self.manifest_path,
+                    prev_cfg_bytes.as_deref(),
+                );
+                return Err(e);
+            }
+            self.tier_mgr = staged_mgr;
+            self.max_warm_bytes = new_max_warm_bytes;
+        } else {
             let prev_warm_slots = Self::warm_slots_of(&self.manifest, self.aligned_page_bytes);
             let tmp_man = match staged_manifest.stage_to_sibling_temp(&self.manifest_path) {
                 Ok(p) => p,
@@ -808,9 +835,18 @@ impl DiskSessionStore {
                     return Err(e);
                 }
             };
+            if let Err(e) = fs::rename(&cfg_tmp_path, &self.session_cfg_path) {
+                let _ = fs::remove_file(&cfg_tmp_path);
+                let _ = fs::remove_file(&tmp_man);
+                return Err(MugenError::from(e));
+            }
             if let Err(e) = fs::rename(&tmp_man, &self.manifest_path) {
                 let _ = fs::remove_file(&tmp_man);
-                let _ = fs::remove_file(&cfg_tmp_path);
+                restore_prev_cfg(
+                    &self.session_cfg_path,
+                    &self.manifest_path,
+                    prev_cfg_bytes.as_deref(),
+                );
                 return Err(MugenError::from(e));
             }
             self.manifest = staged_manifest;
@@ -819,19 +855,6 @@ impl DiskSessionStore {
             self.manifest_dirty = false;
             self.unconfirmed_protected_slots.extend(prev_warm_slots);
             if self.try_confirm_parent_dir_sync().is_err() {
-                self.pending_compaction = true;
-            }
-        } else {
-            self.tier_mgr = staged_mgr;
-            self.max_warm_bytes = new_max_warm_bytes;
-        }
-
-        if fs::rename(&cfg_tmp_path, &self.session_cfg_path).is_err() {
-            let _ = fs::remove_file(&cfg_tmp_path);
-            self.pending_cfg_persist = Some(Some(new_max_warm_bytes));
-        } else {
-            self.pending_cfg_persist = None;
-            if !self.pending_dir_sync && self.try_confirm_parent_dir_sync().is_err() {
                 self.pending_compaction = true;
             }
         }
@@ -1249,10 +1272,6 @@ impl DiskSessionStore {
     pub fn flush(&mut self) -> Result<()> {
         self.wal_file.sync_all()?;
         self.page_file.sync_all()?;
-        if let Some(pending_quota) = self.pending_cfg_persist {
-            self.persist_max_warm_bytes_config(pending_quota)?;
-            self.pending_cfg_persist = None;
-        }
         if self.manifest_dirty {
             let prev_warm_slots = Self::warm_slots_of(&self.manifest, self.aligned_page_bytes);
             let tmp_man = self.manifest.stage_to_sibling_temp(&self.manifest_path)?;
@@ -1981,10 +2000,15 @@ mod tests {
         }
 
         // Reopen: overlap (96 - 32 = 64) > tail.entries.len() (32) -> stale UTF-8 carry MUST be discarded!
+        // Also verify D52-R4-1: non-demoting set_max_warm_bytes fails closed when persistence sync fails!
         {
             let mut reopened =
                 DiskSessionStore::open_or_create(&dir, &cfg, [0x22; 16], 333).unwrap();
             assert!(reopened.take_restored_ring_tail().is_none());
+            assert_eq!(reopened.max_warm_bytes(), 0);
+            reopened.fail_dir_sync_remaining = 1;
+            assert!(reopened.set_max_warm_bytes(32768).is_err());
+            assert_eq!(reopened.max_warm_bytes(), 0);
         }
 
         let _ = fs::remove_dir_all(&dir);
