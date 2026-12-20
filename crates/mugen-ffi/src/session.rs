@@ -231,17 +231,23 @@ impl DiskSessionStore {
             });
         }
 
+        // Devin D52-R7-2: Under session lock, migrate any interrupted legacy `.mugen_quota_journal`
+        // into a single `MIDQ` `manifest.mgidx` commit before reading `manifest.mgidx`!
+        migrate_legacy_quota_journal_locked(&session_lock, session_dir)?;
+
         let manifest_raw = read_bounded_manifest_bytes(&manifest_path)?;
         let mut manifest = ManifestIndex::from_bytes(&manifest_raw)?;
         // Durably pin the observed `manifest.mgidx` directory entry before any reopen WAL or Warm KV
         // truncation can shrink files below a not-yet-synced manifest replacement (`D52-R2-1`, `D52-R3-1`).
         sync_parent_dir(&manifest_path)?;
 
-        // Devin D52-R2-6 & D52-R6-1: Authoritative persisted Warm KV quota lives atomically inside
-        // `manifest.mgidx` (falling back to legacy `session_config.mgcfg` only if unset in manifest).
-        let legacy_cfg = read_session_config_file(&session_cfg_path)?;
+        // Devin D52-R2-6, D52-R6-1 & D52-R7-1: Only read legacy `session_config.mgcfg` when
+        // `manifest.mgidx` does NOT already carry an authoritative `MIDQ` quota, so a truncated
+        // leftover `session_config.mgcfg` never blocks opening a valid `MIDQ` session!
         if manifest.persisted_max_warm_bytes().is_none() {
-            if let Some(lq) = legacy_cfg.and_then(|c| c.max_warm_bytes) {
+            if let Some(lq) =
+                read_session_config_file(&session_cfg_path)?.and_then(|c| c.max_warm_bytes)
+            {
                 manifest.set_persisted_max_warm_bytes(Some(lq));
             }
         }
@@ -1254,6 +1260,91 @@ impl DiskSessionStore {
     }
 }
 
+const LEGACY_QUOTA_JOURNAL_FILENAME: &str = ".mugen_quota_journal";
+const LEGACY_QUOTA_JOURNAL_MAGIC: [u8; 8] = *b"MUGENQJ\x01";
+
+/// Consolidates an interrupted legacy `.mugen_quota_journal` into a single atomic `MIDQ`
+/// `manifest.mgidx` under `_lock`, guarding with strict entry/slot CAS so a stale journal never
+/// overwrites a manifest already modified by `mugen gc`, `MIDQ`, or subsequent evictions (`D52-R7-2`).
+pub fn migrate_legacy_quota_journal_locked(_lock: &OsFileLock, session_dir: &Path) -> Result<()> {
+    let qj_path = session_dir.join(LEGACY_QUOTA_JOURNAL_FILENAME);
+    let meta = match fs::symlink_metadata(&qj_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(MugenError::from(e)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(MugenError::CorruptHeader(format!(
+            "refusing to follow symlinked {} in {}",
+            LEGACY_QUOTA_JOURNAL_FILENAME,
+            session_dir.display()
+        )));
+    }
+
+    let manifest_path = session_dir.join("manifest.mgidx");
+    let session_cfg_path = session_dir.join("session_config.mgcfg");
+    let raw = fs::read(&qj_path)?;
+    let valid_decoded = (|| -> Option<(u64, ManifestIndex)> {
+        if raw.len() < 24 || raw[..8] != LEGACY_QUOTA_JOURNAL_MAGIC {
+            return None;
+        }
+        let crc_off = raw.len() - 4;
+        let expected_crc = u32::from_le_bytes([
+            raw[crc_off],
+            raw[crc_off + 1],
+            raw[crc_off + 2],
+            raw[crc_off + 3],
+        ]);
+        if mugen_core::manifest::crc32c(&raw[..crc_off]) != expected_crc {
+            return None;
+        }
+        let mut q_arr = [0u8; 8];
+        q_arr.copy_from_slice(&raw[8..16]);
+        let target_quota = u64::from_le_bytes(q_arr);
+        let man_len = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]) as usize;
+        if 20usize.saturating_add(man_len) != crc_off {
+            return None;
+        }
+        let j_idx = ManifestIndex::from_bytes(&raw[20..crc_off]).ok()?;
+        Some((target_quota, j_idx))
+    })();
+
+    if let Some((target_quota, mut j_idx)) = valid_decoded {
+        if manifest_path.exists() {
+            let cur_idx = ManifestIndex::read_from_path(&manifest_path)?;
+            let cas_matches = cur_idx.persisted_max_warm_bytes().is_none()
+                && cur_idx.len() == j_idx.len()
+                && j_idx
+                    .entries()
+                    .iter()
+                    .all(|je| match cur_idx.get(je.page_id) {
+                        Some(ce) => {
+                            ce.logical_pos_start == je.logical_pos_start
+                                && ce.tok_offset == je.tok_offset
+                                && ce.tok_count == je.tok_count
+                                && (je.tier != TierState::WarmKv
+                                    || (ce.tier == TierState::WarmKv
+                                        && ce.kvpage_offset == je.kvpage_offset
+                                        && ce.kvpage_len == je.kvpage_len
+                                        && ce.payload_crc32c == je.payload_crc32c))
+                        }
+                        None => false,
+                    });
+            if cas_matches {
+                j_idx.set_persisted_max_warm_bytes(Some(target_quota));
+                j_idx.write_atomic(&manifest_path)?;
+                let _ = fs::remove_file(&session_cfg_path);
+            }
+        }
+    }
+
+    let _ = fs::remove_file(&qj_path);
+    if manifest_path.exists() {
+        sync_parent_dir(&manifest_path)?;
+    }
+    Ok(())
+}
+
 fn cleanup_interrupted_empty_init_or_reject(
     session_dir: &Path,
     pages_path: &Path,
@@ -1415,11 +1506,28 @@ pub fn fork_session_dir_with_src_lock(
             src_dir.display()
         )));
     }
+    if fs::symlink_metadata(src_dir.join(LEGACY_QUOTA_JOURNAL_FILENAME)).is_ok() {
+        if let Some(lock) = _src_lock {
+            migrate_legacy_quota_journal_locked(lock, src_dir)?;
+        } else {
+            return Err(MugenError::CorruptHeader(format!(
+                "read-only source session has pending {} in {}",
+                LEGACY_QUOTA_JOURNAL_FILENAME,
+                src_dir.display()
+            )));
+        }
+    }
 
     let man_bytes = read_bounded_manifest_bytes(&src_manifest)?;
     let idx = ManifestIndex::from_bytes(&man_bytes)?;
     let has_tail = read_ring_tail_file(&src_tail)?.is_some();
-    let has_cfg = read_session_config_file(&src_cfg)?.is_some();
+    // Devin D52-R7-1: Skip validating or copying legacy `session_config.mgcfg` when `manifest.mgidx`
+    // already carries an authoritative `MIDQ` Warm KV quota!
+    let has_cfg = if idx.persisted_max_warm_bytes().is_some() {
+        false
+    } else {
+        read_session_config_file(&src_cfg)?.is_some()
+    };
 
     if !src_wal.exists() && !idx.is_empty() {
         return Err(MugenError::CorruptHeader(
@@ -2032,6 +2140,86 @@ mod tests {
             let (kq0, _) = recovered.read_warm_layer_kv(0, 0, 101).unwrap();
             assert!(!kq0.is_empty());
         }
+
+        // Devin D52-R7-1: Leave a truncated/corrupt legacy `session_config.mgcfg` inside `qj_dir`
+        // (whose `manifest.mgidx` is already `MIDQ` with quota=16384): BOTH reopen AND fork MUST
+        // succeed and ignore the corrupt legacy file!
+        fs::write(qj_dir.join("session_config.mgcfg"), b"BAD").unwrap();
+        let qj_fork_dir = std::env::temp_dir().join(format!(
+            "mugen_r7_midq_fork_{}_{}",
+            std::process::id(),
+            8814
+        ));
+        let _ = fs::remove_dir_all(&qj_fork_dir);
+        {
+            let reopened_with_bad_legacy =
+                DiskSessionStore::open_or_create(&qj_dir, &cfg_2slots, [0x33; 16], 444).unwrap();
+            assert_eq!(reopened_with_bad_legacy.max_warm_bytes(), 16384);
+        }
+        assert_eq!(fork_session_dir(&qj_dir, &qj_fork_dir).unwrap(), 2);
+        assert!(!qj_fork_dir.join("session_config.mgcfg").exists());
+        let _ = fs::remove_dir_all(&qj_fork_dir);
+
+        // Devin D52-R7-2: Simulate an interrupted legacy `.mugen_quota_journal` on a `MIDX` session
+        // (2 Warm pages where older Page 0 was touched, `session_config.mgcfg` updated to 16384,
+        // `manifest.mgidx` still `MIDX` with 2 Warm pages) -> reopen consolidates into `MIDQ` keeping Page 0!
+        let leg_dir = std::env::temp_dir().join(format!(
+            "mugen_r7_legacy_qj_{}_{}",
+            std::process::id(),
+            8815
+        ));
+        let _ = fs::remove_dir_all(&leg_dir);
+        let midx_two_warm_bytes;
+        let midx_demoted_p1_bytes;
+        {
+            let mut st =
+                DiskSessionStore::open_or_create(&leg_dir, &cfg_2slots, [0x44; 16], 555).unwrap();
+            let _ = st
+                .persist_evicted_page(0, 0, &[10; 32], "pA", Some(&full_page), 1.0, 1, 300)
+                .unwrap();
+            let _ = st
+                .persist_evicted_page(1, 32, &[20; 32], "pB", Some(&full_page), 1.0, 2, 301)
+                .unwrap();
+            midx_two_warm_bytes = fs::read(leg_dir.join("manifest.mgidx")).unwrap();
+            let mut j_idx = ManifestIndex::from_bytes(&midx_two_warm_bytes).unwrap();
+            assert!(j_idx.persisted_max_warm_bytes().is_none());
+            if let Some(m1) = j_idx.get_mut(1) {
+                m1.tier = TierState::ColdTok;
+                m1.kvpage_offset = 0;
+                m1.kvpage_len = 0;
+                m1.payload_crc32c = 0;
+            }
+            midx_demoted_p1_bytes = j_idx.try_to_bytes().unwrap();
+        }
+        {
+            let mut qj_buf = Vec::new();
+            qj_buf.extend_from_slice(b"MUGENQJ\x01");
+            qj_buf.extend_from_slice(&16384u64.to_le_bytes());
+            qj_buf.extend_from_slice(&(midx_demoted_p1_bytes.len() as u32).to_le_bytes());
+            qj_buf.extend_from_slice(&midx_demoted_p1_bytes);
+            let crc = mugen_core::manifest::crc32c(&qj_buf);
+            qj_buf.extend_from_slice(&crc.to_le_bytes());
+            fs::write(leg_dir.join(LEGACY_QUOTA_JOURNAL_FILENAME), &qj_buf).unwrap();
+            fs::write(
+                leg_dir.join("session_config.mgcfg"),
+                encode_session_config_bytes(PersistedSessionConfig {
+                    max_warm_bytes: Some(16384),
+                }),
+            )
+            .unwrap();
+        }
+        {
+            let mut migrated =
+                DiskSessionStore::open_or_create(&leg_dir, &cfg_2slots, [0x44; 16], 555).unwrap();
+            assert!(!leg_dir.join(LEGACY_QUOTA_JOURNAL_FILENAME).exists());
+            assert!(!leg_dir.join("session_config.mgcfg").exists());
+            assert_eq!(migrated.max_warm_bytes(), 16384);
+            assert_eq!(migrated.tier_of(0), Some(TierState::WarmKv));
+            assert_eq!(migrated.tier_of(1), Some(TierState::ColdTok));
+            let (kq0, _) = migrated.read_warm_layer_kv(0, 0, 102).unwrap();
+            assert!(!kq0.is_empty());
+        }
+        let _ = fs::remove_dir_all(&leg_dir);
         let _ = fs::remove_dir_all(&qj_dir);
 
         let _ = fs::remove_dir_all(&dir);
