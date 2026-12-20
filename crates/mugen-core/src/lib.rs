@@ -7,4 +7,5 @@ pub mod config;
 pub mod error;
 pub mod quant;
 pub mod rope;
+pub mod shift;
 pub mod types;
