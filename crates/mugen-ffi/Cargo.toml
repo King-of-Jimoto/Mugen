@@ -1,0 +1,14 @@
+[package]
+name = "mugen-ffi"
+description = "C11 FFI boundary and async background eviction/prefetch worker for Mugen (libmugen)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "mugen_ffi"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+mugen-core = { path = "../mugen-core" }
