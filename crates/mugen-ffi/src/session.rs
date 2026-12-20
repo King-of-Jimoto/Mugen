@@ -17,9 +17,8 @@ use mugen_core::manifest::{
 };
 use mugen_core::selector::minhash64;
 use mugen_core::session::{
-    assemble_valid_utf8_with_carry, encode_ring_tail_bytes, encode_session_config_bytes,
-    read_ring_tail_file, read_session_config_file, PersistedSessionConfig, RestoredRingTail,
-    RestoredSessionPage,
+    assemble_valid_utf8_with_carry, encode_ring_tail_bytes, read_ring_tail_file,
+    read_session_config_file, RestoredRingTail, RestoredSessionPage,
 };
 use mugen_core::storage::{PageBlockFile, TokenWal, TokenWalRecord, WAL_FILE_MAGIC};
 use mugen_core::tier_gc::WarmColdTierManager;
@@ -62,7 +61,6 @@ pub struct DiskSessionStore {
     session_dir: PathBuf,
     manifest_path: PathBuf,
     ring_tail_path: PathBuf,
-    session_cfg_path: PathBuf,
     geometry: ModelGeometry,
     max_warm_bytes: u64,
     aligned_page_bytes: u64,
@@ -83,6 +81,8 @@ pub struct DiskSessionStore {
     unconfirmed_protected_slots: HashSet<u64>,
     #[cfg(test)]
     fail_dir_sync_remaining: usize,
+    #[cfg(test)]
+    fail_manifest_rename_remaining: usize,
 }
 
 impl DiskSessionStore {
@@ -159,11 +159,6 @@ impl DiskSessionStore {
         let ring_tail_path = session_dir.join("ring_tail.mgring");
         let session_cfg_path = session_dir.join("session_config.mgcfg");
 
-        // Devin D52-R5-1: Roll forward any interrupted two-file quota demotion journal BEFORE
-        // reading `session_config.mgcfg` or `manifest.mgidx` so recency-selected Warm KV victims
-        // are never re-picked without access history!
-        recover_pending_quota_journal_if_any(session_dir, &manifest_path, &session_cfg_path)?;
-
         let geom = config.geometry;
         let expected_sig =
             MugenModelSignature::from_geometry(&geom, model_weights_hash, vocab_hash);
@@ -196,16 +191,10 @@ impl DiskSessionStore {
 
             recreate_empty_pages_file(&pages_path, None, expected_sig, aligned_page_bytes)?;
 
-            // Devin D54-R2-1: Persist session_config.mgcfg BEFORE publishing manifest.mgidx so an
-            // interrupted `mugen init --max-warm-bytes` never publishes a session missing its quota!
-            if init_persisted_max_warm_bytes.is_some() {
-                let encoded_cfg = encode_session_config_bytes(PersistedSessionConfig {
-                    max_warm_bytes: init_persisted_max_warm_bytes,
-                });
-                write_atomic_sibling(&session_cfg_path, None, &encoded_cfg)?;
-            }
-
-            let manifest = ManifestIndex::new(expected_sig);
+            // Devin D54-R2-1 & D52-R6-1: Embed initial `max_warm_bytes` directly inside `manifest.mgidx`
+            // so session publication and quota persistence happen in ONE single atomic rename!
+            let mut manifest = ManifestIndex::new(expected_sig);
+            manifest.set_persisted_max_warm_bytes(init_persisted_max_warm_bytes);
             manifest.write_atomic(&manifest_path)?;
 
             let page_file = PageBlockFile::open_rw(&pages_path)?;
@@ -217,7 +206,6 @@ impl DiskSessionStore {
                 session_dir: session_dir.to_path_buf(),
                 manifest_path,
                 ring_tail_path,
-                session_cfg_path,
                 geometry: geom,
                 max_warm_bytes: effective_init_warm_bytes,
                 aligned_page_bytes,
@@ -238,21 +226,28 @@ impl DiskSessionStore {
                 unconfirmed_protected_slots: HashSet::new(),
                 #[cfg(test)]
                 fail_dir_sync_remaining: 0,
+                #[cfg(test)]
+                fail_manifest_rename_remaining: 0,
             });
         }
-
-        // Devin D52-R2-6: Authoritative persisted Warm KV quota in session_config.mgcfg (including > 16 GiB
-        // set via `mugen_engine_set_memory_limits`) overrides the default startup config without clamping!
-        let persisted_cfg = read_session_config_file(&session_cfg_path)?;
-        let effective_max_warm_bytes = persisted_cfg
-            .and_then(|c| c.max_warm_bytes)
-            .unwrap_or(config.max_warm_bytes);
 
         let manifest_raw = read_bounded_manifest_bytes(&manifest_path)?;
         let mut manifest = ManifestIndex::from_bytes(&manifest_raw)?;
         // Durably pin the observed `manifest.mgidx` directory entry before any reopen WAL or Warm KV
         // truncation can shrink files below a not-yet-synced manifest replacement (`D52-R2-1`, `D52-R3-1`).
         sync_parent_dir(&manifest_path)?;
+
+        // Devin D52-R2-6 & D52-R6-1: Authoritative persisted Warm KV quota lives atomically inside
+        // `manifest.mgidx` (falling back to legacy `session_config.mgcfg` only if unset in manifest).
+        let legacy_cfg = read_session_config_file(&session_cfg_path)?;
+        if manifest.persisted_max_warm_bytes().is_none() {
+            if let Some(lq) = legacy_cfg.and_then(|c| c.max_warm_bytes) {
+                manifest.set_persisted_max_warm_bytes(Some(lq));
+            }
+        }
+        let effective_max_warm_bytes = manifest
+            .persisted_max_warm_bytes()
+            .unwrap_or(config.max_warm_bytes);
         let raw_ring_tail = read_ring_tail_file(&ring_tail_path)?;
         let ring_tail_has_tokens = raw_ring_tail
             .as_ref()
@@ -584,7 +579,6 @@ impl DiskSessionStore {
             session_dir: session_dir.to_path_buf(),
             manifest_path,
             ring_tail_path,
-            session_cfg_path,
             geometry: geom,
             max_warm_bytes: effective_max_warm_bytes,
             aligned_page_bytes,
@@ -605,6 +599,8 @@ impl DiskSessionStore {
             unconfirmed_protected_slots: HashSet::new(),
             #[cfg(test)]
             fail_dir_sync_remaining: 0,
+            #[cfg(test)]
+            fail_manifest_rename_remaining: 0,
         };
         store.compact_and_truncate_warm_file()?;
         Ok(store)
@@ -659,9 +655,15 @@ impl DiskSessionStore {
         write_atomic_sibling(&self.ring_tail_path, Some(&self.manifest_path), &encoded)
     }
 
-    pub fn persist_max_warm_bytes_config(&self, max_warm_bytes: Option<u64>) -> Result<()> {
-        let encoded = encode_session_config_bytes(PersistedSessionConfig { max_warm_bytes });
-        write_atomic_sibling(&self.session_cfg_path, Some(&self.manifest_path), &encoded)
+    pub fn persist_max_warm_bytes_config(&mut self, max_warm_bytes: Option<u64>) -> Result<()> {
+        let mut staged = self.manifest.clone();
+        staged.set_persisted_max_warm_bytes(max_warm_bytes);
+        staged.write_atomic(&self.manifest_path)?;
+        self.manifest = staged;
+        self.manifest_dirty = false;
+        self.pending_dir_sync = false;
+        self.unconfirmed_protected_slots.clear();
+        Ok(())
     }
 
     #[must_use]
@@ -724,11 +726,6 @@ impl DiskSessionStore {
 
         match sync_parent_dir(&self.manifest_path) {
             Ok(()) => {
-                let qj = self.session_dir.join(QUOTA_JOURNAL_FILENAME);
-                if fs::symlink_metadata(&qj).is_ok() {
-                    let _ = fs::remove_file(&qj);
-                    let _ = sync_parent_dir(&self.manifest_path);
-                }
                 self.pending_dir_sync = false;
                 self.unconfirmed_protected_slots.clear();
                 Ok(())
@@ -746,6 +743,7 @@ impl DiskSessionStore {
         }
 
         let mut staged_manifest = self.manifest.clone();
+        staged_manifest.set_persisted_max_warm_bytes(Some(new_max_warm_bytes));
         let mut demoted_ids = Vec::new();
         let staged_mgr =
             if new_max_warm_bytes < DISK_PAGE_ALIGN.saturating_add(self.aligned_page_bytes) {
@@ -786,117 +784,40 @@ impl DiskSessionStore {
                 )?)
             };
 
-        let prev_cfg_bytes = fs::read(&self.session_cfg_path).ok();
-        let encoded_cfg = encode_session_config_bytes(PersistedSessionConfig {
-            max_warm_bytes: Some(new_max_warm_bytes),
-        });
-        let (mut cfg_tmp_file, cfg_tmp_path) = open_unique_sibling_temp_inheriting_perms(
-            &self.session_cfg_path,
-            Some(&self.manifest_path),
-        )?;
-        let cfg_stage_res = (|| -> std::io::Result<()> {
-            cfg_tmp_file.write_all(&encoded_cfg)?;
-            cfg_tmp_file.sync_all()?;
-            Ok(())
-        })();
-        drop(cfg_tmp_file);
-        if let Err(ioe) = cfg_stage_res {
-            let _ = fs::remove_file(&cfg_tmp_path);
-            return Err(MugenError::from(ioe));
+        // Devin D52-R6-1 & D52-R6-2: Publish BOTH `persisted_max_warm_bytes` AND any demoted page
+        // entries together in ONE single atomic `manifest.mgidx` rename (`MIDQ`)!
+        // - Pre-rename failure: remove `tmp_man`, leave disk & memory untouched, and return `Err`.
+        // - Post-rename `sync_parent_dir` failure: `manifest.mgidx` IS already live on disk, so commit
+        //   memory in lockstep, protect prior Warm KV slots via `unconfirmed_protected_slots`, defer
+        //   directory sync & file truncation to `flush()`, and return `Ok(demoted_ids)`!
+        let prev_warm_slots = Self::warm_slots_of(&self.manifest, self.aligned_page_bytes);
+        let tmp_man = staged_manifest.stage_to_sibling_temp(&self.manifest_path)?;
+
+        #[cfg(test)]
+        if self.fail_manifest_rename_remaining > 0 {
+            self.fail_manifest_rename_remaining -= 1;
+            let _ = fs::remove_file(&tmp_man);
+            return Err(MugenError::from(std::io::Error::other(
+                "injected pre-publish manifest rename failure",
+            )));
         }
 
-        let restore_prev_cfg = |cfg_path: &Path, man_path: &Path, prev: Option<&[u8]>| match prev {
-            Some(bytes) => {
-                let _ = write_atomic_sibling(cfg_path, Some(man_path), bytes);
-            }
-            None => {
-                let _ = fs::remove_file(cfg_path);
-            }
-        };
+        if let Err(e) = fs::rename(&tmp_man, &self.manifest_path) {
+            let _ = fs::remove_file(&tmp_man);
+            return Err(MugenError::from(e));
+        }
 
-        // Devin D52-R4-1: NEVER report success if `session_config.mgcfg` could not be committed!
-        // - When `demoted_ids.is_empty()`, both `rename(cfg_tmp -> session_config.mgcfg)` AND parent
-        //   directory sync must succeed before mutating `self.max_warm_bytes`; on failure, restore any
-        //   prior config file and return `Err` with memory untouched!
-        // - When `!demoted_ids.is_empty()`, rename `session_config.mgcfg` BEFORE `manifest.mgidx`
-        //   (rolling back `session_config.mgcfg` if `manifest.mgidx` rename fails), so no committed
-        //   demotion ever leaves an uncommitted quota behind in memory!
-        if demoted_ids.is_empty() {
-            if let Err(e) = fs::rename(&cfg_tmp_path, &self.session_cfg_path) {
-                let _ = fs::remove_file(&cfg_tmp_path);
-                return Err(MugenError::from(e));
-            }
-            if let Err(e) = self.try_confirm_parent_dir_sync() {
-                restore_prev_cfg(
-                    &self.session_cfg_path,
-                    &self.manifest_path,
-                    prev_cfg_bytes.as_deref(),
-                );
-                return Err(e);
-            }
-            self.tier_mgr = staged_mgr;
-            self.max_warm_bytes = new_max_warm_bytes;
-        } else {
-            // Devin D52-R5-1: Durably journal `(new_max_warm_bytes, staged_manifest_bytes)` to
-            // `.mugen_quota_journal` BEFORE replacing `session_config.mgcfg` or `manifest.mgidx`.
-            // If SIGKILL strikes between the two renames, reopen rolls forward the exact recency-selected
-            // `staged_manifest` instead of re-selecting victims without runtime access history!
-            let prev_warm_slots = Self::warm_slots_of(&self.manifest, self.aligned_page_bytes);
-            let staged_man_bytes = match staged_manifest.try_to_bytes() {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = fs::remove_file(&cfg_tmp_path);
-                    return Err(e);
-                }
-            };
-            let qj_path = self.session_dir.join(QUOTA_JOURNAL_FILENAME);
-            let qj_bytes = match encode_quota_journal_bytes(new_max_warm_bytes, &staged_man_bytes) {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = fs::remove_file(&cfg_tmp_path);
-                    return Err(e);
-                }
-            };
-            if let Err(e) = write_atomic_sibling(&qj_path, Some(&self.manifest_path), &qj_bytes) {
-                let _ = fs::remove_file(&cfg_tmp_path);
-                return Err(e);
-            }
+        self.manifest = staged_manifest;
+        self.tier_mgr = staged_mgr;
+        self.max_warm_bytes = new_max_warm_bytes;
+        self.manifest_dirty = false;
+        self.unconfirmed_protected_slots.extend(prev_warm_slots);
 
-            let tmp_man = match staged_manifest.stage_to_sibling_temp(&self.manifest_path) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = fs::remove_file(&cfg_tmp_path);
-                    let _ = fs::remove_file(&qj_path);
-                    return Err(e);
-                }
-            };
-            if let Err(e) = fs::rename(&cfg_tmp_path, &self.session_cfg_path) {
-                let _ = fs::remove_file(&cfg_tmp_path);
-                let _ = fs::remove_file(&tmp_man);
-                let _ = fs::remove_file(&qj_path);
-                return Err(MugenError::from(e));
-            }
-            if let Err(e) = fs::rename(&tmp_man, &self.manifest_path) {
-                let _ = fs::remove_file(&tmp_man);
-                restore_prev_cfg(
-                    &self.session_cfg_path,
-                    &self.manifest_path,
-                    prev_cfg_bytes.as_deref(),
-                );
-                let _ = fs::remove_file(&qj_path);
-                return Err(MugenError::from(e));
-            }
-            self.manifest = staged_manifest;
-            self.tier_mgr = staged_mgr;
-            self.max_warm_bytes = new_max_warm_bytes;
-            self.manifest_dirty = false;
-            self.unconfirmed_protected_slots.extend(prev_warm_slots);
-            if self.try_confirm_parent_dir_sync().is_err() {
+        if self.try_confirm_parent_dir_sync().is_ok() {
+            if self.compact_and_truncate_warm_file().is_err() {
                 self.pending_compaction = true;
             }
-        }
-
-        if self.compact_and_truncate_warm_file().is_err() {
+        } else {
             self.pending_compaction = true;
         }
         Ok(demoted_ids)
@@ -1333,80 +1254,6 @@ impl DiskSessionStore {
     }
 }
 
-const QUOTA_JOURNAL_FILENAME: &str = ".mugen_quota_journal";
-const QUOTA_JOURNAL_MAGIC: [u8; 8] = *b"MUGENQJ\x01";
-
-fn encode_quota_journal_bytes(new_max_warm_bytes: u64, manifest_bytes: &[u8]) -> Result<Vec<u8>> {
-    let man_len = u32::try_from(manifest_bytes.len())
-        .map_err(|_| MugenError::OutOfCapacity("manifest too large for quota journal".into()))?;
-    let mut buf = Vec::with_capacity(8 + 8 + 4 + manifest_bytes.len() + 4);
-    buf.extend_from_slice(&QUOTA_JOURNAL_MAGIC);
-    buf.extend_from_slice(&new_max_warm_bytes.to_le_bytes());
-    buf.extend_from_slice(&man_len.to_le_bytes());
-    buf.extend_from_slice(manifest_bytes);
-    let crc = mugen_core::manifest::crc32c(&buf);
-    buf.extend_from_slice(&crc.to_le_bytes());
-    Ok(buf)
-}
-
-fn recover_pending_quota_journal_if_any(
-    session_dir: &Path,
-    manifest_path: &Path,
-    session_cfg_path: &Path,
-) -> Result<()> {
-    let qj_path = session_dir.join(QUOTA_JOURNAL_FILENAME);
-    let meta = match fs::symlink_metadata(&qj_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(MugenError::from(e)),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(MugenError::CorruptHeader(format!(
-            "refusing to follow symlinked {} in {}",
-            QUOTA_JOURNAL_FILENAME,
-            session_dir.display()
-        )));
-    }
-    let raw = fs::read(&qj_path)?;
-    if raw.len() < 24 || raw[..8] != QUOTA_JOURNAL_MAGIC {
-        let _ = fs::remove_file(&qj_path);
-        sync_parent_dir(manifest_path)?;
-        return Ok(());
-    }
-    let crc_off = raw.len() - 4;
-    let expected_crc = u32::from_le_bytes([
-        raw[crc_off],
-        raw[crc_off + 1],
-        raw[crc_off + 2],
-        raw[crc_off + 3],
-    ]);
-    if mugen_core::manifest::crc32c(&raw[..crc_off]) != expected_crc {
-        let _ = fs::remove_file(&qj_path);
-        sync_parent_dir(manifest_path)?;
-        return Ok(());
-    }
-    let mut q_arr = [0u8; 8];
-    q_arr.copy_from_slice(&raw[8..16]);
-    let target_quota = u64::from_le_bytes(q_arr);
-    let man_len = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]) as usize;
-    if 20usize.saturating_add(man_len) != crc_off {
-        let _ = fs::remove_file(&qj_path);
-        sync_parent_dir(manifest_path)?;
-        return Ok(());
-    }
-    let man_bytes = &raw[20..crc_off];
-    let _validated_idx = ManifestIndex::from_bytes(man_bytes)?;
-
-    let encoded_cfg = encode_session_config_bytes(PersistedSessionConfig {
-        max_warm_bytes: Some(target_quota),
-    });
-    write_atomic_sibling(session_cfg_path, Some(manifest_path), &encoded_cfg)?;
-    write_atomic_sibling(manifest_path, Some(manifest_path), man_bytes)?;
-    let _ = fs::remove_file(&qj_path);
-    sync_parent_dir(manifest_path)?;
-    Ok(())
-}
-
 fn cleanup_interrupted_empty_init_or_reject(
     session_dir: &Path,
     pages_path: &Path,
@@ -1567,17 +1414,6 @@ pub fn fork_session_dir_with_src_lock(
             "source session has pending .mugen_gc_journal in {}; run `mugen verify` first",
             src_dir.display()
         )));
-    }
-    if fs::symlink_metadata(src_dir.join(QUOTA_JOURNAL_FILENAME)).is_ok() {
-        if _src_lock.is_some() {
-            recover_pending_quota_journal_if_any(src_dir, &src_manifest, &src_cfg)?;
-        } else {
-            return Err(MugenError::CorruptHeader(format!(
-                "read-only source session has pending {} in {}",
-                QUOTA_JOURNAL_FILENAME,
-                src_dir.display()
-            )));
-        }
     }
 
     let man_bytes = read_bounded_manifest_bytes(&src_manifest)?;
@@ -1812,6 +1648,7 @@ fn apply_working_dir_permissions(src_dir: &Path, dst_dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use mugen_core::quant::{cosine_similarity, dequantize_tensor, quantize_tensor};
+    use mugen_core::session::{encode_session_config_bytes, PersistedSessionConfig};
     use mugen_core::types::{QuantType, RopeStyle, ShiftPolicy};
 
     fn compact_test_config(max_warm_bytes: u64) -> MugenConfig {
@@ -2065,7 +1902,7 @@ mod tests {
             // Inject 2 consecutive parent-dir sync failures:
             // (1) Batch eviction of page 1 demoting page 0 -> slot 0 MUST remain protected (page 1 spills to slot 1!)
             // (2) set_max_warm_bytes(0) -> pages.mgpage MUST NOT be truncated while dir sync is unconfirmed!
-            store.fail_dir_sync_remaining = 4;
+            store.fail_dir_sync_remaining = 3;
             let (t1, dem) = store
                 .persist_evicted_page(1, 32, &[2; 32], "p1", Some(&full_page), 2.0, 2, 101)
                 .unwrap();
@@ -2122,30 +1959,29 @@ mod tests {
         }
 
         // Reopen: overlap (96 - 32 = 64) > tail.entries.len() (32) -> stale UTF-8 carry MUST be discarded!
-        // Also verify D52-R4-1: non-demoting set_max_warm_bytes fails closed when persistence sync fails!
+        // Also verify D52-R6-2: pre-publish rename failure leaves memory & disk untouched on reopen!
         {
             let mut reopened =
                 DiskSessionStore::open_or_create(&dir, &cfg, [0x22; 16], 333).unwrap();
             assert!(reopened.take_restored_ring_tail().is_none());
             assert_eq!(reopened.max_warm_bytes(), 0);
-            reopened.fail_dir_sync_remaining = 1;
+            reopened.fail_manifest_rename_remaining = 1;
             assert!(reopened.set_max_warm_bytes(32768).is_err());
             assert_eq!(reopened.max_warm_bytes(), 0);
         }
 
-        // Devin D52-R5-1: Simulate SIGKILL right between `session_config.mgcfg` replacement and
-        // `manifest.mgidx` replacement when shrinking from 2 Warm pages to 1 Warm page after
-        // touching older Page 0! Without `.mugen_quota_journal`, reopen would re-pick Page 0 for
-        // demotion (no runtime touch history); with `.mugen_quota_journal`, Page 0 stays WarmKv!
+        // Devin D52-R6-1 & D52-R6-2: Single-commit `MIDQ` manifest quota + recency demotion!
+        // (a) Pre-rename failure when shrinking 2 Warm pages -> 0 returns `Err` and reopening keeps BOTH Warm pages!
+        // (b) Post-rename `sync_parent_dir` failure when shrinking 2 Warm pages -> 1 after touching older Page 0
+        //     commits atomically in `manifest.mgidx` (preserving Page 0 as WarmKv and protecting Page 1's slot
+        //     from truncation until `flush()`), with zero external quota journal that could go stale across GC!
         let qj_dir = std::env::temp_dir().join(format!(
-            "mugen_r5_quota_journal_{}_{}",
+            "mugen_r6_atomic_midq_{}_{}",
             std::process::id(),
             8813
         ));
         let _ = fs::remove_dir_all(&qj_dir);
         let cfg_2slots = compact_test_config(4096 + 2 * 12288);
-        let old_two_page_manifest_bytes;
-        let expected_after_demote_manifest_bytes;
         {
             let mut st =
                 DiskSessionStore::open_or_create(&qj_dir, &cfg_2slots, [0x33; 16], 444).unwrap();
@@ -2155,39 +1991,44 @@ mod tests {
             let _ = st
                 .persist_evicted_page(1, 32, &[20; 32], "page-B", Some(&full_page), 1.0, 2, 201)
                 .unwrap();
-            // Touch older Page 0 at tick 100 so Page 0 has higher utility/recency than Page 1!
-            let _ = st.read_warm_layer_kv(0, 0, 100).unwrap();
-            old_two_page_manifest_bytes = fs::read(qj_dir.join("manifest.mgidx")).unwrap();
 
-            // Perform normal shrink to 1 slot (16384B) -> demotes Page 1, keeps Page 0 WarmKv!
-            let dem = st.set_max_warm_bytes(16384).unwrap();
+            // (a) Pre-rename failure shrinking to 0 -> returns Err, and reopen STILL has 2 Warm pages!
+            st.fail_manifest_rename_remaining = 1;
+            assert!(st.set_max_warm_bytes(0).is_err());
+            assert_eq!(st.max_warm_bytes(), 4096 + 2 * 12288);
+        }
+        {
+            let mut st_reopen1 =
+                DiskSessionStore::open_or_create(&qj_dir, &cfg_2slots, [0x33; 16], 444).unwrap();
+            assert_eq!(st_reopen1.max_warm_bytes(), 4096 + 2 * 12288);
+            assert_eq!(st_reopen1.tier_of(0), Some(TierState::WarmKv));
+            assert_eq!(st_reopen1.tier_of(1), Some(TierState::WarmKv));
+
+            // Touch older Page 0 at tick 100 so Page 0 has higher recency than Page 1,
+            // then inject post-rename dir-sync failure on shrink to 1 slot (`16384` bytes)!
+            let _ = st_reopen1.read_warm_layer_kv(0, 0, 100).unwrap();
+            st_reopen1.fail_dir_sync_remaining = 2;
+            let dem = st_reopen1.set_max_warm_bytes(16384).unwrap();
             assert_eq!(dem, vec![1]);
-            assert_eq!(st.tier_of(0), Some(TierState::WarmKv));
-            assert_eq!(st.tier_of(1), Some(TierState::ColdTok));
-            expected_after_demote_manifest_bytes = fs::read(qj_dir.join("manifest.mgidx")).unwrap();
-        }
-        // Rewind disk state to the exact mid-crash moment:
-        // - `session_config.mgcfg` already has new quota `16384`
-        // - `manifest.mgidx` STILL has `old_two_page_manifest_bytes` (both Page 0 and Page 1 WarmKv, slots intact)
-        // - `.mugen_quota_journal` holds `(16384, expected_after_demote_manifest_bytes)`
-        // Also restore 2-slot `pages.mgpage` so both slots exist pre-recovery!
-        {
-            let qj_bytes =
-                encode_quota_journal_bytes(16384, &expected_after_demote_manifest_bytes).unwrap();
-            let mut pf = PageBlockFile::open_rw(qj_dir.join("pages.mgpage")).unwrap();
-            let _ = pf.write_slot(0, &full_page).unwrap();
-            let _ = pf.write_slot(1, &full_page).unwrap();
-            pf.sync_all().unwrap();
-            fs::write(qj_dir.join("manifest.mgidx"), &old_two_page_manifest_bytes).unwrap();
-            fs::write(qj_dir.join(QUOTA_JOURNAL_FILENAME), &qj_bytes).unwrap();
+            assert!(st_reopen1.pending_dir_sync);
+            // Physical truncation deferred while dir sync is unconfirmed (`pages.mgpage` still holds 2 slots)
+            assert_eq!(
+                fs::metadata(qj_dir.join("pages.mgpage")).unwrap().len(),
+                4096 + 2 * 12288
+            );
         }
         {
+            // Reopen after normal close: single-file `manifest.mgidx` (`MIDQ`) preserved BOTH quota=16384
+            // AND recency-selected Page 0 as WarmKv (with Page 1 ColdTok), and compacts `pages.mgpage` to 1 slot!
             let mut recovered =
                 DiskSessionStore::open_or_create(&qj_dir, &cfg_2slots, [0x33; 16], 444).unwrap();
-            assert!(!qj_dir.join(QUOTA_JOURNAL_FILENAME).exists());
             assert_eq!(recovered.max_warm_bytes(), 16384);
             assert_eq!(recovered.tier_of(0), Some(TierState::WarmKv));
             assert_eq!(recovered.tier_of(1), Some(TierState::ColdTok));
+            assert_eq!(
+                fs::metadata(qj_dir.join("pages.mgpage")).unwrap().len(),
+                16384
+            );
             let (kq0, _) = recovered.read_warm_layer_kv(0, 0, 101).unwrap();
             assert!(!kq0.is_empty());
         }

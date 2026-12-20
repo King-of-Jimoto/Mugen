@@ -24,9 +24,11 @@ pub const SIG_FLAG_ROPE_INTERLEAVED: u8 = 0x01;
 const SIG_KNOWN_FLAGS_MASK: u8 = SIG_FLAG_ROPE_INTERLEAVED;
 
 const DIR_MAGIC: [u8; 4] = *b"MIDX";
+const DIR_MAGIC_WITH_QUOTA: [u8; 4] = *b"MIDQ";
+const QUOTA_FOOTER_LEN: usize = 8;
 pub const MAX_PAGE_ENTRIES: usize = 4_000_000;
 const MAX_MANIFEST_BYTES: usize =
-    SIGNATURE_LEN + DIR_HEADER_LEN + MAX_PAGE_ENTRIES * PAGE_ENTRY_LEN;
+    SIGNATURE_LEN + DIR_HEADER_LEN + MAX_PAGE_ENTRIES * PAGE_ENTRY_LEN + QUOTA_FOOTER_LEN;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -433,6 +435,7 @@ pub struct ManifestIndex {
     sig: MugenModelSignature,
     entries: HashMap<PageId, PageEntry>,
     max_entries_cap: usize,
+    persisted_max_warm_bytes: Option<u64>,
 }
 
 impl ManifestIndex {
@@ -442,6 +445,7 @@ impl ManifestIndex {
             sig,
             entries: HashMap::new(),
             max_entries_cap: MAX_PAGE_ENTRIES,
+            persisted_max_warm_bytes: None,
         }
     }
 
@@ -451,6 +455,7 @@ impl ManifestIndex {
             sig,
             entries: HashMap::new(),
             max_entries_cap: max_entries_cap.min(MAX_PAGE_ENTRIES),
+            persisted_max_warm_bytes: None,
         }
     }
 
@@ -461,6 +466,16 @@ impl ManifestIndex {
 
     pub fn set_signature(&mut self, sig: MugenModelSignature) {
         self.sig = sig;
+    }
+
+    /// Optional Warm KV quota persisted atomically in the same `manifest.mgidx` commit as page demotions (`D52-R6-1`).
+    #[must_use]
+    pub fn persisted_max_warm_bytes(&self) -> Option<u64> {
+        self.persisted_max_warm_bytes
+    }
+
+    pub fn set_persisted_max_warm_bytes(&mut self, quota: Option<u64>) {
+        self.persisted_max_warm_bytes = quota;
     }
 
     #[must_use]
@@ -523,9 +538,15 @@ impl ManifestIndex {
             .len()
             .checked_mul(PAGE_ENTRY_LEN)
             .ok_or_else(|| MugenError::OutOfCapacity("manifest table size overflow".into()))?;
+        let extra_len = if self.persisted_max_warm_bytes.is_some() {
+            QUOTA_FOOTER_LEN
+        } else {
+            0
+        };
         let total_len = SIGNATURE_LEN
             .checked_add(DIR_HEADER_LEN)
             .and_then(|v| v.checked_add(table_len))
+            .and_then(|v| v.checked_add(extra_len))
             .ok_or_else(|| MugenError::OutOfCapacity("manifest total size overflow".into()))?;
 
         let mut out = Vec::with_capacity(total_len);
@@ -536,10 +557,18 @@ impl ManifestIndex {
         for entry in sorted {
             out.extend_from_slice(&entry.encode());
         }
+        if let Some(quota) = self.persisted_max_warm_bytes {
+            out.extend_from_slice(&quota.to_le_bytes());
+        }
         let table_crc = crc32c(&out[table_start..]);
 
         let mut dir_hdr = [0u8; DIR_HEADER_LEN];
-        dir_hdr[0..4].copy_from_slice(&DIR_MAGIC);
+        let dir_magic = if self.persisted_max_warm_bytes.is_some() {
+            &DIR_MAGIC_WITH_QUOTA
+        } else {
+            &DIR_MAGIC
+        };
+        dir_hdr[0..4].copy_from_slice(dir_magic);
         dir_hdr[4..8].copy_from_slice(&entry_count.to_le_bytes());
         dir_hdr[8..12].copy_from_slice(&table_crc.to_le_bytes());
         let dir_crc = crc32c(&dir_hdr[0..12]);
@@ -572,11 +601,15 @@ impl ManifestIndex {
 
         let sig = MugenModelSignature::decode(&bytes[0..SIGNATURE_LEN])?;
         let dir_hdr = &bytes[SIGNATURE_LEN..min_len];
-        if dir_hdr[0..4] != DIR_MAGIC {
+        let has_quota_footer = if dir_hdr[0..4] == DIR_MAGIC {
+            false
+        } else if dir_hdr[0..4] == DIR_MAGIC_WITH_QUOTA {
+            true
+        } else {
             return Err(MugenError::CorruptHeader(
                 "invalid directory magic in manifest.mgidx".to_string(),
             ));
-        }
+        };
 
         let stored_dir_crc =
             u32::from_le_bytes([dir_hdr[12], dir_hdr[13], dir_hdr[14], dir_hdr[15]]);
@@ -599,7 +632,15 @@ impl ManifestIndex {
         let expected_table_len = entry_count.checked_mul(PAGE_ENTRY_LEN).ok_or_else(|| {
             MugenError::CorruptHeader("manifest table byte length overflow".to_string())
         })?;
-        let expected_total_len = min_len.checked_add(expected_table_len).ok_or_else(|| {
+        let extra_len = if has_quota_footer {
+            QUOTA_FOOTER_LEN
+        } else {
+            0
+        };
+        let table_end = min_len.checked_add(expected_table_len).ok_or_else(|| {
+            MugenError::CorruptHeader("manifest total byte length overflow".to_string())
+        })?;
+        let expected_total_len = table_end.checked_add(extra_len).ok_or_else(|| {
             MugenError::CorruptHeader("manifest total byte length overflow".to_string())
         })?;
 
@@ -610,10 +651,10 @@ impl ManifestIndex {
             )));
         }
 
-        let table = &bytes[min_len..expected_total_len];
+        let crc_region = &bytes[min_len..expected_total_len];
         let stored_table_crc =
             u32::from_le_bytes([dir_hdr[8], dir_hdr[9], dir_hdr[10], dir_hdr[11]]);
-        let computed_table_crc = crc32c(table);
+        let computed_table_crc = crc32c(crc_region);
         if stored_table_crc != computed_table_crc {
             return Err(MugenError::ChecksumMismatch {
                 expected: stored_table_crc,
@@ -621,16 +662,27 @@ impl ManifestIndex {
             });
         }
 
+        let table = &bytes[min_len..table_end];
         let mut entries = HashMap::with_capacity(entry_count);
         for chunk in table.chunks_exact(PAGE_ENTRY_LEN) {
             let entry = PageEntry::decode(chunk)?;
             entries.insert(entry.page_id, entry);
         }
 
+        let persisted_max_warm_bytes = if has_quota_footer {
+            let qb = &bytes[table_end..expected_total_len];
+            Some(u64::from_le_bytes([
+                qb[0], qb[1], qb[2], qb[3], qb[4], qb[5], qb[6], qb[7],
+            ]))
+        } else {
+            None
+        };
+
         Ok(Self {
             sig,
             entries,
             max_entries_cap: MAX_PAGE_ENTRIES,
+            persisted_max_warm_bytes,
         })
     }
 
