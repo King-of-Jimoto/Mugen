@@ -1,0 +1,123 @@
+#![forbid(unsafe_code)]
+
+//! Phase 6-3: Deterministic Property-Based & Corruption Fuzzing Suite for Binary Parsers.
+
+use mugen_core::config::MugenConfig;
+use mugen_core::manifest::{ManifestIndex, MugenModelSignature, PageEntry, SIGNATURE_LEN};
+use mugen_core::storage::{PageBlockBuffer, TokenWal, TokenWalRecord};
+use mugen_core::types::TierState;
+
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn gen_bytes(&mut self, len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        for b in &mut out {
+            *b = (self.next_u64() & 0xFF) as u8;
+        }
+        out
+    }
+}
+
+#[test]
+fn fuzz_5000_random_and_mutated_binary_inputs_zero_panics() {
+    let mut rng = SplitMix64(0xCAFE_F00D_DEAD_BEEF);
+    let cfg = MugenConfig::default_8b_8k();
+    let sig = MugenModelSignature::from_geometry(&cfg.geometry, [0xAA; 16], 0x1234_5678);
+
+    let mut valid_idx = ManifestIndex::new(sig);
+    valid_idx.upsert(PageEntry {
+        page_id: 1,
+        logical_pos_start: 64,
+        kvpage_offset: 4096,
+        kvpage_len: 128,
+        tok_offset: 8,
+        tok_count: 64,
+        tier: TierState::WarmKv,
+        unix_ts: 1_700_000_000,
+        minhash64: 99,
+        payload_crc32c: 42,
+    });
+    let valid_manifest_bytes = valid_idx.to_bytes();
+
+    let mut valid_page_store = PageBlockBuffer::new(sig, 4096).unwrap();
+    let (slot_off, slot_crc) = valid_page_store.write_slot(0, &[0x5A; 256]).unwrap();
+    let valid_page_bytes = valid_page_store.to_bytes().to_vec();
+    assert_eq!(
+        MugenModelSignature::decode(&valid_page_bytes[0..SIGNATURE_LEN]).unwrap(),
+        sig
+    );
+
+    let mut valid_wal = TokenWal::header_bytes().to_vec();
+    valid_wal.extend_from_slice(&TokenWal::encode_frame(&TokenWalRecord {
+        page_id: 0,
+        logical_pos_start: 0,
+        tokens: vec![1, 2, 3, 4],
+        utf8_text: "fuzz-wal-record".to_string(),
+        unix_ts: 1_700_000_000,
+    }));
+
+    for cut in 0..valid_manifest_bytes.len() {
+        assert!(ManifestIndex::from_bytes(&valid_manifest_bytes[..cut]).is_err());
+    }
+    for cut in 1..valid_wal.len() {
+        if cut < 8 {
+            assert!(TokenWal::recover_frames(&valid_wal[..cut]).is_err());
+            assert!(TokenWal::decode_strict(&valid_wal[..cut]).is_err());
+        } else if cut == 8 {
+            assert!(TokenWal::decode_strict(&valid_wal[..8]).unwrap().is_empty());
+        } else {
+            let (recs, prefix) = TokenWal::recover_frames(&valid_wal[..cut]).unwrap();
+            assert!(recs.is_empty());
+            assert_eq!(prefix, 8);
+            assert!(TokenWal::decode_strict(&valid_wal[..cut]).is_err());
+        }
+    }
+
+    let mut hostile_wal = TokenWal::header_bytes().to_vec();
+    hostile_wal.extend_from_slice(&u32::MAX.to_le_bytes());
+    hostile_wal.extend_from_slice(&0u32.to_le_bytes());
+    assert!(TokenWal::decode_strict(&hostile_wal).is_err());
+    let (recovered, prefix) = TokenWal::recover_frames(&hostile_wal).unwrap();
+    assert!(recovered.is_empty());
+    assert_eq!(prefix, 8);
+
+    for iter in 0..5_000usize {
+        let len = (rng.next_u64() as usize) % 512;
+        let blob = rng.gen_bytes(len);
+        let _ = MugenModelSignature::decode(&blob);
+        let _ = ManifestIndex::from_bytes(&blob);
+        let _ = PageBlockBuffer::from_bytes(blob.clone(), 4096);
+        let _ = TokenWal::decode_strict(&blob);
+        let _ = TokenWal::recover_frames(&blob);
+
+        let mut m_mut = valid_manifest_bytes.clone();
+        let bit_pos = (rng.next_u64() as usize) % (m_mut.len() * 8);
+        m_mut[bit_pos / 8] ^= 1u8 << (bit_pos % 8);
+        assert!(
+            ManifestIndex::from_bytes(&m_mut).is_err(),
+            "iter {iter}: bit flip at {bit_pos} must be caught by CRC/validation"
+        );
+
+        // Flip random bit across either the 4KiB .mgpage header or the slot payload
+        let mut p_mut = valid_page_bytes.clone();
+        if iter % 2 == 0 {
+            let hdr_off = (rng.next_u64() as usize) % 4096;
+            p_mut[hdr_off] ^= 0x01;
+            assert!(PageBlockBuffer::from_bytes(p_mut, 4096).is_err());
+        } else {
+            let p_off = slot_off as usize + ((rng.next_u64() as usize) % 256);
+            p_mut[p_off] ^= 0x80;
+            let store_mut = PageBlockBuffer::from_bytes(p_mut, 4096).unwrap();
+            assert!(store_mut.read_slot(slot_off, 256, slot_crc).is_err());
+        }
+    }
+}
