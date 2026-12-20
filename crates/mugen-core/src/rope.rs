@@ -1,0 +1,474 @@
+#![forbid(unsafe_code)]
+
+use crate::error::{MugenError, Result};
+use crate::types::{PhysicalSlot, RopeStyle};
+
+/// Precomputed Rotary Position Embedding (RoPE) lookup table.
+#[derive(Debug, Clone)]
+pub struct RopeTable {
+    max_window: u32,
+    head_dim: u16,
+    half_dim: usize,
+    freq_base: f32,
+    freq_scale: f32,
+    style: RopeStyle,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+impl RopeTable {
+    pub fn new(
+        max_window: u32,
+        head_dim: u16,
+        freq_base: f32,
+        freq_scale: f32,
+        style: RopeStyle,
+    ) -> Result<Self> {
+        if max_window == 0 {
+            return Err(MugenError::InvalidConfig(
+                "max_window must be greater than 0".into(),
+            ));
+        }
+        if head_dim < 2 || head_dim % 2 != 0 {
+            return Err(MugenError::InvalidDimension(
+                "head_dim must be an even integer >= 2".into(),
+            ));
+        }
+        if !freq_base.is_finite() || freq_base <= 0.0 {
+            return Err(MugenError::InvalidConfig(
+                "freq_base must be finite and positive".into(),
+            ));
+        }
+        if !freq_scale.is_finite() || freq_scale <= 0.0 {
+            return Err(MugenError::InvalidConfig(
+                "freq_scale must be finite and positive".into(),
+            ));
+        }
+
+        let half_dim = usize::from(head_dim / 2);
+        let max_window_usize = usize::try_from(max_window)
+            .map_err(|_| MugenError::OutOfCapacity("max_window overflows usize".into()))?;
+        let table_len = max_window_usize
+            .checked_mul(half_dim)
+            .ok_or_else(|| MugenError::OutOfCapacity("RoPE table size overflows usize".into()))?;
+
+        let inv_freq_scale = 1.0_f64 / f64::from(freq_scale);
+        let base_f64 = f64::from(freq_base);
+        let head_dim_f64 = f64::from(head_dim);
+
+        let mut inv_freqs = Vec::with_capacity(half_dim);
+        for pair in 0..half_dim {
+            let exponent = -(2.0_f64 * pair as f64) / head_dim_f64;
+            inv_freqs.push(base_f64.powf(exponent));
+        }
+
+        let mut cos = Vec::with_capacity(table_len);
+        let mut sin = Vec::with_capacity(table_len);
+
+        for pos in 0..max_window {
+            let scaled_pos = f64::from(pos) * inv_freq_scale;
+            for &inv_freq in &inv_freqs {
+                let theta = scaled_pos * inv_freq;
+                let (s, c) = theta.sin_cos();
+                cos.push(c as f32);
+                sin.push(s as f32);
+            }
+        }
+
+        Ok(Self {
+            max_window,
+            head_dim,
+            half_dim,
+            freq_base,
+            freq_scale,
+            style,
+            cos,
+            sin,
+        })
+    }
+
+    #[inline]
+    pub fn max_window(&self) -> u32 {
+        self.max_window
+    }
+
+    #[inline]
+    pub fn head_dim(&self) -> u16 {
+        self.head_dim
+    }
+
+    #[inline]
+    pub fn half_dim(&self) -> usize {
+        self.half_dim
+    }
+
+    #[inline]
+    pub fn freq_base(&self) -> f32 {
+        self.freq_base
+    }
+
+    #[inline]
+    pub fn freq_scale(&self) -> f32 {
+        self.freq_scale
+    }
+
+    #[inline]
+    pub fn style(&self) -> RopeStyle {
+        self.style
+    }
+
+    pub fn apply_in_place(
+        &self,
+        k_token: &mut [f32],
+        n_head_kv: u16,
+        pos: PhysicalSlot,
+    ) -> Result<()> {
+        let (cos_row, sin_row) = self.table_row(pos)?;
+        let head_dim = usize::from(self.head_dim);
+        self.validate_token_buf(k_token, n_head_kv)?;
+        self.apply_token_vectorized::<false>(k_token, head_dim, cos_row, sin_row);
+        Ok(())
+    }
+
+    pub fn apply_scalar_reference(
+        &self,
+        k_token: &mut [f32],
+        n_head_kv: u16,
+        pos: PhysicalSlot,
+    ) -> Result<()> {
+        let (cos_row, sin_row) = self.table_row(pos)?;
+        let head_dim = usize::from(self.head_dim);
+        self.validate_token_buf(k_token, n_head_kv)?;
+
+        for head in k_token.chunks_exact_mut(head_dim) {
+            match self.style {
+                RopeStyle::NeoXHalfSplit => {
+                    let (lo, hi) = head.split_at_mut(self.half_dim);
+                    for j in 0..self.half_dim {
+                        let x0 = lo[j];
+                        let x1 = hi[j];
+                        let c = cos_row[j];
+                        let s = sin_row[j];
+                        lo[j] = x0 * c - x1 * s;
+                        hi[j] = x0 * s + x1 * c;
+                    }
+                }
+                RopeStyle::InterleavedPairs => {
+                    for j in 0..self.half_dim {
+                        let idx = 2 * j;
+                        let x0 = head[idx];
+                        let x1 = head[idx + 1];
+                        let c = cos_row[j];
+                        let s = sin_row[j];
+                        head[idx] = x0 * c - x1 * s;
+                        head[idx + 1] = x0 * s + x1 * c;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_page_in_place(
+        &self,
+        page_k: &mut [f32],
+        page_tokens: u16,
+        n_head_kv: u16,
+        slot_start: PhysicalSlot,
+    ) -> Result<()> {
+        if n_head_kv == 0 {
+            return Err(MugenError::InvalidDimension(
+                "n_head_kv must be greater than 0".into(),
+            ));
+        }
+        let head_dim = usize::from(self.head_dim);
+        let token_stride = usize::from(n_head_kv)
+            .checked_mul(head_dim)
+            .ok_or_else(|| MugenError::OutOfCapacity("token stride overflows usize".into()))?;
+        let expected_len = usize::from(page_tokens)
+            .checked_mul(token_stride)
+            .ok_or_else(|| {
+                MugenError::OutOfCapacity("page buffer length overflows usize".into())
+            })?;
+
+        if page_k.len() != expected_len {
+            return Err(MugenError::InvalidDimension(
+                "page_k length does not match page_tokens * n_head_kv * head_dim".into(),
+            ));
+        }
+        if page_tokens == 0 {
+            return Ok(());
+        }
+        let slot_end = slot_start
+            .checked_add(u32::from(page_tokens))
+            .ok_or_else(|| MugenError::OutOfCapacity("slot range overflows u32".into()))?;
+        if slot_end > self.max_window {
+            return Err(MugenError::OutOfCapacity(
+                "page slot range exceeds max_window".into(),
+            ));
+        }
+
+        for (i, token) in page_k.chunks_exact_mut(token_stride).enumerate() {
+            let pos = slot_start + i as u32;
+            let (cos_row, sin_row) = self.table_row_unchecked_slice(pos);
+            self.apply_token_vectorized::<false>(token, head_dim, cos_row, sin_row);
+        }
+        Ok(())
+    }
+
+    pub fn shift_in_place(
+        &self,
+        k_token: &mut [f32],
+        n_head_kv: u16,
+        delta_pos: i32,
+    ) -> Result<()> {
+        self.validate_token_buf(k_token, n_head_kv)?;
+        if delta_pos == 0 {
+            return Ok(());
+        }
+        let abs_delta = delta_pos.unsigned_abs();
+        let (cos_row, sin_row) = self.table_row(abs_delta)?;
+        let head_dim = usize::from(self.head_dim);
+        if delta_pos < 0 {
+            self.apply_token_vectorized::<true>(k_token, head_dim, cos_row, sin_row);
+        } else {
+            self.apply_token_vectorized::<false>(k_token, head_dim, cos_row, sin_row);
+        }
+        Ok(())
+    }
+
+    fn validate_token_buf(&self, k_token: &[f32], n_head_kv: u16) -> Result<()> {
+        if n_head_kv == 0 {
+            return Err(MugenError::InvalidDimension(
+                "n_head_kv must be greater than 0".into(),
+            ));
+        }
+        let expected_len = usize::from(n_head_kv)
+            .checked_mul(usize::from(self.head_dim))
+            .ok_or_else(|| {
+                MugenError::OutOfCapacity("token buffer length overflows usize".into())
+            })?;
+        if k_token.len() != expected_len {
+            return Err(MugenError::InvalidDimension(
+                "k_token length does not match n_head_kv * head_dim".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn table_row(&self, pos: PhysicalSlot) -> Result<(&[f32], &[f32])> {
+        if pos >= self.max_window {
+            return Err(MugenError::OutOfCapacity(
+                "position exceeds RopeTable max_window".into(),
+            ));
+        }
+        Ok(self.table_row_unchecked_slice(pos))
+    }
+
+    #[inline]
+    fn table_row_unchecked_slice(&self, pos: PhysicalSlot) -> (&[f32], &[f32]) {
+        let start = (pos as usize) * self.half_dim;
+        let end = start + self.half_dim;
+        (&self.cos[start..end], &self.sin[start..end])
+    }
+
+    #[inline]
+    fn apply_token_vectorized<const NEG_SIN: bool>(
+        &self,
+        k_token: &mut [f32],
+        head_dim: usize,
+        cos_row: &[f32],
+        sin_row: &[f32],
+    ) {
+        match self.style {
+            RopeStyle::NeoXHalfSplit => {
+                for head in k_token.chunks_exact_mut(head_dim) {
+                    apply_neox_half_split_4x::<NEG_SIN>(head, self.half_dim, cos_row, sin_row);
+                }
+            }
+            RopeStyle::InterleavedPairs => {
+                for head in k_token.chunks_exact_mut(head_dim) {
+                    apply_interleaved_4x::<NEG_SIN>(head, cos_row, sin_row);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn apply_neox_half_split_4x<const NEG_SIN: bool>(
+    head: &mut [f32],
+    half_dim: usize,
+    cos_row: &[f32],
+    sin_row: &[f32],
+) {
+    let (lo, hi) = head.split_at_mut(half_dim);
+    let mut lo_chunks = lo.chunks_exact_mut(4);
+    let mut hi_chunks = hi.chunks_exact_mut(4);
+    let mut cos_chunks = cos_row.chunks_exact(4);
+    let mut sin_chunks = sin_row.chunks_exact(4);
+
+    for (((lo4, hi4), c4), s4) in lo_chunks
+        .by_ref()
+        .zip(hi_chunks.by_ref())
+        .zip(cos_chunks.by_ref())
+        .zip(sin_chunks.by_ref())
+    {
+        for k in 0..4 {
+            let x0 = lo4[k];
+            let x1 = hi4[k];
+            let c = c4[k];
+            let s = if NEG_SIN { -s4[k] } else { s4[k] };
+            lo4[k] = x0 * c - x1 * s;
+            hi4[k] = x0 * s + x1 * c;
+        }
+    }
+
+    for (((lo_r, hi_r), &c), &raw_s) in lo_chunks
+        .into_remainder()
+        .iter_mut()
+        .zip(hi_chunks.into_remainder().iter_mut())
+        .zip(cos_chunks.remainder().iter())
+        .zip(sin_chunks.remainder().iter())
+    {
+        let x0 = *lo_r;
+        let x1 = *hi_r;
+        let s = if NEG_SIN { -raw_s } else { raw_s };
+        *lo_r = x0 * c - x1 * s;
+        *hi_r = x0 * s + x1 * c;
+    }
+}
+
+#[inline]
+fn apply_interleaved_4x<const NEG_SIN: bool>(head: &mut [f32], cos_row: &[f32], sin_row: &[f32]) {
+    let mut pair_chunks = head.chunks_exact_mut(8);
+    let mut cos_chunks = cos_row.chunks_exact(4);
+    let mut sin_chunks = sin_row.chunks_exact(4);
+
+    for ((p8, c4), s4) in pair_chunks
+        .by_ref()
+        .zip(cos_chunks.by_ref())
+        .zip(sin_chunks.by_ref())
+    {
+        for k in 0..4 {
+            let idx = 2 * k;
+            let x0 = p8[idx];
+            let x1 = p8[idx + 1];
+            let c = c4[k];
+            let s = if NEG_SIN { -s4[k] } else { s4[k] };
+            p8[idx] = x0 * c - x1 * s;
+            p8[idx + 1] = x0 * s + x1 * c;
+        }
+    }
+
+    for ((p2, &c), &raw_s) in pair_chunks
+        .into_remainder()
+        .chunks_exact_mut(2)
+        .zip(cos_chunks.remainder().iter())
+        .zip(sin_chunks.remainder().iter())
+    {
+        let x0 = p2[0];
+        let x1 = p2[1];
+        let s = if NEG_SIN { -raw_s } else { raw_s };
+        p2[0] = x0 * c - x1 * s;
+        p2[1] = x0 * s + x1 * c;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fill_pseudo_random(buf: &mut [f32], mut seed: u64) {
+        for x in buf.iter_mut() {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let unit = (z >> 40) as f32 / (1u32 << 24) as f32;
+            *x = unit * 2.0 - 1.0;
+        }
+    }
+
+    fn dot(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+    }
+
+    fn l2_norm(a: &[f32]) -> f32 {
+        a.iter().map(|&x| x * x).sum::<f32>().sqrt()
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| (x - y).abs())
+            .fold(0.0_f32, f32::max)
+    }
+
+    #[test]
+    fn vectorized_matches_scalar_reference_both_styles() {
+        let head_dim = 128u16;
+        let n_head_kv = 8u16;
+        let len = usize::from(head_dim) * usize::from(n_head_kv);
+
+        for style in [RopeStyle::NeoXHalfSplit, RopeStyle::InterleavedPairs] {
+            let table = RopeTable::new(4096, head_dim, 10_000.0, 1.0, style).unwrap();
+            for pos in [0u32, 1, 37, 100, 2048, 4095] {
+                let mut vec_buf = vec![0.0_f32; len];
+                fill_pseudo_random(&mut vec_buf, 0xCAFE_BABE_u64 ^ u64::from(pos));
+                let mut ref_buf = vec_buf.clone();
+
+                table.apply_in_place(&mut vec_buf, n_head_kv, pos).unwrap();
+                table
+                    .apply_scalar_reference(&mut ref_buf, n_head_kv, pos)
+                    .unwrap();
+
+                assert!(max_abs_diff(&vec_buf, &ref_buf) < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn spec_3_1_relative_distance_invariance() {
+        let head_dim = 128u16;
+        let n_head_kv = 1u16;
+        let mut q_pre = vec![0.0_f32; usize::from(head_dim)];
+        let mut k_pre = vec![0.0_f32; usize::from(head_dim)];
+        fill_pseudo_random(&mut q_pre, 0x1234_5678_9ABC_DEF0);
+        fill_pseudo_random(&mut k_pre, 0x0FED_CBA9_8765_4321);
+
+        for style in [RopeStyle::NeoXHalfSplit, RopeStyle::InterleavedPairs] {
+            let table = RopeTable::new(4096, head_dim, 10_000.0, 1.0, style).unwrap();
+
+            let mut q_a = q_pre.clone();
+            let mut k_a = k_pre.clone();
+            table.apply_in_place(&mut k_a, n_head_kv, 100).unwrap();
+            table.apply_in_place(&mut q_a, n_head_kv, 137).unwrap();
+
+            let mut q_b = q_pre.clone();
+            let mut k_b = k_pre.clone();
+            table.apply_in_place(&mut k_b, n_head_kv, 2048).unwrap();
+            table.apply_in_place(&mut q_b, n_head_kv, 2085).unwrap();
+
+            assert!((dot(&q_a, &k_a) - dot(&q_b, &k_b)).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn orthogonal_norm_and_shift_inverse_identity() {
+        let head_dim = 128u16;
+        let n_head_kv = 4u16;
+        let mut orig = vec![0.0_f32; usize::from(head_dim) * usize::from(n_head_kv)];
+        fill_pseudo_random(&mut orig, 0xDEAD_BEEF);
+        let orig_norm = l2_norm(&orig);
+
+        let table =
+            RopeTable::new(4096, head_dim, 10_000.0, 1.0, RopeStyle::NeoXHalfSplit).unwrap();
+        let mut v = orig.clone();
+        table.shift_in_place(&mut v, n_head_kv, 512).unwrap();
+        assert!((orig_norm - l2_norm(&v)).abs() < 1e-4);
+        table.shift_in_place(&mut v, n_head_kv, -512).unwrap();
+        assert!(max_abs_diff(&v, &orig) < 1e-4);
+    }
+}
