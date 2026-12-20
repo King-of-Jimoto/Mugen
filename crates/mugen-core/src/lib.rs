@@ -9,4 +9,5 @@ pub mod manifest;
 pub mod quant;
 pub mod rope;
 pub mod shift;
+pub mod storage;
 pub mod types;
