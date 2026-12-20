@@ -8,6 +8,7 @@ pub mod error;
 pub mod manifest;
 pub mod quant;
 pub mod rope;
+pub mod selector;
 pub mod shift;
 pub mod storage;
 pub mod tier_gc;
