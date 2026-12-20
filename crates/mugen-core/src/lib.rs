@@ -5,4 +5,5 @@
 pub mod allocator;
 pub mod config;
 pub mod error;
+pub mod quant;
 pub mod types;
