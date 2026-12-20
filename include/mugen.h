@@ -18,6 +18,11 @@ typedef enum {
     MUGEN_ERR_INTERNAL = 6
 } mugen_status_t;
 
+#define MUGEN_QUANT_FP16 ((uint8_t)0)
+#define MUGEN_QUANT_BF16 ((uint8_t)1)
+#define MUGEN_QUANT_Q8_0 ((uint8_t)2)
+#define MUGEN_QUANT_Q4_0 ((uint8_t)3)
+
 typedef struct mugen_engine mugen_engine_t;
 
 typedef struct {

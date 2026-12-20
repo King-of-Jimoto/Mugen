@@ -381,6 +381,11 @@ impl WarmColdTierManager {
         self.high_water_slots
     }
 
+    #[must_use]
+    pub fn latest_tick(&self) -> u64 {
+        self.latest_tick
+    }
+
     /// Allocates a Warm slot while avoiding any slot index in `forbidden_slots` (so currently
     /// committed live slots in `manifest.mgidx` are never overwritten before manifest commit, `D52-3`).
     pub fn allocate_warm_slot_avoiding(

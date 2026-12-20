@@ -203,6 +203,8 @@ pub struct MugenEngine {
     ring_token_fifo: VecDeque<(TokenId, Vec<u8>)>,
     ring_utf8_carry: Vec<u8>,
     unreplayed_restored_tail: VecDeque<(TokenId, Vec<u8>)>,
+    unreplayed_logical_start: u64,
+    restored_tail_taken_by_caller: bool,
     stream_utf8_carry: Vec<u8>,
     tapped_layers: Vec<bool>,
     any_historical_warm_kv: bool,
@@ -406,6 +408,8 @@ pub unsafe extern "C" fn mugen_engine_create(
             ring_token_fifo: VecDeque::new(),
             ring_utf8_carry: Vec::new(),
             unreplayed_restored_tail: VecDeque::new(),
+            unreplayed_logical_start: 0,
+            restored_tail_taken_by_caller: false,
             stream_utf8_carry: Vec::new(),
             tapped_layers: vec![false; n_layer],
             any_historical_warm_kv: false,
@@ -488,7 +492,7 @@ pub unsafe extern "C" fn mugen_engine_open_session(
         };
 
         let mut rust_cfg = rust_cfg;
-        let store = match DiskSessionStore::open_or_create(
+        let mut store = match DiskSessionStore::open_or_create(
             session_dir,
             &rust_cfg,
             weights_hash,
@@ -498,18 +502,24 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             Err(ref e) => return map_core_error_to_status(e),
         };
         rust_cfg.max_warm_bytes = store.max_warm_bytes();
+        let resume_logical_start = store.resume_ring_logical_start();
+        let initial_tick = store.initial_step_tick();
 
         if allocator
-            .set_resume_cursor(store.next_page_id(), store.resume_ring_logical_start())
+            .set_resume_cursor(store.next_page_id(), resume_logical_start)
             .is_err()
         {
             return MugenStatus::ErrInternal;
         }
 
-        let (restored_carry, unreplayed_tail): (Vec<u8>, VecDeque<(TokenId, Vec<u8>)>) =
-            match store.peek_restored_ring_tail() {
-                Some(t) => (t.utf8_carry.clone(), t.entries.iter().cloned().collect()),
-                None => (Vec::new(), VecDeque::new()),
+        let (restored_carry, unreplayed_tail, unreplayed_start) =
+            match store.take_restored_ring_tail() {
+                Some(t) => (
+                    t.utf8_carry,
+                    t.entries.into_iter().collect(),
+                    t.logical_start,
+                ),
+                None => (Vec::new(), VecDeque::new(), resume_logical_start),
             };
 
         let mut builtin_selector = BuiltinMinHashSelector::new();
@@ -540,6 +550,8 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             ring_token_fifo: VecDeque::new(),
             ring_utf8_carry: restored_carry,
             unreplayed_restored_tail: unreplayed_tail,
+            unreplayed_logical_start: unreplayed_start,
+            restored_tail_taken_by_caller: false,
             stream_utf8_carry: Vec::new(),
             tapped_layers: vec![false; n_layer],
             any_historical_warm_kv: any_warm,
@@ -556,7 +568,7 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             last_turn_mounts: Vec::new(),
             last_turn_synth_tokens: Vec::new(),
             tapped_tensors: 0,
-            step_tick: 0,
+            step_tick: initial_tick,
         });
 
         unsafe {
@@ -642,7 +654,7 @@ pub unsafe extern "C" fn mugen_take_restored_ring_tail(
             return MugenStatus::ErrNullPtr;
         }
         let eng = unsafe { &mut *engine };
-        let Some(ref mut ds) = eng.disk_session else {
+        if eng.restored_tail_taken_by_caller || eng.unreplayed_restored_tail.is_empty() {
             unsafe {
                 if !out_logical_start.is_null() {
                     ptr::write(out_logical_start, 0);
@@ -653,26 +665,17 @@ pub unsafe extern "C" fn mugen_take_restored_ring_tail(
                 }
             }
             return MugenStatus::Ok;
-        };
+        }
 
-        let Some(tail_ref) = ds.peek_restored_ring_tail() else {
-            unsafe {
-                if !out_logical_start.is_null() {
-                    ptr::write(out_logical_start, 0);
-                }
-                ptr::write(out_token_count, 0);
-                if !out_utf8_len.is_null() {
-                    ptr::write(out_utf8_len, 0);
-                }
-            }
-            return MugenStatus::Ok;
-        };
-
-        let Ok(tok_count_u32) = u32::try_from(tail_ref.entries.len()) else {
+        let Ok(tok_count_u32) = u32::try_from(eng.unreplayed_restored_tail.len()) else {
             return MugenStatus::ErrCapacity;
         };
-        let utf8_total: usize = tail_ref.entries.iter().map(|(_, b)| b.len()).sum();
-        let logical_start = tail_ref.logical_start;
+        let utf8_total: usize = eng
+            .unreplayed_restored_tail
+            .iter()
+            .map(|(_, b)| b.len())
+            .sum();
+        let logical_start = eng.unreplayed_logical_start;
 
         unsafe {
             if !out_logical_start.is_null() {
@@ -693,14 +696,14 @@ pub unsafe extern "C" fn mugen_take_restored_ring_tail(
         if tok_count_u32 > max_tokens {
             return MugenStatus::ErrCapacity;
         }
+        if max_utf8_bytes > 0 && out_utf8.is_null() {
+            return MugenStatus::ErrNullPtr;
+        }
         if !out_utf8.is_null() && utf8_total > max_utf8_bytes {
             return MugenStatus::ErrCapacity;
         }
 
-        let Some(taken) = ds.take_restored_ring_tail() else {
-            return MugenStatus::Ok;
-        };
-        for (i, (tok, b)) in taken.entries.iter().enumerate() {
+        for (i, (tok, b)) in eng.unreplayed_restored_tail.iter().enumerate() {
             let Ok(blen_u32) = u32::try_from(b.len()) else {
                 return MugenStatus::ErrCapacity;
             };
@@ -713,7 +716,7 @@ pub unsafe extern "C" fn mugen_take_restored_ring_tail(
         }
         if !out_utf8.is_null() && utf8_total > 0 {
             let mut cursor = 0usize;
-            for (_, b) in &taken.entries {
+            for (_, b) in &eng.unreplayed_restored_tail {
                 if !b.is_empty() {
                     unsafe {
                         ptr::copy_nonoverlapping(
@@ -726,6 +729,7 @@ pub unsafe extern "C" fn mugen_take_restored_ring_tail(
                 }
             }
         }
+        eng.restored_tail_taken_by_caller = true;
         MugenStatus::Ok
     })
 }
@@ -882,6 +886,10 @@ pub unsafe extern "C" fn mugen_pin_anchor_tokens(
             && eng.allocator.ring_logical_start() < u64::from(end)
         {
             let _ = eng.allocator.set_ring_logical_start(u64::from(end));
+            if !eng.unreplayed_restored_tail.is_empty() {
+                eng.unreplayed_logical_start = u64::from(end);
+                eng.ring_tail_dirty = true;
+            }
         }
         if !out_slot_start.is_null() {
             unsafe {
@@ -1312,12 +1320,14 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
 
         // Phase 2: Simulate FIFO pops/pushes & UTF-8 carryover, then persist ALL evicted pages
         // in ONE single batch-atomic SSD transaction (`D52-3`)!
+        let has_explicit_token_texts = !token_utf8_lens.is_null();
         let now_ts = SystemClock.now_unix_secs();
-        let next_step_tick = eng.step_tick.saturating_add(1);
+        let start_step_tick = eng.step_tick.saturating_add(1);
 
         let mut next_fifo = eng.ring_token_fifo.clone();
         let mut next_utf8_carry = eng.ring_utf8_carry.clone();
         let mut next_unreplayed = eng.unreplayed_restored_tail.clone();
+        let mut next_unreplayed_start = eng.unreplayed_logical_start;
         let mut tok_cursor = 0usize;
         let mut built_actions = Vec::with_capacity(actions.len());
         let mut total_evicted = 0u32;
@@ -1435,24 +1445,40 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
                     let end = (tok_cursor + n_tokens as usize).min(toks.len());
                     for idx in tok_cursor..end {
                         let t = toks[idx];
-                        let piece = per_tok_bytes[idx].clone();
-                        // Advance unreplayed_restored_tail mirror if matching (`D53-2`), else clear on branch
-                        if next_unreplayed
-                            .front()
-                            .is_some_and(|(rt, rb)| *rt == t && rb.as_slice() == piece.as_slice())
-                        {
-                            next_unreplayed.pop_front();
-                        } else if !next_unreplayed.is_empty() {
-                            next_unreplayed.clear();
-                        }
-                        next_fifo.push_back((t, piece));
+                        // Devin D52-R2-4: Distinguish omitted text (`token_utf8_lens == NULL`, e.g. `mugen_step_ring`)
+                        // from explicit empty text! When text is omitted and token ID matches, reuse saved bytes!
+                        let final_piece = if !has_explicit_token_texts {
+                            if next_unreplayed.front().is_some_and(|(rt, _)| *rt == t) {
+                                let (_, saved_b) = next_unreplayed.pop_front().unwrap();
+                                next_unreplayed_start = next_unreplayed_start.saturating_add(1);
+                                saved_b
+                            } else {
+                                if !next_unreplayed.is_empty() {
+                                    next_unreplayed.clear();
+                                }
+                                Vec::new()
+                            }
+                        } else {
+                            let piece = per_tok_bytes[idx].clone();
+                            if next_unreplayed.front().is_some_and(|(rt, rb)| {
+                                *rt == t && rb.as_slice() == piece.as_slice()
+                            }) {
+                                next_unreplayed.pop_front();
+                                next_unreplayed_start = next_unreplayed_start.saturating_add(1);
+                            } else if !next_unreplayed.is_empty() {
+                                next_unreplayed.clear();
+                            }
+                            piece
+                        };
+                        next_fifo.push_back((t, final_piece));
                     }
                     tok_cursor = end;
                 }
             }
         }
 
-        let disk_outcomes = if let Some(ref mut ds) = eng.disk_session {
+        let batch_tick_span = (staged_pages.len().max(1)) as u64;
+        let disk_report = if let Some(ref mut ds) = eng.disk_session {
             if !staged_pages.is_empty() {
                 let batch_inputs: Vec<EvictedPageInput<'_>> = staged_pages
                     .iter()
@@ -1477,10 +1503,10 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
                         &next_utf8_carry,
                         &combined_tail,
                     )),
-                    next_step_tick,
+                    start_step_tick,
                     now_ts,
                 ) {
-                    Ok(outs) => Some(outs),
+                    Ok(rep) => Some(rep),
                     Err(ref e) => return map_core_error_to_status(e),
                 }
             } else {
@@ -1490,21 +1516,21 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
             None
         };
 
-        // Phase 3: Commit in-memory state infallibly
-        eng.step_tick = next_step_tick;
+        // Phase 3: Commit in-memory state infallibly (`D52-R2-2`, `D52-R2-7`, `D52-R2-8`)
+        eng.step_tick = eng.step_tick.saturating_add(batch_tick_span);
         eng.allocator = next_allocator;
         eng.ring_token_fifo = next_fifo;
         eng.ring_utf8_carry = next_utf8_carry;
         eng.unreplayed_restored_tail = next_unreplayed;
+        eng.unreplayed_logical_start = next_unreplayed_start;
         eng.last_ring_actions = built_actions;
 
-        if eng.disk_session.is_some() {
-            if total_evicted > 0 {
-                eng.ring_tail_dirty = false;
-            } else if n_new_tokens > 0 {
-                eng.ring_tail_dirty = true;
-            }
+        if let Some(ref rep) = disk_report {
+            eng.ring_tail_dirty = !rep.ring_tail_persisted;
+        } else if eng.disk_session.is_some() && n_new_tokens > 0 {
+            eng.ring_tail_dirty = true;
         }
+        let disk_outcomes = disk_report.map(|r| r.pages);
 
         for (idx, sp) in staged_pages.into_iter().enumerate() {
             for &layer_idx in &active_layers {
@@ -2908,6 +2934,155 @@ mod tests {
                 mugen_engine_destroy(e3);
             }
             let _ = std::fs::remove_dir_all(&pre_dir);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn replaying_restored_tail_via_step_ring_preserves_utf8_and_updates_take_tail() {
+        unsafe {
+            let mut cfg_uninit = MaybeUninit::<MugenConfigC>::uninit();
+            assert_eq!(
+                mugen_default_config(cfg_uninit.as_mut_ptr()),
+                MugenStatus::Ok
+            );
+            let mut cfg = cfg_uninit.assume_init();
+            cfg.n_layer = 2;
+            cfg.n_head_kv = 2;
+            cfg.head_dim = 32;
+            cfg.page_tokens = 32;
+            cfg.w_pin = 16;
+            cfg.w_swap = 64;
+            cfg.w_ring = 64;
+            cfg.sink_tokens = 4;
+            cfg.evict_batch_pages = 1;
+
+            let dir = std::env::temp_dir().join(format!(
+                "mugen_r2_tail_replay_{}_{}",
+                std::process::id(),
+                9911
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
+            let weights_hash = [0x5Au8; 16];
+
+            // 1. Seed 60 text-bearing tokens (16..76) into Zone 2 without evicting yet, then close!
+            {
+                let mut e1: *mut MugenEngine = ptr::null_mut();
+                assert_eq!(
+                    mugen_engine_open_session(
+                        &cfg,
+                        dir_c.as_ptr(),
+                        weights_hash.as_ptr(),
+                        1234,
+                        &mut e1
+                    ),
+                    MugenStatus::Ok
+                );
+                let mut s0 = 0u32;
+                let mut s1 = 0u32;
+                assert_eq!(
+                    mugen_pin_anchor_tokens(e1, 12, &mut s0, &mut s1),
+                    MugenStatus::Ok
+                );
+
+                let toks: Vec<u32> = (5000..5060).collect();
+                let mut lens = Vec::with_capacity(60);
+                let mut text = String::new();
+                for i in 0..60usize {
+                    let piece = if i == 0 {
+                        "NEEDLE_HEAD:"
+                    } else if i == 59 {
+                        ":TAIL_59"
+                    } else {
+                        "a"
+                    };
+                    lens.push(piece.len() as u32);
+                    text.push_str(piece);
+                }
+                let mut ev = 0u32;
+                let mut sh = 0u32;
+                assert_eq!(
+                    mugen_step_ring_with_token_texts(
+                        e1,
+                        toks.as_ptr(),
+                        lens.as_ptr(),
+                        60,
+                        text.as_ptr().cast::<c_char>(),
+                        text.len(),
+                        &mut ev,
+                        &mut sh,
+                    ),
+                    MugenStatus::Ok
+                );
+                assert_eq!(ev, 0);
+                mugen_engine_destroy(e1);
+            }
+
+            // 2. Reopen with w_ring = 32, replay 40/60 tokens via textless `mugen_step_ring` BEFORE
+            //    calling `mugen_take_restored_ring_tail` (`D52-R2-4` + `D52-R2-8`)!
+            let mut cfg_shrunk = cfg;
+            cfg_shrunk.w_ring = 32;
+            {
+                let mut e2: *mut MugenEngine = ptr::null_mut();
+                assert_eq!(
+                    mugen_engine_open_session(
+                        &cfg_shrunk,
+                        dir_c.as_ptr(),
+                        weights_hash.as_ptr(),
+                        1234,
+                        &mut e2
+                    ),
+                    MugenStatus::Ok
+                );
+                let replay40: Vec<u32> = (5000..5040).collect();
+                let mut ev = 0u32;
+                let mut sh = 0u32;
+                assert_eq!(
+                    mugen_step_ring(e2, replay40.as_ptr(), 40, &mut ev, &mut sh),
+                    MugenStatus::Ok
+                );
+                assert_eq!(ev, 1);
+
+                // D52-R2-8: Taking the restored tail NOW must return ONLY the 20 remaining unreplayed
+                // tokens [5040..5060) starting at logical_pos 16 + 40 = 56!
+                let mut tpos = 0u64;
+                let mut tcnt = 0u32;
+                let mut ulen = 0usize;
+                let mut tbuf = vec![0u32; 32];
+                let mut lbuf = vec![0u32; 32];
+                let mut ubuf = vec![0u8; 128];
+                assert_eq!(
+                    mugen_take_restored_ring_tail(
+                        e2,
+                        &mut tpos,
+                        tbuf.as_mut_ptr(),
+                        lbuf.as_mut_ptr(),
+                        32,
+                        &mut tcnt,
+                        ubuf.as_mut_ptr().cast::<c_char>(),
+                        ubuf.len(),
+                        &mut ulen,
+                    ),
+                    MugenStatus::Ok
+                );
+                assert_eq!(tpos, 56);
+                assert_eq!(tcnt, 20);
+                assert_eq!(tbuf[0], 5040);
+                assert_eq!(tbuf[19], 5059);
+                let rem_str = std::str::from_utf8(&ubuf[..ulen]).unwrap();
+                assert!(rem_str.ends_with(":TAIL_59"));
+                mugen_engine_destroy(e2);
+            }
+
+            // 3. D52-R2-4: Verify evicted page 0 in `tokens.mgtok` preserved `"NEEDLE_HEAD:"` even
+            //    though `mugen_step_ring` replayed without `token_utf8_lens`!
+            let wal_raw = std::fs::read(dir.join("tokens.mgtok")).unwrap();
+            let frames =
+                mugen_core::storage::TokenWal::decode_strict_with_offsets(&wal_raw).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert!(frames[0].1.utf8_text.starts_with("NEEDLE_HEAD:"));
+
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

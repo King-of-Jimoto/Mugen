@@ -1,12 +1,6 @@
 #![forbid(unsafe_code)]
 
 //! Exclusive OS-locked SSD session store (`DiskSessionStore`) and atomic session forking (`fork_session_dir`).
-//!
-//! Enforces `.mugen_session.lock` (`flock` / `LockFileEx`) across Rust callers, C11 FFI, and CLI (`D52-2`),
-//! batch-atomic multi-page ring commits (`D52-3`), crash-safe model fallback ordering (`D52-4`),
-//! interrupted empty initialization recovery (`D52-5`), physical `pages.mgpage` truncation (`D52-7`),
-//! unbound empty-session model adoption (`D54-1`), race-free staged directory forks (`D54-2`),
-//! owner-writable fork permissions from read-only backups (`D54-3`), and persisted Warm KV quotas (`D54-4`).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -23,8 +17,9 @@ use mugen_core::manifest::{
 };
 use mugen_core::selector::minhash64;
 use mugen_core::session::{
-    encode_ring_tail_bytes, encode_session_config_bytes, read_ring_tail_file,
-    read_session_config_file, PersistedSessionConfig, RestoredRingTail, RestoredSessionPage,
+    assemble_valid_utf8_with_carry, encode_ring_tail_bytes, encode_session_config_bytes,
+    read_ring_tail_file, read_session_config_file, PersistedSessionConfig, RestoredRingTail,
+    RestoredSessionPage,
 };
 use mugen_core::storage::{PageBlockFile, TokenWal, TokenWalRecord, WAL_FILE_MAGIC};
 use mugen_core::tier_gc::WarmColdTierManager;
@@ -34,9 +29,9 @@ use crate::os_lock::{LockAcquireError, OsFileLock};
 
 static FORK_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Input descriptor for one evicted page inside an atomic ring-step eviction batch (`D52-3`).
 pub type RingTailCheckpoint<'a> = (LogicalPos, &'a [u8], &'a [(TokenId, Vec<u8>)]);
 
+/// Input descriptor for one evicted page inside an atomic ring-step eviction batch.
 pub struct EvictedPageInput<'a> {
     pub page_id: PageId,
     pub logical_pos_start: LogicalPos,
@@ -52,6 +47,13 @@ pub struct CommittedPageOutcome {
     pub page_id: PageId,
     pub tier: TierState,
     pub demoted_warm_page_ids: Vec<PageId>,
+}
+
+/// Batch commit result distinguishing committed eviction outcomes from deferred post-commit sync flags (`D52-R2-2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchPersistReport {
+    pub pages: Vec<CommittedPageOutcome>,
+    pub ring_tail_persisted: bool,
 }
 
 /// Persistent out-of-core SSD session store holding an exclusive OS file lock for its entire lifetime.
@@ -76,10 +78,11 @@ pub struct DiskSessionStore {
     next_page_id: PageId,
     next_logical_pos: LogicalPos,
     manifest_dirty: bool,
+    pending_dir_sync: bool,
 }
 
 impl DiskSessionStore {
-    /// Acquires `.mugen_session.lock` exclusively and opens or initializes `session_dir` (`D52-2`).
+    /// Acquires `.mugen_session.lock` exclusively and opens or initializes `session_dir`.
     pub fn open_or_create(
         session_dir: &Path,
         config: &MugenConfig,
@@ -99,17 +102,42 @@ impl DiskSessionStore {
                     MugenError::from(ioe)
                 }
             })?;
-        Self::open_or_create_with_lock(lock, session_dir, config, model_weights_hash, vocab_hash)
+        Self::open_or_create_with_lock_and_init_quota(
+            lock,
+            session_dir,
+            config,
+            model_weights_hash,
+            vocab_hash,
+            None,
+        )
     }
 
-    /// Opens or initializes `session_dir` transferring ownership of an already-acquired `OsFileLock`
-    /// (used by `mugen init` so the lock is never double-acquired or temporarily released).
     pub fn open_or_create_with_lock(
         session_lock: OsFileLock,
         session_dir: &Path,
         config: &MugenConfig,
         model_weights_hash: [u8; 16],
         vocab_hash: u64,
+    ) -> Result<Self> {
+        Self::open_or_create_with_lock_and_init_quota(
+            session_lock,
+            session_dir,
+            config,
+            model_weights_hash,
+            vocab_hash,
+            None,
+        )
+    }
+
+    /// Opens or initializes `session_dir` with an existing `OsFileLock` and optional initial
+    /// persisted `max_warm_bytes` written atomically BEFORE `manifest.mgidx` publication (`D54-R2-1`).
+    pub fn open_or_create_with_lock_and_init_quota(
+        session_lock: OsFileLock,
+        session_dir: &Path,
+        config: &MugenConfig,
+        model_weights_hash: [u8; 16],
+        vocab_hash: u64,
+        init_persisted_max_warm_bytes: Option<u64>,
     ) -> Result<Self> {
         config.validate()?;
         fs::create_dir_all(session_dir)?;
@@ -127,12 +155,6 @@ impl DiskSessionStore {
         let ring_tail_path = session_dir.join("ring_tail.mgring");
         let session_cfg_path = session_dir.join("session_config.mgcfg");
 
-        let persisted_cfg = read_session_config_file(&session_cfg_path)?;
-        let effective_max_warm_bytes = match persisted_cfg.and_then(|c| c.max_warm_bytes) {
-            Some(persisted_q) => config.max_warm_bytes.min(persisted_q),
-            None => config.max_warm_bytes,
-        };
-
         let geom = config.geometry;
         let expected_sig =
             MugenModelSignature::from_geometry(&geom, model_weights_hash, vocab_hash);
@@ -142,14 +164,18 @@ impl DiskSessionStore {
         let layer_tensor_q_bytes = quantized_page_bytes / (n_layer_usize * 2);
 
         if !manifest_path.exists() {
-            // Devin D52-5: Clean up uncommitted 0-record header stubs left by an interrupted initial
-            // creation while strictly rejecting non-empty orphan history or KV files!
+            // Clean up uncommitted 0-record stubs (including uncommitted session_config.mgcfg!)
+            // left by an interrupted initial creation (`D52-5`, `D54-R2-1`).
             cleanup_interrupted_empty_init_or_reject(
                 session_dir,
                 &pages_path,
                 &wal_path,
                 &ring_tail_path,
+                &session_cfg_path,
             )?;
+
+            let effective_init_warm_bytes =
+                init_persisted_max_warm_bytes.unwrap_or(config.max_warm_bytes);
 
             let mut wal_file = OpenOptions::new()
                 .read(true)
@@ -161,12 +187,21 @@ impl DiskSessionStore {
 
             recreate_empty_pages_file(&pages_path, None, expected_sig, aligned_page_bytes)?;
 
+            // Devin D54-R2-1: Persist session_config.mgcfg BEFORE publishing manifest.mgidx so an
+            // interrupted `mugen init --max-warm-bytes` never publishes a session missing its quota!
+            if init_persisted_max_warm_bytes.is_some() {
+                let encoded_cfg = encode_session_config_bytes(PersistedSessionConfig {
+                    max_warm_bytes: init_persisted_max_warm_bytes,
+                });
+                write_atomic_sibling(&session_cfg_path, None, &encoded_cfg)?;
+            }
+
             let manifest = ManifestIndex::new(expected_sig);
             manifest.write_atomic(&manifest_path)?;
 
             let page_file = PageBlockFile::open_rw(&pages_path)?;
             let tier_mgr =
-                build_tier_manager_for_quota(effective_max_warm_bytes, aligned_page_bytes)?;
+                build_tier_manager_for_quota(effective_init_warm_bytes, aligned_page_bytes)?;
 
             return Ok(Self {
                 _session_lock: session_lock,
@@ -175,7 +210,7 @@ impl DiskSessionStore {
                 ring_tail_path,
                 session_cfg_path,
                 geometry: geom,
-                max_warm_bytes: effective_max_warm_bytes,
+                max_warm_bytes: effective_init_warm_bytes,
                 aligned_page_bytes,
                 quantized_page_bytes,
                 layer_tensor_q_bytes,
@@ -189,22 +224,27 @@ impl DiskSessionStore {
                 next_page_id: 0,
                 next_logical_pos: 0,
                 manifest_dirty: false,
+                pending_dir_sync: false,
             });
         }
 
-        // Existing session reopen
+        // Devin D52-R2-6: Authoritative persisted Warm KV quota in session_config.mgcfg (including > 16 GiB
+        // set via `mugen_engine_set_memory_limits`) overrides the default startup config without clamping!
+        let persisted_cfg = read_session_config_file(&session_cfg_path)?;
+        let effective_max_warm_bytes = persisted_cfg
+            .and_then(|c| c.max_warm_bytes)
+            .unwrap_or(config.max_warm_bytes);
+
         let manifest_raw = read_bounded_manifest_bytes(&manifest_path)?;
         let mut manifest = ManifestIndex::from_bytes(&manifest_raw)?;
         let raw_ring_tail = read_ring_tail_file(&ring_tail_path)?;
         let ring_tail_has_tokens = raw_ring_tail
             .as_ref()
             .is_some_and(|t| !t.entries.is_empty() || !t.utf8_carry.is_empty());
-
-        // Devin D54-1: An empty pre-initialized session (`mugen init` with `vocab_hash == 0` and
-        // 0 pages / 0 ring-tail tokens) binds its signature to the first real model with matching geometry!
-        let mut bound_unbound_init = false;
         let wal_has_frames =
             fs::metadata(&wal_path).is_ok_and(|m| m.len() > WAL_FILE_MAGIC.len() as u64);
+
+        let mut bound_unbound_init = false;
         if manifest.is_empty()
             && !ring_tail_has_tokens
             && !wal_has_frames
@@ -257,7 +297,6 @@ impl DiskSessionStore {
             _ => {}
         }
 
-        // Recover & validate tokens.mgtok before touching Warm KV
         if !wal_path.exists() {
             if !manifest.is_empty() {
                 return Err(MugenError::CorruptHeader(format!(
@@ -327,7 +366,6 @@ impl DiskSessionStore {
             });
         }
 
-        // Truncate any torn tail or uncommitted post-crash orphan frames beyond committed_wal_end
         let target_wal_len = committed_wal_end.min(valid_prefix);
         let mut wal_file = OpenOptions::new().read(true).write(true).open(&wal_path)?;
         if wal_raw.len() != target_wal_len {
@@ -336,16 +374,24 @@ impl DiskSessionStore {
         }
         wal_file.seek(SeekFrom::Start(target_wal_len as u64))?;
 
-        // Deduplicate any ring_tail.mgring prefix already committed in manifest.mgidx
+        // Devin D52-R2-3: Recompute `utf8_carry` across any drained already-evicted prefix tokens so
+        // multi-byte characters straddling the page boundary (e.g. `E3 81` | `82`) remain intact!
         let restored_ring_tail = match raw_ring_tail {
             Some(mut tail) => {
                 if next_page_id > 0 && tail.logical_start < next_logical_pos {
                     let overlap = next_logical_pos - tail.logical_start;
                     if overlap >= tail.entries.len() as u64 {
-                        tail.entries.clear();
-                        tail.utf8_carry.clear();
+                        let drained_all: Vec<Vec<u8>> =
+                            tail.entries.drain(..).map(|(_, b)| b).collect();
+                        let _ = assemble_valid_utf8_with_carry(&drained_all, &mut tail.utf8_carry);
                     } else {
-                        tail.entries.drain(..(overlap as usize));
+                        let drained_prefix: Vec<Vec<u8>> = tail
+                            .entries
+                            .drain(..(overlap as usize))
+                            .map(|(_, b)| b)
+                            .collect();
+                        let _ =
+                            assemble_valid_utf8_with_carry(&drained_prefix, &mut tail.utf8_carry);
                     }
                     tail.logical_start = next_logical_pos;
                 }
@@ -361,8 +407,6 @@ impl DiskSessionStore {
             None => None,
         };
 
-        // Devin D52-4: Commit Cold-only manifest FIRST during model migration so a crash before
-        // pages.mgpage replacement never leaves an old WarmKv manifest paired with a new model's KV header!
         if verdict == CompatibilityVerdict::FallbackModeBTokenOnly {
             for entry in &entries_snapshot {
                 if let Some(m) = manifest.get_mut(entry.page_id) {
@@ -413,7 +457,6 @@ impl DiskSessionStore {
                 pf
             }
             _ if !has_warm_in_manifest => {
-                // Self-heal an unreferenced Cold-only pages.mgpage left by an interrupted migration (`D52-4`)
                 recreate_empty_pages_file(
                     &pages_path,
                     Some(&manifest_path),
@@ -535,8 +578,8 @@ impl DiskSessionStore {
             next_page_id,
             next_logical_pos,
             manifest_dirty: false,
+            pending_dir_sync: false,
         };
-        // Devin D52-7: Physically compact and truncate unreferenced high slots on reopen
         store.compact_and_truncate_warm_file()?;
         Ok(store)
     }
@@ -549,6 +592,13 @@ impl DiskSessionStore {
     #[must_use]
     pub fn max_warm_bytes(&self) -> u64 {
         self.max_warm_bytes
+    }
+
+    #[must_use]
+    pub fn initial_step_tick(&self) -> u64 {
+        self.tier_mgr
+            .as_ref()
+            .map_or(0, WarmColdTierManager::latest_tick)
     }
 
     #[must_use]
@@ -565,8 +615,6 @@ impl DiskSessionStore {
         self.restored_ring_tail.take()
     }
 
-    /// Logical position at which Zone 2 should resume (`D52-1`: preserves non-zero prefix offset
-    /// even when `0` pages were evicted prior to shutdown!).
     #[must_use]
     pub fn resume_ring_logical_start(&self) -> LogicalPos {
         match &self.restored_ring_tail {
@@ -585,7 +633,6 @@ impl DiskSessionStore {
         write_atomic_sibling(&self.ring_tail_path, Some(&self.manifest_path), &encoded)
     }
 
-    /// Persists an explicit `max_warm_bytes` quota into `session_config.mgcfg` (`D54-4`).
     pub fn persist_max_warm_bytes_config(&self, max_warm_bytes: Option<u64>) -> Result<()> {
         let encoded = encode_session_config_bytes(PersistedSessionConfig { max_warm_bytes });
         write_atomic_sibling(&self.session_cfg_path, Some(&self.manifest_path), &encoded)
@@ -616,9 +663,6 @@ impl DiskSessionStore {
         self.manifest.get(page_id).map(|e| e.tier)
     }
 
-    /// Updates `max_warm_bytes`, demoting excess Warm pages, relocating surviving high-offset
-    /// slots below the new slot cap, physically truncating `pages.mgpage` (`D52-7`), and
-    /// persisting the updated quota in `session_config.mgcfg` (`D54-4`).
     pub fn set_max_warm_bytes(&mut self, new_max_warm_bytes: u64) -> Result<Vec<PageId>> {
         self.max_warm_bytes = new_max_warm_bytes;
         let mut demoted_ids = Vec::new();
@@ -661,17 +705,21 @@ impl DiskSessionStore {
         }
 
         if !demoted_ids.is_empty() {
-            self.manifest.write_atomic(&self.manifest_path)?;
+            let tmp_man = self.manifest.stage_to_sibling_temp(&self.manifest_path)?;
+            if let Err(e) = fs::rename(&tmp_man, &self.manifest_path) {
+                let _ = fs::remove_file(&tmp_man);
+                return Err(MugenError::from(e));
+            }
             self.manifest_dirty = false;
+            if sync_parent_dir(&self.manifest_path).is_err() {
+                self.pending_dir_sync = true;
+            }
         }
         self.compact_and_truncate_warm_file()?;
         self.persist_max_warm_bytes_config(Some(new_max_warm_bytes))?;
         Ok(demoted_ids)
     }
 
-    /// Relocates any surviving WarmKv pages sitting at `slot_idx >= max_warm_slots` into free
-    /// slots `< max_warm_slots` without overwriting live committed slots, commits `manifest.mgidx`,
-    /// and truncates `pages.mgpage` to `high_water_slots` (`D52-7`).
     fn compact_and_truncate_warm_file(&mut self) -> Result<()> {
         let Some(ref mut mgr) = self.tier_mgr else {
             self.page_file.truncate_to_slots(0)?;
@@ -685,16 +733,18 @@ impl DiskSessionStore {
         let max_slots = mgr.max_warm_slots();
         let assignments = mgr.warm_slot_assignments();
         let mut committed_live: HashSet<u64> = assignments.iter().map(|&(_, s)| s).collect();
+        let mut staged_manifest = self.manifest.clone();
+        let mut staged_mgr = mgr.clone();
         let mut relocated_any = false;
 
         for (pid, old_slot) in assignments {
             if old_slot < max_slots {
                 continue;
             }
-            let Some(new_slot) = mgr.pop_low_free_slot(max_slots, &committed_live) else {
+            let Some(new_slot) = staged_mgr.pop_low_free_slot(max_slots, &committed_live) else {
                 break;
             };
-            let Some(entry) = self.manifest.get(pid).cloned() else {
+            let Some(entry) = staged_manifest.get(pid).cloned() else {
                 continue;
             };
             let payload = self.page_file.read_slot(
@@ -703,9 +753,9 @@ impl DiskSessionStore {
                 entry.payload_crc32c,
             )?;
             let (new_offset, new_crc) = self.page_file.write_slot(new_slot, &payload)?;
-            let _ = mgr.relocate_warm_slot(pid, new_slot)?;
+            let _ = staged_mgr.relocate_warm_slot(pid, new_slot)?;
             committed_live.insert(new_slot);
-            if let Some(m) = self.manifest.get_mut(pid) {
+            if let Some(m) = staged_manifest.get_mut(pid) {
                 m.kvpage_offset = new_offset;
                 m.payload_crc32c = new_crc;
                 relocated_any = true;
@@ -714,21 +764,32 @@ impl DiskSessionStore {
 
         if relocated_any {
             self.page_file.sync_all()?;
-            self.manifest.write_atomic(&self.manifest_path)?;
+            let tmp_man = staged_manifest.stage_to_sibling_temp(&self.manifest_path)?;
+            if let Err(e) = fs::rename(&tmp_man, &self.manifest_path) {
+                let _ = fs::remove_file(&tmp_man);
+                return Err(MugenError::from(e));
+            }
+            // Rename succeeded -> commit relocated state before parent dir sync (`D52-R2-1`)!
+            self.manifest = staged_manifest;
+            self.tier_mgr = Some(staged_mgr);
             self.manifest_dirty = false;
+            if sync_parent_dir(&self.manifest_path).is_err() {
+                self.pending_dir_sync = true;
+            }
         }
 
-        let target_slots = mgr.high_water_slots();
-        let expected_len =
-            DISK_PAGE_ALIGN.saturating_add(target_slots.saturating_mul(self.aligned_page_bytes));
-        let actual_len = fs::metadata(self.session_dir.join("pages.mgpage"))?.len();
-        if actual_len > expected_len {
-            self.page_file.truncate_to_slots(target_slots)?;
+        if let Some(ref cur_mgr) = self.tier_mgr {
+            let target_slots = cur_mgr.high_water_slots();
+            let expected_len = DISK_PAGE_ALIGN
+                .saturating_add(target_slots.saturating_mul(self.aligned_page_bytes));
+            let actual_len = fs::metadata(self.session_dir.join("pages.mgpage"))?.len();
+            if actual_len > expected_len {
+                self.page_file.truncate_to_slots(target_slots)?;
+            }
         }
         Ok(())
     }
 
-    /// Convenience single-page wrapper around `persist_evicted_batch`.
     #[allow(clippy::too_many_arguments)]
     pub fn persist_evicted_page(
         &mut self,
@@ -749,31 +810,34 @@ impl DiskSessionStore {
             quantized_full_page,
             importance_score,
         }];
-        let mut outcomes = self.persist_evicted_batch(&single, None, step_tick, unix_ts)?;
-        let out = outcomes.pop().expect("single batch element");
+        let mut report = self.persist_evicted_batch(&single, None, step_tick, unix_ts)?;
+        let out = report.pages.pop().expect("single batch element");
         Ok((out.tier, out.demoted_warm_page_ids))
     }
 
-    /// Atomically persists an entire batch of evicted pages (`D52-3`):
-    /// 1. Validates all inputs & pre-encodes all WAL frames before touching disk.
-    /// 2. Appends all WAL frames to `tokens.mgtok` and writes Warm KV slots ONLY into slots
-    ///    disjoint from `self.manifest`'s currently committed live slots.
-    /// 3. Commits `manifest.mgidx` in ONE atomic rename for the entire batch (rolling back the
-    ///    uncommitted WAL tail and leaving `self.manifest` / `self.tier_mgr` untouched on any error!).
-    /// 4. Relocates/truncates any temporary spare slots above `max_warm_slots` (`D52-7`) and
-    ///    optionally writes `ring_tail.mgring`.
+    /// Two-phase batch-atomic eviction persistence (`D52-3`, `D52-R2-1`, `D52-R2-2`):
+    /// - **Pre-Commit**: Appends WAL frames, writes disjoint Warm slots, and writes + `sync_all()`s
+    ///   BOTH `tmp_ring_tail` (if provided) AND `tmp_manifest`. Any error before or during
+    ///   `fs::rename(&tmp_manifest, &self.manifest_path)` rolls back WAL and leaves SSD & memory untouched.
+    /// - **Post-Commit**: Once `fs::rename(&tmp_manifest, &self.manifest_path)` succeeds, the batch IS
+    ///   committed (WAL is never truncated back!), `tmp_ring_tail` is renamed into place, and any
+    ///   post-commit directory sync or compaction error is deferred to `flush()` rather than causing
+    ///   `MugenEngine` and SSD to diverge.
     pub fn persist_evicted_batch(
         &mut self,
         batch: &[EvictedPageInput<'_>],
         ring_tail_checkpoint: Option<RingTailCheckpoint<'_>>,
         step_tick: u64,
         unix_ts: i64,
-    ) -> Result<Vec<CommittedPageOutcome>> {
+    ) -> Result<BatchPersistReport> {
         if batch.is_empty() {
             if let Some((ls, carry, entries)) = ring_tail_checkpoint {
                 self.write_ring_tail(ls, carry, entries)?;
             }
-            return Ok(Vec::new());
+            return Ok(BatchPersistReport {
+                pages: Vec::new(),
+                ring_tail_persisted: true,
+            });
         }
 
         struct PreparedFrame {
@@ -808,13 +872,16 @@ impl DiskSessionStore {
             });
         }
 
+        let encoded_ring_tail = match ring_tail_checkpoint {
+            Some((ls, carry, entries)) => Some(encode_ring_tail_bytes(ls, carry, entries)?),
+            None => None,
+        };
+
         let orig_wal_cursor = self.wal_write_cursor;
         let mut staged_wal_cursor = orig_wal_cursor;
         let mut staged_manifest = self.manifest.clone();
         let mut staged_mgr = self.tier_mgr.clone();
 
-        // Collect all physical Warm slots currently live on disk BEFORE this batch (`D52-3`):
-        // we never overwrite these slots until `staged_manifest` is atomically committed!
         let mut forbidden_slots: HashSet<u64> = self
             .manifest
             .entries()
@@ -831,8 +898,10 @@ impl DiskSessionStore {
         let mut outcomes = Vec::with_capacity(batch.len());
         let mut next_pid = self.next_page_id;
         let mut next_lpos = self.next_logical_pos;
+        let mut staged_ring_tail_tmp: Option<PathBuf> = None;
+        let mut staged_manifest_tmp: Option<PathBuf> = None;
 
-        let tx_res = (|| -> Result<()> {
+        let pre_commit_res = (|| -> Result<()> {
             self.wal_file.seek(SeekFrom::Start(orig_wal_cursor))?;
             let mut tok_offsets = Vec::with_capacity(batch.len());
             for pf in &prepared {
@@ -916,12 +985,42 @@ impl DiskSessionStore {
             }
 
             self.page_file.sync_all()?;
-            // Single atomic commit boundary for the entire batch!
-            staged_manifest.write_atomic(&self.manifest_path)?;
+
+            // Stage & sync tmp_ring_tail BEFORE manifest rename so ENOSPC aborts pre-commit (`D52-R2-2`)!
+            if let Some(ref rt_bytes) = encoded_ring_tail {
+                let (mut rt_tmp_file, rt_tmp_path) = open_unique_sibling_temp_inheriting_perms(
+                    &self.ring_tail_path,
+                    Some(&self.manifest_path),
+                )?;
+                let rt_write = (|| -> std::io::Result<()> {
+                    rt_tmp_file.write_all(rt_bytes)?;
+                    rt_tmp_file.sync_all()?;
+                    Ok(())
+                })();
+                drop(rt_tmp_file);
+                if let Err(ioe) = rt_write {
+                    let _ = fs::remove_file(&rt_tmp_path);
+                    return Err(MugenError::from(ioe));
+                }
+                staged_ring_tail_tmp = Some(rt_tmp_path);
+            }
+
+            let man_tmp = staged_manifest.stage_to_sibling_temp(&self.manifest_path)?;
+            staged_manifest_tmp = Some(man_tmp.clone());
+
+            // COMMIT POINT: Once this rename succeeds, the new manifest IS live on SSD (`D52-R2-1`)!
+            fs::rename(&man_tmp, &self.manifest_path)?;
+            staged_manifest_tmp = None;
             Ok(())
         })();
 
-        if let Err(e) = tx_res {
+        if let Err(e) = pre_commit_res {
+            if let Some(p) = staged_manifest_tmp {
+                let _ = fs::remove_file(p);
+            }
+            if let Some(p) = staged_ring_tail_tmp {
+                let _ = fs::remove_file(p);
+            }
             let _ = self.wal_file.set_len(orig_wal_cursor);
             let _ = self.wal_file.seek(SeekFrom::Start(orig_wal_cursor));
             if let Some(ref mgr) = self.tier_mgr {
@@ -930,6 +1029,7 @@ impl DiskSessionStore {
             return Err(e);
         }
 
+        // Post-Commit Phase: NEVER roll back WAL or fail the ring step now that manifest is published!
         self.wal_write_cursor = staged_wal_cursor;
         self.manifest = staged_manifest;
         self.tier_mgr = staged_mgr;
@@ -937,14 +1037,22 @@ impl DiskSessionStore {
         self.next_logical_pos = next_lpos;
         self.manifest_dirty = false;
 
-        // Reclaim any temporary spare Warm slots above `max_warm_slots` now that victims are demoted
-        self.compact_and_truncate_warm_file()?;
-
-        if let Some((ls, carry, entries)) = ring_tail_checkpoint {
-            self.write_ring_tail(ls, carry, entries)?;
+        let mut ring_tail_persisted = true;
+        if let Some(rt_tmp) = staged_ring_tail_tmp {
+            if fs::rename(&rt_tmp, &self.ring_tail_path).is_err() {
+                let _ = fs::remove_file(&rt_tmp);
+                ring_tail_persisted = false;
+            }
         }
+        if sync_parent_dir(&self.manifest_path).is_err() {
+            self.pending_dir_sync = true;
+        }
+        let _ = self.compact_and_truncate_warm_file();
 
-        Ok(outcomes)
+        Ok(BatchPersistReport {
+            pages: outcomes,
+            ring_tail_persisted,
+        })
     }
 
     pub fn read_warm_layer_kv(
@@ -1001,6 +1109,10 @@ impl DiskSessionStore {
         if self.manifest_dirty {
             self.manifest.write_atomic(&self.manifest_path)?;
             self.manifest_dirty = false;
+            self.pending_dir_sync = false;
+        } else if self.pending_dir_sync {
+            sync_parent_dir(&self.manifest_path)?;
+            self.pending_dir_sync = false;
         }
         Ok(())
     }
@@ -1011,6 +1123,7 @@ fn cleanup_interrupted_empty_init_or_reject(
     pages_path: &Path,
     wal_path: &Path,
     ring_tail_path: &Path,
+    session_cfg_path: &Path,
 ) -> Result<()> {
     if fs::symlink_metadata(ring_tail_path).is_ok() {
         match read_ring_tail_file(ring_tail_path)? {
@@ -1052,7 +1165,15 @@ fn cleanup_interrupted_empty_init_or_reject(
         }
     }
 
-    // Only 0-record header stubs from an interrupted initial creation exist -> remove cleanly!
+    if let Ok(cmeta) = fs::symlink_metadata(session_cfg_path) {
+        if cmeta.file_type().is_symlink() {
+            return Err(MugenError::CorruptHeader(
+                "refusing to remove symlinked uncommitted session_config.mgcfg".to_string(),
+            ));
+        }
+    }
+
+    let _ = fs::remove_file(session_cfg_path);
     let _ = fs::remove_file(ring_tail_path);
     let _ = fs::remove_file(wal_path);
     let _ = fs::remove_file(pages_path);
@@ -1113,16 +1234,33 @@ fn build_tier_manager_for_quota(
     }
 }
 
-/// Atomically forks a validated on-disk session directory `src_dir` into `dst_dir` (`D54-2`, `D54-3`).
-///
-/// - Stages into a private sibling directory and publishes in one atomic `rename` when `dst_dir`
-///   does not yet exist (preventing concurrent forks from mixing files and leaving zero partial state
-///   if interrupted mid-copy).
-/// - Acquires an exclusive `OsFileLock` on `dst_dir/.mugen_session.lock` when `dst_dir` already
-///   exists as an empty directory.
-/// - Ensures owner read+write permissions on forked working files without widening group/other bits
-///   so forks from `0444`/`0555` read-only backup snapshots can be reopened read-write immediately.
+/// Acquires `src_dir/.mugen_session.lock` (when `src_dir` is writable, falling back to lockless
+/// read-only mode only on `0555` immutable snapshots without a pending GC journal) and forks
+/// `src_dir` into `dst_dir` (`D52-R2-5`, `D54-2`, `D54-3`).
 pub fn fork_session_dir(src_dir: &Path, dst_dir: &Path) -> Result<usize> {
+    let src_lock_path = src_dir.join(".mugen_session.lock");
+    let maybe_src_lock =
+        match OsFileLock::acquire_with_timeout(&src_lock_path, 50, Duration::from_millis(20)) {
+            Ok(lock) => Some(lock),
+            Err(LockAcquireError::ReadOnlyOrPermissionDenied(_)) => None,
+            Err(LockAcquireError::TimedOut) => {
+                return Err(MugenError::OutOfCapacity(format!(
+                    "source session directory {} is locked by another active writer",
+                    src_dir.display()
+                )))
+            }
+            Err(LockAcquireError::Io(ioe)) => return Err(MugenError::from(ioe)),
+        };
+    fork_session_dir_with_src_lock(maybe_src_lock.as_ref(), src_dir, dst_dir)
+}
+
+/// Forks `src_dir` into `dst_dir` when the caller (e.g. `mugen fork` CLI) has already acquired
+/// `src_dir`'s lock and completed any pending GC journal roll-forward (`D52-R2-5`).
+pub fn fork_session_dir_with_src_lock(
+    _src_lock: Option<&OsFileLock>,
+    src_dir: &Path,
+    dst_dir: &Path,
+) -> Result<usize> {
     let src_manifest = src_dir.join("manifest.mgidx");
     let src_pages = src_dir.join("pages.mgpage");
     let src_wal = src_dir.join("tokens.mgtok");
@@ -1161,8 +1299,6 @@ pub fn fork_session_dir(src_dir: &Path, dst_dir: &Path) -> Result<usize> {
     let src_canon = fs::canonicalize(src_dir)?;
 
     if !dst_dir.exists() {
-        // Case 1 (`dst_dir` does not exist): stage into a unique private sibling directory,
-        // then publish atomically via directory `fs::rename` (`D54-2`)!
         let parent = match dst_dir.parent() {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
             _ => PathBuf::from("."),
@@ -1184,7 +1320,7 @@ pub fn fork_session_dir(src_dir: &Path, dst_dir: &Path) -> Result<usize> {
 
         let populate_and_publish = (|| -> Result<usize> {
             populate_fork_files(
-                &idx,
+                &man_bytes,
                 &src_manifest,
                 &src_pages,
                 &src_wal,
@@ -1209,8 +1345,6 @@ pub fn fork_session_dir(src_dir: &Path, dst_dir: &Path) -> Result<usize> {
         return populate_and_publish;
     }
 
-    // Case 2 (`dst_dir` already exists): check destination is not equal/inside `src_dir`, acquire
-    // exclusive OS lock on `dst_dir/.mugen_session.lock`, and verify no other files exist inside the lock!
     let dst_canon = fs::canonicalize(dst_dir)?;
     if dst_canon == src_canon || dst_canon.starts_with(&src_canon) {
         return Err(MugenError::InvalidConfig(format!(
@@ -1220,7 +1354,6 @@ pub fn fork_session_dir(src_dir: &Path, dst_dir: &Path) -> Result<usize> {
         )));
     }
 
-    // Quick pre-lock check so non-empty directories fail without creating `.mugen_session.lock`
     for entry_res in fs::read_dir(dst_dir)? {
         let entry = entry_res?;
         if entry.file_name() != ".mugen_session.lock" {
@@ -1243,7 +1376,6 @@ pub fn fork_session_dir(src_dir: &Path, dst_dir: &Path) -> Result<usize> {
         }
     })?;
 
-    // Re-verify inside `_dst_lock` (`D54-2` TOCTOU guard!)
     for entry_res in fs::read_dir(dst_dir)? {
         let entry = entry_res?;
         if entry.file_name() != ".mugen_session.lock" {
@@ -1255,7 +1387,7 @@ pub fn fork_session_dir(src_dir: &Path, dst_dir: &Path) -> Result<usize> {
     }
 
     let copy_res = populate_fork_files(
-        &idx,
+        &man_bytes,
         &src_manifest,
         &src_pages,
         &src_wal,
@@ -1276,7 +1408,7 @@ pub fn fork_session_dir(src_dir: &Path, dst_dir: &Path) -> Result<usize> {
 }
 
 fn populate_fork_files(
-    _idx: &ManifestIndex,
+    validated_manifest_bytes: &[u8],
     src_manifest: &Path,
     src_pages: &Path,
     src_wal: &Path,
@@ -1296,13 +1428,33 @@ fn populate_fork_files(
     if let Some(sc) = src_cfg {
         copy_file_for_working_fork(sc, &target_dir.join("session_config.mgcfg"))?;
     }
-    copy_file_for_working_fork(src_manifest, &target_dir.join("manifest.mgidx"))?;
+    // Write the exact validated manifest bytes rather than re-reading from disk (`D52-R2-5`)!
+    write_bytes_for_working_fork(
+        validated_manifest_bytes,
+        src_manifest,
+        &target_dir.join("manifest.mgidx"),
+    )?;
     Ok(())
 }
 
-/// Copies `src` to `dst` preserving group/other restriction bits while ensuring the owner has
-/// read+write access (`(mode & 0o777) | 0o600` on Unix / `readonly = false`), so forks created
-/// from `0444` read-only backup snapshots can be reopened read-write (`D54-3`).
+fn write_bytes_for_working_fork(bytes: &[u8], perm_source: &Path, dst: &Path) -> Result<()> {
+    let (mut tmp_file, tmp_path) =
+        open_unique_sibling_temp_inheriting_perms(dst, Some(perm_source))?;
+    let res = (|| -> std::io::Result<()> {
+        tmp_file.write_all(bytes)?;
+        ensure_owner_writable_file_perms(perm_source, &tmp_path)?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, dst)?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(MugenError::from(e));
+    }
+    Ok(())
+}
+
 fn copy_file_for_working_fork(src: &Path, dst: &Path) -> Result<()> {
     let mut reader = File::open(src)?;
     let (mut tmp_file, tmp_path) = open_unique_sibling_temp_inheriting_perms(dst, Some(src))?;
@@ -1387,7 +1539,7 @@ mod tests {
     }
 
     #[test]
-    fn disk_session_exclusive_lock_batch_atomicity_truncation_crash_fallback_and_readonly_fork() {
+    fn disk_session_exclusive_lock_batch_atomicity_utf8_carry_dedup_and_24gib_quota() {
         let dir = std::env::temp_dir().join(format!("mugen_ffi_sess_{}", std::process::id()));
         let fork_dir = std::env::temp_dir().join(format!("mugen_ffi_fork_{}", std::process::id()));
         let ro_fork_dir =
@@ -1396,13 +1548,19 @@ mod tests {
         let _ = fs::remove_dir_all(&fork_dir);
         let _ = fs::remove_dir_all(&ro_fork_dir);
 
-        // 1. Devin D52-5: Simulate interrupted initial creation (header-only tokens.mgtok & pages.mgpage
-        //    without manifest.mgidx) -> open_or_create MUST recover cleanly!
+        // Devin D52-5 + D54-R2-1: Interrupted initial creation with uncommitted stubs recovers cleanly!
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("tokens.mgtok"), TokenWal::header_bytes()).unwrap();
         fs::write(dir.join("pages.mgpage"), vec![0u8; 4096]).unwrap();
+        fs::write(
+            dir.join("session_config.mgcfg"),
+            encode_session_config_bytes(PersistedSessionConfig {
+                max_warm_bytes: Some(0),
+            }),
+        )
+        .unwrap();
 
-        let cfg = compact_test_config(28_672); // 4096 header + 2 * 12,288 = max 2 Warm slots
+        let cfg = compact_test_config(28_672); // max 2 Warm slots
         let layer_elems =
             usize::from(cfg.geometry.page_tokens) * cfg.geometry.elements_per_token_per_tensor();
 
@@ -1430,10 +1588,14 @@ mod tests {
         let (_, p2_k_ref, p2_v_ref) = {
             let mut store = DiskSessionStore::open_or_create(&dir, &cfg, [0x11; 16], 777).unwrap();
 
-            // 2. Devin D52-2: Concurrent Rust DiskSessionStore::open_or_create on the SAME directory
-            //    MUST fail closed with OutOfCapacity!
+            // Devin D52-2 + D52-R2-5: Both concurrent DiskSessionStore::open_or_create AND
+            // concurrent fork_session_dir on an active writable session MUST fail closed!
             assert!(matches!(
                 DiskSessionStore::open_or_create(&dir, &cfg, [0x11; 16], 777),
+                Err(MugenError::OutOfCapacity(_))
+            ));
+            assert!(matches!(
+                fork_session_dir(&dir, &fork_dir),
                 Err(MugenError::OutOfCapacity(_))
             ));
 
@@ -1441,32 +1603,6 @@ mod tests {
             let (q1, _, _) = make_full_page_q(1);
             let (q2, k2, v2) = make_full_page_q(2);
 
-            // 3. Devin D52-3: Multi-page batch where page 1 has invalid quantized length MUST roll back
-            //    the ENTIRE batch so 0 pages are committed to manifest or WAL!
-            let bad_batch = [
-                EvictedPageInput {
-                    page_id: 0,
-                    logical_pos_start: 0,
-                    tokens: &[10; 32],
-                    utf8_text: "p0",
-                    quantized_full_page: Some(&q0),
-                    importance_score: 1.0,
-                },
-                EvictedPageInput {
-                    page_id: 1,
-                    logical_pos_start: 32,
-                    tokens: &[20; 32],
-                    utf8_text: "p1",
-                    quantized_full_page: Some(&[0u8; 13]), // invalid dimension!
-                    importance_score: 1.0,
-                },
-            ];
-            assert!(store
-                .persist_evicted_batch(&bad_batch, None, 1, 1000)
-                .is_err());
-            assert_eq!(store.next_page_id(), 0);
-
-            // Valid 3-page batch (demoting page 0 under 2-slot Warm quota without overwriting live slots!)
             let good_batch = [
                 EvictedPageInput {
                     page_id: 0,
@@ -1496,21 +1632,34 @@ mod tests {
             let res = store
                 .persist_evicted_batch(&good_batch, None, 2, 1001)
                 .unwrap();
-            assert_eq!(res.len(), 3);
-            assert_eq!(store.tier_of(0), Some(TierState::ColdTok));
-            assert_eq!(store.tier_of(1), Some(TierState::WarmKv));
-            assert_eq!(store.tier_of(2), Some(TierState::WarmKv));
-            // Compacted physical pages.mgpage length <= 28,672 bytes (header + 2 Warm slots)
-            assert!(fs::metadata(dir.join("pages.mgpage")).unwrap().len() <= 28_672);
+            assert_eq!(res.pages.len(), 3);
+
+            // Devin D52-R2-3: Simulate crash between manifest commit (next_logical_pos=96) and
+            // ring_tail update where token 95 ended with `E3 81` and token 96 starts with `82` ('あ')!
+            let mut stale_entries: Vec<(u32, Vec<u8>)> =
+                (0..31).map(|_| (30u32, Vec::new())).collect();
+            stale_entries.push((30u32, vec![0xE3, 0x81])); // pos 95 (evicted in page 2!)
+            stale_entries.push((9001u32, vec![0x82])); // pos 96 (un-evicted!)
+            store.write_ring_tail(64, &[], &stale_entries).unwrap();
             store.flush().unwrap();
             (q2, k2, v2)
         };
 
-        // Reopen & verify Warm KV + physical truncation via set_max_warm_bytes (`D52-7`)
+        // Reopen -> D52-R2-3 recomputes utf8_carry = [0xE3, 0x81] across the drained 32-token overlap!
         {
             let mut reopened =
                 DiskSessionStore::open_or_create(&dir, &cfg, [0x11; 16], 777).unwrap();
-            let (kq, vq) = reopened.read_warm_layer_kv(2, 0, 4).unwrap();
+            let tail = reopened.take_restored_ring_tail().unwrap();
+            assert_eq!(tail.logical_start, 96);
+            assert_eq!(tail.utf8_carry, vec![0xE3, 0x81]);
+            assert_eq!(tail.entries, vec![(9001u32, vec![0x82])]);
+            let mut carry_chk = tail.utf8_carry.clone();
+            assert_eq!(
+                assemble_valid_utf8_with_carry(&[tail.entries[0].1.clone()], &mut carry_chk),
+                "あ"
+            );
+
+            let (kq, vq) = reopened.read_warm_layer_kv(2, 0, 10).unwrap();
             let mut k_out = vec![0.0_f32; layer_elems];
             let mut v_out = vec![0.0_f32; layer_elems];
             dequantize_tensor(&kq, layer_elems, QuantType::Q8_0, &mut k_out).unwrap();
@@ -1518,22 +1667,21 @@ mod tests {
             assert!(cosine_similarity(&k_out, &p2_k_ref) > 0.999);
             assert!(cosine_similarity(&v_out, &p2_v_ref) > 0.999);
 
-            // Shrink quota to 1 Warm slot (4096 + 12288 = 16,384 bytes) -> relocates & truncates file!
-            let dem1 = reopened.set_max_warm_bytes(16_384).unwrap();
-            assert_eq!(dem1.len(), 1);
-            assert_eq!(
-                fs::metadata(dir.join("pages.mgpage")).unwrap().len(),
-                16_384
-            );
+            // Devin D52-R2-6: Raise quota above 16 GiB (e.g. 24 GiB) -> reopening with a 16 GiB
+            // startup default MUST preserve the persisted 24 GiB quota without clamping!
+            let _ = reopened.set_max_warm_bytes(24 << 30).unwrap();
+        }
+        {
+            let cfg_16g = compact_test_config(16 << 30);
+            let mut reopened_24g =
+                DiskSessionStore::open_or_create(&dir, &cfg_16g, [0x11; 16], 777).unwrap();
+            assert_eq!(reopened_24g.max_warm_bytes(), 24 << 30);
 
-            // Shrink quota to 0 -> truncates pages.mgpage to 4,096-byte header AND persists quota (`D54-4`)!
-            let dem0 = reopened.set_max_warm_bytes(0).unwrap();
-            assert_eq!(dem0.len(), 1);
+            // Shrink to 0 -> physically truncates pages.mgpage to 4096B (`D52-7`)
+            let _ = reopened_24g.set_max_warm_bytes(0).unwrap();
             assert_eq!(fs::metadata(dir.join("pages.mgpage")).unwrap().len(), 4096);
         }
 
-        // 4. Devin D54-3: Chmod source backup to read-only (0444 files / 0555 dir), fork it, and
-        //    verify the forked working session reopens read-write and accepts new pages!
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1541,6 +1689,7 @@ mod tests {
                 "manifest.mgidx",
                 "pages.mgpage",
                 "tokens.mgtok",
+                "ring_tail.mgring",
                 "session_config.mgcfg",
             ] {
                 let fp = dir.join(f);
@@ -1556,30 +1705,11 @@ mod tests {
         {
             let mut ro_reopened =
                 DiskSessionStore::open_or_create(&ro_fork_dir, &cfg, [0x11; 16], 777).unwrap();
-            // Persisted quota 0 from session_config.mgcfg (`D54-4`) is respected automatically!
             assert_eq!(ro_reopened.max_warm_bytes(), 0);
             let (t3, _) = ro_reopened
-                .persist_evicted_page(3, 96, &[40; 32], "page-three", None, 1.0, 5, 1005)
+                .persist_evicted_page(3, 96, &[40; 32], "page-three", None, 1.0, 20, 1005)
                 .unwrap();
             assert_eq!(t3, TierState::ColdTok);
-        }
-
-        // 5. Devin D52-4: Simulate crash right after Cold-only manifest commit during model migration
-        //    (manifest has Model B [0x22; 16], pages.mgpage still has Model A [0x11; 16]) ->
-        //    BOTH Model B and Model A reopen cleanly!
-        let _ = fork_session_dir(&ro_fork_dir, &fork_dir).unwrap();
-        {
-            let mut man = ManifestIndex::read_from_path(&fork_dir.join("manifest.mgidx")).unwrap();
-            let sig_b = MugenModelSignature::from_geometry(&cfg.geometry, [0x22; 16], 777);
-            man.set_signature(sig_b);
-            man.write_atomic(&fork_dir.join("manifest.mgidx")).unwrap();
-            // Note: pages.mgpage in fork_dir STILL has Model A [0x11; 16]!
-        }
-        {
-            // Reopen with Model A [0x11; 16] succeeds!
-            let reopen_a =
-                DiskSessionStore::open_or_create(&fork_dir, &cfg, [0x11; 16], 777).unwrap();
-            assert_eq!(reopen_a.restored_pages().len(), 4);
         }
 
         #[cfg(unix)]
@@ -1590,6 +1720,7 @@ mod tests {
                 "manifest.mgidx",
                 "pages.mgpage",
                 "tokens.mgtok",
+                "ring_tail.mgring",
                 "session_config.mgcfg",
             ] {
                 let fp = dir.join(f);

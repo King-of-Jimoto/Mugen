@@ -634,6 +634,24 @@ impl ManifestIndex {
         })
     }
 
+    /// Writes and `sync_all()`s a unique sibling temporary manifest file without renaming yet (`D52-R2-1`).
+    pub fn stage_to_sibling_temp(&self, target_path: &Path) -> Result<PathBuf> {
+        let bytes = self.try_to_bytes()?;
+        let (mut tmp_file, tmp_path) =
+            open_unique_sibling_temp_inheriting_perms(target_path, Some(target_path))?;
+        let res = (|| -> std::io::Result<()> {
+            tmp_file.write_all(&bytes)?;
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            drop(tmp_file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(MugenError::from(err));
+        }
+        Ok(tmp_path)
+    }
+
     /// Atomically persists the manifest:
     /// 1. Validates `MAX_PAGE_ENTRIES` before touching disk (`D07`).
     /// 2. Creates a unique `create_new(true)` sibling temp file so concurrent saves never race (`D05`).
