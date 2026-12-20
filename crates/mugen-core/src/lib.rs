@@ -10,4 +10,5 @@ pub mod quant;
 pub mod rope;
 pub mod shift;
 pub mod storage;
+pub mod tier_gc;
 pub mod types;
