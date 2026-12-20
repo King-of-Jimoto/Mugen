@@ -5,6 +5,7 @@
 pub mod allocator;
 pub mod config;
 pub mod error;
+pub mod eval;
 pub mod manifest;
 pub mod packer;
 pub mod quant;
