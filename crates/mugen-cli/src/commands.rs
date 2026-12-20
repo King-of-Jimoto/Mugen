@@ -131,6 +131,14 @@ fn prepare_readonly_diagnostic_session(
     let lock_path = session_dir.join(".mugen_session.lock");
     match OsFileLock::acquire_with_timeout(&lock_path, 50, Duration::from_millis(20)) {
         Ok(lock) => {
+            if fs::symlink_metadata(gc_journal_path(session_dir)).is_ok()
+                && fs::symlink_metadata(session_dir.join(".mugen_quota_journal")).is_ok()
+            {
+                return Err(format!(
+                    "both .mugen_gc_journal and .mugen_quota_journal exist in {}; refusing ambiguous recovery",
+                    session_dir.display()
+                ));
+            }
             recover_pending_gc_locked(&lock, session_dir, pages_path)?;
             migrate_legacy_quota_journal_locked(&lock, session_dir).map_err(|e| e.to_string())?;
             Ok(Some(lock))
@@ -720,6 +728,14 @@ fn run_gc(tail: &[String]) -> Result<String, String> {
     validate_plain_filename(&target_manifest_filename, "target_manifest_filename")?;
 
     let lock = acquire_exclusive_lock(&session_dir)?;
+    if fs::symlink_metadata(gc_journal_path(&session_dir)).is_ok()
+        && fs::symlink_metadata(session_dir.join(".mugen_quota_journal")).is_ok()
+    {
+        return Err(format!(
+            "both .mugen_gc_journal and .mugen_quota_journal exist in {}; refusing ambiguous recovery",
+            session_dir.display()
+        ));
+    }
     recover_pending_gc_locked(&lock, &session_dir, &pages_path)?;
     migrate_legacy_quota_journal_locked(&lock, &session_dir).map_err(|e| e.to_string())?;
 
@@ -1189,6 +1205,7 @@ mod tests {
         cfg.w_swap = 64;
         cfg.w_ring = 32;
         let qpage_bytes = cfg.geometry.quantized_page_bytes();
+        let aligned_bytes = cfg.geometry.aligned_page_bytes();
         let qpage = vec![0x2Au8; qpage_bytes];
         {
             let mut st =
@@ -1202,8 +1219,11 @@ mod tests {
                 .unwrap();
             st.flush().unwrap();
         }
-        // Simulate legacy MIDX session interrupted right after writing quota=0 `.mugen_quota_journal`
-        // (before `session_config.mgcfg` was updated to 0), then run `mugen gc` keeping 1 Warm page:
+        // (a) Interrupted legacy quota journal shrinking to 1 slot (keeping recency-selected Page 0,
+        //     demoting Page 1) written right before crash (no session_config.mgcfg update yet):
+        //     `mugen gc` resolves the journal under lock first (failing closed if WAL is missing),
+        //     and reopen preserves Page 0's Warm KV and the 1-slot quota!
+        let one_slot_quota = 4096 + aligned_bytes;
         {
             let orig_raw = fs::read(dir.join("manifest.mgidx")).unwrap();
             let mut midx = ManifestIndex::from_bytes(&orig_raw).unwrap();
@@ -1211,23 +1231,34 @@ mod tests {
             midx.write_atomic(&dir.join("manifest.mgidx")).unwrap();
 
             let mut j_idx = midx.clone();
-            for pid in [0u64, 1u64] {
-                if let Some(e) = j_idx.get_mut(pid) {
-                    e.tier = TierState::ColdTok;
-                    e.kvpage_offset = 0;
-                    e.kvpage_len = 0;
-                    e.payload_crc32c = 0;
-                }
+            if let Some(e1) = j_idx.get_mut(1) {
+                e1.tier = TierState::ColdTok;
+                e1.kvpage_offset = 0;
+                e1.kvpage_len = 0;
+                e1.payload_crc32c = 0;
             }
             let j_bytes = j_idx.try_to_bytes().unwrap();
             let mut qj = Vec::new();
             qj.extend_from_slice(b"MUGENQJ\x01");
-            qj.extend_from_slice(&0u64.to_le_bytes());
+            qj.extend_from_slice(&one_slot_quota.to_le_bytes());
             qj.extend_from_slice(&(j_bytes.len() as u32).to_le_bytes());
             qj.extend_from_slice(&j_bytes);
             let crc = mugen_core::manifest::crc32c(&qj);
             qj.extend_from_slice(&crc.to_le_bytes());
             fs::write(dir.join(".mugen_quota_journal"), &qj).unwrap();
+
+            let wal_bak = dir.join("tokens.mgtok.bak");
+            fs::rename(dir.join("tokens.mgtok"), &wal_bak).unwrap();
+            assert!(run_cli(&[
+                "mugen".into(),
+                "gc".into(),
+                dir.to_string_lossy().to_string(),
+                "--max-warm-bytes".into(),
+                qpage_bytes.to_string(),
+            ])
+            .is_err());
+            assert!(dir.join(".mugen_quota_journal").exists());
+            fs::rename(&wal_bak, dir.join("tokens.mgtok")).unwrap();
 
             run_cli(&[
                 "mugen".into(),
@@ -1243,10 +1274,58 @@ mod tests {
             let mut reopened =
                 mugen_ffi::session::DiskSessionStore::open_or_create(&dir, &cfg, [0x51; 16], 909)
                     .unwrap();
-            assert_eq!(reopened.tier_of(0), Some(TierState::ColdTok));
-            assert_eq!(reopened.tier_of(1), Some(TierState::WarmKv));
-            let (k1, _) = reopened.read_warm_layer_kv(1, 0, 200).unwrap();
-            assert!(!k1.is_empty());
+            assert_eq!(reopened.max_warm_bytes(), one_slot_quota);
+            assert_eq!(reopened.tier_of(0), Some(TierState::WarmKv));
+            assert_eq!(reopened.tier_of(1), Some(TierState::ColdTok));
+            let (k0, _) = reopened.read_warm_layer_kv(0, 0, 200).unwrap();
+            assert!(!k0.is_empty());
+        }
+
+        // (b) Interrupted legacy quota=0 journal written right before crash, followed by
+        //     `mugen gc --max-warm-bytes <1_page>`: `mugen gc` resolves the quota=0 journal under
+        //     lock BEFORE GC reads the manifest or rewrites pages, so GC does not leave a stale
+        //     journal behind and GC + reopen remain 100% consistent!
+        {
+            let orig_raw = fs::read(dir.join("manifest.mgidx")).unwrap();
+            let mut midx = ManifestIndex::from_bytes(&orig_raw).unwrap();
+            midx.set_persisted_max_warm_bytes(None);
+            midx.write_atomic(&dir.join("manifest.mgidx")).unwrap();
+
+            let mut j0 = midx.clone();
+            if let Some(e0) = j0.get_mut(0) {
+                e0.tier = TierState::ColdTok;
+                e0.kvpage_offset = 0;
+                e0.kvpage_len = 0;
+                e0.payload_crc32c = 0;
+            }
+            let j0_bytes = j0.try_to_bytes().unwrap();
+            let mut qj0 = Vec::new();
+            qj0.extend_from_slice(b"MUGENQJ\x01");
+            qj0.extend_from_slice(&0u64.to_le_bytes());
+            qj0.extend_from_slice(&(j0_bytes.len() as u32).to_le_bytes());
+            qj0.extend_from_slice(&j0_bytes);
+            let crc0 = mugen_core::manifest::crc32c(&qj0);
+            qj0.extend_from_slice(&crc0.to_le_bytes());
+            fs::write(dir.join(".mugen_quota_journal"), &qj0).unwrap();
+
+            let gc_out = run_cli(&[
+                "mugen".into(),
+                "gc".into(),
+                dir.to_string_lossy().to_string(),
+                "--max-warm-bytes".into(),
+                qpage_bytes.to_string(),
+            ])
+            .unwrap();
+            assert!(gc_out.contains("remaining_warm_bytes=0"));
+            assert!(!dir.join(".mugen_quota_journal").exists());
+        }
+        {
+            let reopened0 =
+                mugen_ffi::session::DiskSessionStore::open_or_create(&dir, &cfg, [0x51; 16], 909)
+                    .unwrap();
+            assert_eq!(reopened0.max_warm_bytes(), 0);
+            assert_eq!(reopened0.tier_of(0), Some(TierState::ColdTok));
+            assert_eq!(reopened0.tier_of(1), Some(TierState::ColdTok));
         }
         let _ = fs::remove_dir_all(&dir);
     }
