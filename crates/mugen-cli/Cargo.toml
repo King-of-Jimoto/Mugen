@@ -1,0 +1,15 @@
+[package]
+name = "mugen-cli"
+description = "Session inspector, CRC auditor, GC, and long-context benchmark CLI for Mugen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mugen"
+path = "src/main.rs"
+
+[dependencies]
+mugen-core = { path = "../mugen-core" }
+mugen-ffi = { path = "../mugen-ffi" }

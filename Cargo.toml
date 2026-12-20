@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/mugen-core",
     "crates/mugen-ffi",
+    "crates/mugen-cli",
 ]
 
 [workspace.package]
