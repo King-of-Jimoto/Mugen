@@ -512,7 +512,7 @@ int main() {
         SimulatedLlamaKvBackend backend(160, cfg.n_layer, per_tok_elems);
         auto cb = backend.make_callbacks(false);
         cb.mode_b_layout = layout;
-        cb.retain_turn_on_replay = recurrent;
+        cb.retain_turn_on_replay = true;
         cb.max_decode_batch = 13;  // unaligned with both ring and page boundaries
         cb.kv_seq_rm = [recurrent, remove = cb.kv_seq_rm](int32_t seq, int32_t lo, int32_t hi) {
             if (recurrent && (lo != 0 || hi != -1)) {
@@ -583,7 +583,7 @@ int main() {
         resumed.step_generated_token(80001, "<think>");
         require_true(query == std::vector<uint32_t>({70002, 70003, 70004, 70005, 80000, 80001}),
                      "stream repack queries only the current prompt and generated tokens");
-        if (recurrent) {
+        {
             for (uint32_t i = 2; i <= 60; ++i) {
                 resumed.step_generated_token(80000 + i, " ", false);
             }
