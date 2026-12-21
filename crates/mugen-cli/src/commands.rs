@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mugen_core::config::MugenConfig;
-use mugen_core::eval::{evaluate_attention_kl, run_needle_benchmark};
+use mugen_core::eval::{evaluate_attention_kl, run_needle_benchmark, run_sota_suite};
 use mugen_core::manifest::{
     crc32c, open_unique_sibling_temp_inheriting_perms, read_bounded_manifest_bytes,
     sync_parent_dir, CompatibilityVerdict, ManifestIndex,
@@ -1211,7 +1211,8 @@ fn run_gc(tail: &[String]) -> Result<String, String> {
 
 fn run_bench(tail: &[String]) -> Result<String, String> {
     let mut json = false;
-    let mut tokens: u64 = 262_144;
+    let mut explicit_tokens: Option<u64> = None;
+    let mut suite = "needle";
 
     let mut i = 0usize;
     while i < tail.len() {
@@ -1223,9 +1224,21 @@ fn run_bench(tail: &[String]) -> Result<String, String> {
             let v = tail
                 .get(i + 1)
                 .ok_or_else(|| "missing value for --tokens".to_string())?;
-            tokens = v
+            let parsed = v
                 .parse::<u64>()
                 .map_err(|e| format!("invalid --tokens value '{v}': {e}"))?;
+            explicit_tokens = Some(parsed);
+            i += 2;
+        } else if arg == "--suite" {
+            let v = tail
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --suite".to_string())?;
+            if v != "needle" && v != "sota" {
+                return Err(format!(
+                    "unsupported --suite '{v}' (expected 'needle' or 'sota')"
+                ));
+            }
+            suite = v.as_str();
             i += 2;
         } else {
             return Err(format!("unknown option or argument for bench: {arg}"));
@@ -1233,6 +1246,17 @@ fn run_bench(tail: &[String]) -> Result<String, String> {
     }
 
     let cfg = MugenConfig::default_8b_8k();
+    if suite == "sota" {
+        let tokens = explicit_tokens.unwrap_or(65_536);
+        let sota = run_sota_suite(&cfg, tokens).map_err(|e| e.to_string())?;
+        return if json {
+            Ok(sota.to_json())
+        } else {
+            Ok(sota.to_human_summary())
+        };
+    }
+
+    let tokens = explicit_tokens.unwrap_or(262_144);
     let needle = run_needle_benchmark(&cfg, tokens, 16, 5).map_err(|e| e.to_string())?;
     let kl_q4 = evaluate_attention_kl(64, 128, QuantType::Q4_0).map_err(|e| e.to_string())?;
 
@@ -1826,6 +1850,54 @@ mod tests {
             assert_eq!(reopened0.tier_of(1), Some(TierState::ColdTok));
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_bench_sota_suite_and_needle_backward_compat() {
+        let needle_json = run_cli(&[
+            "mugen".into(),
+            "bench".into(),
+            "--tokens".into(),
+            "32768".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(needle_json.contains("\"logical_tokens\":32768"));
+        assert!(needle_json.contains("\"recall_rate\":1.0000"));
+
+        let sota_json = run_cli(&[
+            "mugen".into(),
+            "bench".into(),
+            "--suite".into(),
+            "sota".into(),
+            "--tokens".into(),
+            "32768".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(sota_json.contains("\"suite\":\"sota\""));
+        assert!(sota_json.contains("\"name\":\"mugen_v02\""));
+        assert!(sota_json.contains("\"kv_diagnosis\":"));
+
+        let sota_human = run_cli(&[
+            "mugen".into(),
+            "bench".into(),
+            "--suite".into(),
+            "sota".into(),
+            "--tokens".into(),
+            "32768".into(),
+        ])
+        .unwrap();
+        assert!(sota_human.contains("Mugen SOTA 4-Axis Suite"));
+        assert!(sota_human.contains("mugen_v02"));
+
+        assert!(run_cli(&[
+            "mugen".into(),
+            "bench".into(),
+            "--suite".into(),
+            "invalid".into(),
+        ])
+        .is_err());
     }
 
     #[cfg(unix)]
