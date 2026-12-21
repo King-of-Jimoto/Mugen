@@ -502,6 +502,88 @@ int main() {
     const std::vector<uint32_t> sink_toks = {1, 2, 3, 4};
     const std::vector<uint32_t> sys_toks = {11, 12, 13, 14, 15, 16, 17, 18};  // total Zone 0 = 12
 
+    // Stock llama.cpp rejects gaps. Recurrent memory additionally rejects partial removal.
+    using mugen::llamacpp::ModeBLayout;
+    for (const auto layout : {ModeBLayout::ContiguousReplay, ModeBLayout::ContiguousShift}) {
+        auto dense_cfg = cfg;
+        dense_cfg.w_ring = 64;
+        const bool recurrent = layout == ModeBLayout::ContiguousReplay;
+        const auto dir = base_tmp / (recurrent ? "replay" : "shift");
+        SimulatedLlamaKvBackend backend(160, cfg.n_layer, per_tok_elems);
+        auto cb = backend.make_callbacks(false);
+        cb.mode_b_layout = layout;
+        cb.max_decode_batch = 13;  // unaligned with both ring and page boundaries
+        cb.kv_seq_rm = [recurrent, remove = cb.kv_seq_rm](int32_t seq, int32_t lo, int32_t hi) {
+            if (recurrent && (lo != 0 || hi != -1)) {
+                return false;
+            }
+            return remove(seq, lo, hi == -1 ? 160 : hi);
+        };
+        bool rejected = false;
+        cb.decode_tokens_at_positions = [&, decode = cb.decode_tokens_at_positions](
+            const uint32_t* tokens, const int32_t* positions, uint32_t count, bool logits) {
+            for (uint32_t i = 0; i < count; ++i) {
+                require_true(positions[i] == static_cast<int32_t>(backend.live_cells() + i),
+                             "dense positions across replay and shift");
+            }
+            if (tokens[0] == 99999) {
+                rejected = true;
+                return false;
+            }
+            return decode(tokens, positions, count, logits);
+        };
+        auto open = [&]() {
+            auto ctrl = mugen::llamacpp::MugenLlamaController::open_session(
+                dense_cfg, dir.string(), weights_hash, vocab_hash, cb);
+            ctrl.initialize_zone0_prefix(sink_toks, sys_toks);
+            return ctrl;
+        };
+        auto ctrl = open();
+        std::vector<uint32_t> input;
+        for (uint32_t i = 0; i < 96; ++i) {
+            input.push_back(70000 + i);
+        }
+        const auto stats = ctrl.ingest_streaming_tokens(input.data(), input.size());
+        require_true(stats.first == 1 && backend.cells().at(12).token_id == input[32],
+                     "one full page evicted, surviving page follows anchors");
+        const uint32_t failed = 99999;
+        try {
+            ctrl.ingest_streaming_tokens(&failed, 1);
+        } catch (const std::runtime_error&) {
+            require_true(rejected, "failure came from decoding the incoming token");
+        }
+        require_true(rejected && !ctrl.raw_engine(), "close on failed decode after eviction");
+        auto resumed = open();
+        require_true(resumed.restore_session_ring_tail() == 64 && resumed.restored_session_info().first == 1,
+                     "failed write published neither the eviction nor the rejected token");
+        const auto plan = resumed.prepare_turn_and_decode_prompt({70002, 70003, 70004, 70005});
+        require_true(plan.n_prefill_tokens == 32 && backend.cells().at(12).token_id == input[0] &&
+                     backend.cells().at(44).token_id == input[64] &&
+                     backend.cells().at(79).token_id == 70005 && backend.last_decode_had_logit(),
+                     "recall precedes ring survivors and prompt after restart");
+        require_true(cb.kv_seq_rm(0, 0, -1), "external sequence reset");
+        resumed.notify_backend_kv_cleared();
+        resumed.step_generated_token(80000, " ", false);
+        require_true(backend.cells().at(12).token_id == input[0] &&
+                     backend.cells().at(44).token_id == input[64] &&
+                     backend.cells().at(80).token_id == 80000 && backend.last_decode_had_logit(),
+                     "generation restores the active sequence after an external reset");
+
+        std::vector<uint32_t> query;
+        mugen_selector_vtable_t selector{};
+        selector.user_ctx = &query;
+        selector.select_mounts = [](void* ctx, const uint32_t* tokens, uint32_t count,
+                                    uint32_t, mugen_mount_candidate_t*, uint32_t, uint32_t* out_count) {
+            static_cast<std::vector<uint32_t>*>(ctx)->assign(tokens, tokens + count);
+            *out_count = 0;
+            return 0;
+        };
+        resumed.register_selector(selector);
+        resumed.step_generated_token(80001, ".");
+        require_true(query == std::vector<uint32_t>({70002, 70003, 70004, 70005, 80000, 80001}),
+                     "stream repack queries only the current prompt and generated tokens");
+    }
+
     // =========================================================================
     // Phase 1: Zero-Patch Mode B stream (20 pages = 640 tokens + 19 tail tokens)
     //          with exact per-token byte piece lengths (`D52-6`, `D53-4`).

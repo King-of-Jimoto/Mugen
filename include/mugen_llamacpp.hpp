@@ -466,6 +466,10 @@ inline KvShiftProbeResult probe_kv_shift_logit_invariance(
     return res;
 }
 
+// Fixed slots are for backends that accept sparse positions. Stock llama.cpp
+// requires one consecutive sequence, even when Zone 0/1 have free slots.
+enum class ModeBLayout { FixedSlots, ContiguousShift, ContiguousReplay };
+
 /// Callbacks binding `MugenLlamaController` to a live `llama_context` (or custom KV backend).
 struct LlamaBackendCallbacks {
     int32_t seq_id = 0;
@@ -506,6 +510,10 @@ struct LlamaBackendCallbacks {
         const float* k_rot,
         const float* v)>
         write_kv_slots;
+
+    /// Contiguous layouts own the sequence and use kv_seq_rm(seq_id, 0, -1)
+    /// to reset it. Only ContiguousShift moves surviving KV on ring eviction.
+    ModeBLayout mode_b_layout = ModeBLayout::FixedSlots;
 };
 
 struct StepTokenOutcome {
@@ -562,7 +570,10 @@ public:
           zone1_dirty_(other.zone1_dirty_),
           tapped_any_layer_(other.tapped_any_layer_),
           recent_query_tail_(std::move(other.recent_query_tail_)),
-          active_ring_tokens_(std::move(other.active_ring_tokens_)) {
+          active_ring_tokens_(std::move(other.active_ring_tokens_)),
+          pinned_(std::move(other.pinned_)),
+          recalled_(std::move(other.recalled_)),
+          needs_replay_(other.needs_replay_) {
         other.engine_ = nullptr;
     }
 
@@ -577,6 +588,9 @@ public:
             tapped_any_layer_ = other.tapped_any_layer_;
             recent_query_tail_ = std::move(other.recent_query_tail_);
             active_ring_tokens_ = std::move(other.active_ring_tokens_);
+            pinned_ = std::move(other.pinned_);
+            recalled_ = std::move(other.recalled_);
+            needs_replay_ = other.needs_replay_;
             other.engine_ = nullptr;
         }
         return *this;
@@ -623,6 +637,11 @@ public:
     }
 
     void notify_backend_kv_cleared() noexcept {
+        if (contiguous()) {
+            // The allocator still owns the ring. Keep its tokens for the next decode.
+            needs_replay_ = true;
+            return;
+        }
         resident_zone1_pages_.clear();
         active_ring_tokens_.clear();
         zone1_dirty_ = false;
@@ -657,6 +676,11 @@ public:
         combined.insert(combined.end(), sink_tokens.begin(), sink_tokens.end());
         combined.insert(combined.end(), extra_anchor_tokens.begin(), extra_anchor_tokens.end());
 
+        if (contiguous()) {
+            pinned_ = std::move(combined);
+            rebuild_sequence(compute_last_logit);
+            return;
+        }
         (void)callbacks_.kv_seq_rm(callbacks_.seq_id, 0, static_cast<int32_t>(cfg_.w_pin));
         decode_contiguous_range(combined.data(), static_cast<uint32_t>(combined.size()), 0, compute_last_logit);
     }
@@ -742,6 +766,22 @@ public:
             check_status(
                 "mugen_get_turn_synth_tokens",
                 mugen_get_turn_synth_tokens(engine_, synth_tokens.data(), n_synth, &n_synth));
+        }
+
+        if (contiguous()) {
+            // The allocator orders raw pages by slot, then places synthetic spans.
+            // Insert the entire recall before the live ring in one replay.
+            std::vector<uint32_t> next;
+            for (const auto& m : mounts) {
+                const auto page = page_tokens(m);
+                next.insert(next.end(), page.begin(), page.end());
+            }
+            next.insert(next.end(), synth_tokens.begin(), synth_tokens.end());
+            if (needs_replay_ || next != recalled_) {
+                recalled_ = std::move(next);
+                rebuild_sequence(false);
+            }
+            return plan;
         }
 
         const uint32_t z1_start = cfg_.w_pin;
@@ -830,23 +870,8 @@ public:
                 }
 
                 if (!mounted_via_dma) {
-                    uint32_t page_tok_count = 0;
-                    check_status(
-                        "mugen_get_page_tokens(count)",
-                        mugen_get_page_tokens(engine_, m.page_id, nullptr, 0, &page_tok_count));
-                    std::vector<uint32_t> page_toks(page_tok_count);
-                    if (page_tok_count > 0) {
-                        check_status(
-                            "mugen_get_page_tokens",
-                            mugen_get_page_tokens(
-                                engine_,
-                                m.page_id,
-                                page_toks.data(),
-                                page_tok_count,
-                                &page_tok_count));
-                        const uint32_t to_decode = std::min(page_tok_count, m.n_tokens);
-                        decode_contiguous_range(page_toks.data(), to_decode, m.slot_start, false);
-                    }
+                    const auto page = page_tokens(m);
+                    decode_contiguous_range(page.data(), static_cast<uint32_t>(page.size()), m.slot_start, false);
                 }
             }
             next_resident.push_back(ResidentMount{m.page_id, m.slot_start, m.n_tokens});
@@ -926,8 +951,11 @@ public:
         size_t cursor = 0;
         size_t byte_cursor = 0;
         while (cursor < n_tokens) {
-            const uint32_t chunk_len =
-                static_cast<uint32_t>(std::min<size_t>(n_tokens - cursor, chunk_cap));
+            uint32_t chunk_len = static_cast<uint32_t>(std::min<size_t>(n_tokens - cursor, chunk_cap));
+            // Bound a contiguous step to one write, optionally after a single eviction.
+            if (contiguous() && active_ring_tokens_.size() < cfg_.w_ring) {
+                chunk_len = std::min(chunk_len, cfg_.w_ring - static_cast<uint32_t>(active_ring_tokens_.size()));
+            }
             const bool is_final_chunk = (cursor + chunk_len == n_tokens);
 
             size_t chunk_bytes = 0;
@@ -946,20 +974,35 @@ public:
 
             uint32_t ev = 0;
             uint32_t sh = 0;
-            check_status(
-                "mugen_step_ring_with_token_texts",
-                mugen_step_ring_with_token_texts(
-                    engine_,
-                    tokens + cursor,
-                    chunk_lens_ptr,
-                    chunk_len,
-                    chunk_text_ptr,
-                    chunk_bytes,
-                    &ev,
-                    &sh));
-            sum_evicted += ev;
-            sum_shifted += sh;
+            const auto commit = [&]() {
+                check_status(
+                    "mugen_step_ring_with_token_texts",
+                    mugen_step_ring_with_token_texts(
+                        engine_, tokens + cursor, chunk_lens_ptr, chunk_len, chunk_text_ptr, chunk_bytes, &ev, &sh));
+                sum_evicted += ev;
+                sum_shifted += sh;
+            };
 
+            if (contiguous()) {
+                // A ring step may durably publish both a page and its new tail.
+                // Decode first so a failed write never appears in a reopened session.
+                try {
+                    append_contiguous(tokens + cursor, chunk_len, compute_last_logit && is_final_chunk);
+                    commit();
+                } catch (...) {
+                    // Backend state may already have advanced. Resume from the last committed tail.
+                    close();
+                    throw;
+                }
+                for (uint32_t j = 0; j < chunk_len; ++j) {
+                    push_recent_query_token(tokens[cursor + j]);
+                }
+                cursor += chunk_len;
+                byte_cursor += chunk_bytes;
+                continue;
+            }
+
+            commit();
             uint32_t n_actions = 0;
             check_status(
                 "mugen_get_last_ring_actions(count)",
@@ -1160,6 +1203,9 @@ public:
         }
         const mugen_turn_plan_t plan =
             repack_zone1(prompt_tokens.data(), static_cast<uint32_t>(prompt_tokens.size()));
+        // Start stream queries at this prompt. A restored document tail can
+        // otherwise displace the selected page halfway through the answer.
+        recent_query_tail_.clear();
         (void)ingest_streaming_tokens_with_pieces(
             prompt_tokens.data(),
             prompt_piece_lens.empty() ? nullptr : prompt_piece_lens.data(),
@@ -1227,6 +1273,13 @@ private:
                 "LlamaBackendCallbacks requires decode_tokens_at_positions, kv_seq_rm, and kv_seq_add",
                 MUGEN_ERR_NULL_PTR);
         }
+        if (cb.mode_b_layout != ModeBLayout::FixedSlots &&
+            (cb.tap_layer_pre_rope_kv || cb.write_kv_slots || cb.kv_seq_shift_unit_gain)) {
+            throw MugenException("direct KV callbacks require fixed slots", MUGEN_ERR_INVALID_CONFIG);
+        }
+        if (cb.mode_b_layout == ModeBLayout::ContiguousShift && cb.backend_has_non_unit_shift_gain) {
+            throw MugenException("contiguous shift requires unit gain", MUGEN_ERR_INVALID_CONFIG);
+        }
         const bool can_preserve_v_with_unit_gain =
             static_cast<bool>(cb.kv_seq_shift_unit_gain) ||
             (static_cast<bool>(cb.tap_layer_pre_rope_kv) && static_cast<bool>(cb.write_kv_slots));
@@ -1258,6 +1311,66 @@ private:
             }
         }
         return false;
+    }
+
+    std::vector<uint32_t> page_tokens(const mugen_page_mount_t& mount) const {
+        uint32_t count = 0;
+        check_status("mugen_get_page_tokens(count)",
+                     mugen_get_page_tokens(engine_, mount.page_id, nullptr, 0, &count));
+        std::vector<uint32_t> tokens(count);
+        if (count > 0) {
+            check_status("mugen_get_page_tokens",
+                         mugen_get_page_tokens(engine_, mount.page_id, tokens.data(), count, &count));
+            tokens.resize(std::min(count, mount.n_tokens));
+        }
+        return tokens;
+    }
+
+    bool contiguous() const noexcept {
+        return callbacks_.mode_b_layout != ModeBLayout::FixedSlots;
+    }
+
+    void rebuild_sequence(bool compute_last_logit) {
+        // Hybrid models cannot roll back a suffix of recurrent state. Remove
+        // the entire sequence, then prefill only the occupied slots in order.
+        try {
+            if (!callbacks_.kv_seq_rm(callbacks_.seq_id, 0, -1)) {
+                throw std::runtime_error("backend failed to reset sequence");
+            }
+            std::vector<uint32_t> live(pinned_);
+            live.insert(live.end(), recalled_.begin(), recalled_.end());
+            live.insert(live.end(), active_ring_tokens_.begin(), active_ring_tokens_.end());
+            decode_contiguous_range(live.data(), static_cast<uint32_t>(live.size()), 0, compute_last_logit);
+            needs_replay_ = false;
+        } catch (...) {
+            close();
+            throw;
+        }
+    }
+
+    void append_contiguous(const uint32_t* tokens, uint32_t count, bool compute_last_logit) {
+        const auto start = static_cast<uint32_t>(pinned_.size() + recalled_.size());
+        if (active_ring_tokens_.size() == cfg_.w_ring) {
+            const uint32_t drop = cfg_.evict_batch_pages * cfg_.page_tokens;
+            active_ring_tokens_.erase(active_ring_tokens_.begin(), active_ring_tokens_.begin() + drop);
+            if (callbacks_.mode_b_layout == ModeBLayout::ContiguousReplay) {
+                needs_replay_ = true;
+            } else if (!needs_replay_) {
+                if (!callbacks_.kv_seq_rm(callbacks_.seq_id, start, start + drop)) {
+                    throw std::runtime_error("backend failed to evict contiguous ring");
+                }
+                if (!active_ring_tokens_.empty()) {
+                    callbacks_.kv_seq_add(callbacks_.seq_id, start + drop, start + cfg_.w_ring,
+                                          -static_cast<int32_t>(drop));
+                }
+            }
+        }
+        if (needs_replay_) {
+            rebuild_sequence(false);
+        }
+        const auto pos = start + static_cast<uint32_t>(active_ring_tokens_.size());
+        decode_contiguous_range(tokens, count, pos, compute_last_logit);
+        active_ring_tokens_.insert(active_ring_tokens_.end(), tokens, tokens + count);
     }
 
     void push_recent_query_token(uint32_t tok) {
@@ -1301,6 +1414,9 @@ private:
     bool tapped_any_layer_ = false;
     std::deque<uint32_t> recent_query_tail_{};
     std::deque<uint32_t> active_ring_tokens_{};
+    std::vector<uint32_t> pinned_{};
+    std::vector<uint32_t> recalled_{};
+    bool needs_replay_ = false;
 };
 
 }  // namespace llamacpp
