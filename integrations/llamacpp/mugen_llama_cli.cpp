@@ -325,6 +325,30 @@ TokenizedChunk tokenize_chunk_with_pieces(
     return res;
 }
 
+TokenizedChunk tokenize_turn(
+    const llama_vocab* vocab, const std::string& prompt, bool lfm3_chat, bool has_history) {
+    if (!lfm3_chat) {
+        const std::string turn = "\nUser: " + prompt + "\nAssistant:";
+        return tokenize_chunk_with_pieces(vocab, turn.data(), turn.size(), false, true);
+    }
+
+    // Retrieved text and the ring tail follow the pinned user header. Only
+    // interpret control tokens in the template, never in the user's text.
+    TokenizedChunk turn;
+    const auto append = [&](const std::string& text, bool special) {
+        const auto part = tokenize_chunk_with_pieces(vocab, text.data(), text.size(), false, special);
+        turn.tokens.insert(turn.tokens.end(), part.tokens.begin(), part.tokens.end());
+        turn.piece_lens.insert(turn.piece_lens.end(), part.piece_lens.begin(), part.piece_lens.end());
+        turn.concat_pieces += part.concat_pieces;
+    };
+    if (has_history) {
+        append("<|im_end|>\n<|im_start|>user\n", true);
+    }
+    append(prompt, false);
+    append("<|im_end|>\n<|im_start|>assistant\n<think></think>", true);
+    return turn;
+}
+
 uint64_t compute_vocab_fingerprint(const llama_vocab* vocab) {
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
     const int32_t bos = llama_vocab_bos(vocab);
@@ -588,10 +612,16 @@ int main(int argc, char** argv) {
         mcfg.page_tokens = opt.page_tokens;
         mcfg.quant_type = opt.quant_type;
         std::string model_rope_scaling_meta;
+        bool lfm3_chat = false;
         {
             char arch_buf[64] = {0};
             if (llama_model_meta_val_str(model, "general.architecture", arch_buf, sizeof(arch_buf)) > 0) {
                 const std::string arch(arch_buf);
+                if (arch == "lfm3") {
+                    const char* tmpl = llama_model_chat_template(model, nullptr);
+                    lfm3_chat = tmpl && std::strstr(tmpl, "<|im_start|>") &&
+                                std::strstr(tmpl, "<|im_end|>") && std::strstr(tmpl, "<think></think>");
+                }
                 char scale_type_buf[64] = {0};
                 const std::string scale_type_key = arch + ".rope.scaling.type";
                 if (llama_model_meta_val_str(
@@ -763,6 +793,9 @@ int main(int argc, char** argv) {
                   vocab_hash,
                   std::move(cb));
 
+        if (lfm3_chat) {
+            opt.system_prompt = "<|im_start|>system\n" + opt.system_prompt + "<|im_end|>\n<|im_start|>user\n";
+        }
         const TokenizedChunk sys_tc = tokenize_chunk_with_pieces(
             vocab,
             opt.system_prompt.data(),
@@ -776,6 +809,9 @@ int main(int argc, char** argv) {
             sys_all.insert(sys_all.begin(), pad_tok);
         }
         if (sys_all.size() > mcfg.w_pin) {
+            if (lfm3_chat) {
+                throw std::runtime_error("LFM3 chat header exceeds --w-pin; shorten --system or increase --w-pin");
+            }
             sys_all.resize(mcfg.w_pin);
         }
         std::vector<uint32_t> sink_slice(sys_all.begin(), sys_all.begin() + mcfg.sink_tokens);
@@ -794,9 +830,11 @@ int main(int argc, char** argv) {
                 physical_window);
         }
 
+        bool has_history = restored_tail > 0 || restored_info.first > 0;
         if (!opt.ingest_file.empty()) {
             const IngestSummary stats =
                 stream_ingest_file_chunked(opt.ingest_file, vocab, controller);
+            has_history = has_history || stats.total_tokens > 0;
             controller.flush_session();
             std::fprintf(
                 stderr,
@@ -808,13 +846,7 @@ int main(int argc, char** argv) {
         }
 
         if (!opt.prompt.empty()) {
-            const std::string formatted_turn = "\nUser: " + opt.prompt + "\nAssistant:";
-            const TokenizedChunk prompt_tc = tokenize_chunk_with_pieces(
-                vocab,
-                formatted_turn.data(),
-                formatted_turn.size(),
-                false,
-                true);
+            const auto prompt_tc = tokenize_turn(vocab, opt.prompt, lfm3_chat, has_history);
             const mugen_turn_plan_t plan = controller.prepare_turn_and_decode_prompt(
                 prompt_tc.tokens,
                 prompt_tc.piece_lens,
@@ -836,6 +868,10 @@ int main(int argc, char** argv) {
             }
 
             mugen::llamacpp::Utf8IncrementalAssembler stdout_utf8;
+            // LFM3 can still emit a reasoning prefix in non-thinking mode.
+            // Hold at most one ring until the answer boundary or end of generation.
+            bool awaiting_answer = lfm3_chat;
+            std::string pending;
             for (uint32_t step = 0; step < opt.max_new_tokens; ++step) {
                 const llama_token next_tok = llama_sampler_sample(sampler, ctx, -1);
                 if (llama_vocab_is_eog(vocab, next_tok)) {
@@ -845,7 +881,18 @@ int main(int argc, char** argv) {
                 const std::string raw_piece = token_to_piece(vocab, next_tok);
                 const std::string complete_utf8 =
                     stdout_utf8.push_bytes(raw_piece.data(), raw_piece.size());
-                if (!complete_utf8.empty()) {
+                if (lfm3_chat && raw_piece == "</think>") {
+                    pending.clear();
+                    awaiting_answer = false;
+                } else if (awaiting_answer) {
+                    pending += complete_utf8;
+                    if (step + 1 == mcfg.w_ring) {
+                        std::fwrite(pending.data(), 1, pending.size(), stdout);
+                        std::fflush(stdout);
+                        pending.clear();
+                        awaiting_answer = false;
+                    }
+                } else if (!complete_utf8.empty()) {
                     std::fwrite(complete_utf8.data(), 1, complete_utf8.size(), stdout);
                     std::fflush(stdout);
                 }
@@ -857,7 +904,7 @@ int main(int argc, char** argv) {
                     (void)controller.ingest_streaming_tokens(&tok_u32, 1, raw_piece, false);
                 }
             }
-            const std::string trailing = stdout_utf8.flush_incomplete();
+            const std::string trailing = pending + stdout_utf8.flush_incomplete();
             if (!trailing.empty()) {
                 std::fwrite(trailing.data(), 1, trailing.size(), stdout);
             }
