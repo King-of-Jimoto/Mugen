@@ -4,7 +4,7 @@ description = "C11 FFI boundary and async background eviction/prefetch worker fo
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [lib]
 name = "mugen_ffi"
