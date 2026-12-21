@@ -514,6 +514,8 @@ struct LlamaBackendCallbacks {
     /// Contiguous layouts own the sequence and use kv_seq_rm(seq_id, 0, -1)
     /// to reset it. Only ContiguousShift moves surviving KV on ring eviction.
     ModeBLayout mode_b_layout = ModeBLayout::FixedSlots;
+    /// Use spare prefix capacity for evicted prompt and answer tokens during contiguous replay.
+    bool retain_turn_on_replay = false;
 };
 
 struct StepTokenOutcome {
@@ -573,6 +575,7 @@ public:
           active_ring_tokens_(std::move(other.active_ring_tokens_)),
           pinned_(std::move(other.pinned_)),
           recalled_(std::move(other.recalled_)),
+          turn_(std::move(other.turn_)),
           needs_replay_(other.needs_replay_) {
         other.engine_ = nullptr;
     }
@@ -590,6 +593,7 @@ public:
             active_ring_tokens_ = std::move(other.active_ring_tokens_);
             pinned_ = std::move(other.pinned_);
             recalled_ = std::move(other.recalled_);
+            turn_ = std::move(other.turn_);
             needs_replay_ = other.needs_replay_;
             other.engine_ = nullptr;
         }
@@ -1201,6 +1205,12 @@ public:
         if (!prompt_piece_lens.empty() && prompt_piece_lens.size() != prompt_tokens.size()) {
             throw MugenException("prompt_piece_lens.size() != prompt_tokens.size()", MUGEN_ERR_INVALID_CONFIG);
         }
+        if (callbacks_.retain_turn_on_replay && callbacks_.mode_b_layout == ModeBLayout::ContiguousReplay) {
+            needs_replay_ = needs_replay_ || !turn_.tokens.empty();
+            turn_ = {};
+            turn_.prompt = prompt_tokens.size();
+            turn_.skip = active_ring_tokens_.size();
+        }
         const mugen_turn_plan_t plan =
             repack_zone1(prompt_tokens.data(), static_cast<uint32_t>(prompt_tokens.size()));
         // Start stream queries at this prompt. A restored document tail can
@@ -1237,7 +1247,9 @@ public:
                 &should_repack,
                 &reason));
 
-        if (allow_mid_stream_repack && should_repack != 0) {
+        // Once the turn itself is on disk, reselecting its pages can replay
+        // the same answer twice. Keep the last selection until the next turn.
+        if (allow_mid_stream_repack && should_repack != 0 && turn_.tokens.empty()) {
             std::vector<uint32_t> query(recent_query_tail_.begin(), recent_query_tail_.end());
             query.push_back(sampled_token);
             (void)repack_zone1(query.data(), static_cast<uint32_t>(query.size()));
@@ -1339,6 +1351,7 @@ private:
             }
             std::vector<uint32_t> live(pinned_);
             live.insert(live.end(), recalled_.begin(), recalled_.end());
+            live.insert(live.end(), turn_.tokens.begin(), turn_.tokens.end());
             live.insert(live.end(), active_ring_tokens_.begin(), active_ring_tokens_.end());
             decode_contiguous_range(live.data(), static_cast<uint32_t>(live.size()), 0, compute_last_logit);
             needs_replay_ = false;
@@ -1348,10 +1361,35 @@ private:
         }
     }
 
+    void retain_evicted_turn(size_t drop) {
+        const size_t capacity = cfg_.w_pin - pinned_.size();
+        if (turn_.prompt == 0 || capacity == 0) {
+            return;
+        }
+        const size_t skip = std::min(drop, turn_.skip);
+        turn_.skip -= skip;
+        auto& saved = turn_.tokens;
+        saved.insert(saved.end(), active_ring_tokens_.begin() + skip, active_ring_tokens_.begin() + drop);
+        // Keep both chat boundaries when the prompt spans multiple evictions.
+        // Only trim prompt tokens already evicted, never the live ring suffix.
+        const size_t prompt_budget = (capacity + 1) / 2;
+        const size_t saved_prompt = std::min(turn_.prompt, saved.size());
+        if (saved_prompt > prompt_budget) {
+            const size_t trim = saved_prompt - prompt_budget;
+            const auto middle = saved.begin() + prompt_budget / 2;
+            saved.erase(middle, middle + trim);
+            turn_.prompt -= trim;
+        }
+        if (saved.size() > capacity) {
+            saved.erase(saved.begin() + turn_.prompt, saved.end() - (capacity - turn_.prompt));
+        }
+    }
+
     void append_contiguous(const uint32_t* tokens, uint32_t count, bool compute_last_logit) {
         const auto start = static_cast<uint32_t>(pinned_.size() + recalled_.size());
         if (active_ring_tokens_.size() == cfg_.w_ring) {
             const uint32_t drop = cfg_.evict_batch_pages * cfg_.page_tokens;
+            retain_evicted_turn(drop);
             active_ring_tokens_.erase(active_ring_tokens_.begin(), active_ring_tokens_.begin() + drop);
             if (callbacks_.mode_b_layout == ModeBLayout::ContiguousReplay) {
                 needs_replay_ = true;
@@ -1368,7 +1406,7 @@ private:
         if (needs_replay_) {
             rebuild_sequence(false);
         }
-        const auto pos = start + static_cast<uint32_t>(active_ring_tokens_.size());
+        const auto pos = start + static_cast<uint32_t>(turn_.tokens.size() + active_ring_tokens_.size());
         decode_contiguous_range(tokens, count, pos, compute_last_logit);
         active_ring_tokens_.insert(active_ring_tokens_.end(), tokens, tokens + count);
     }
@@ -1416,6 +1454,11 @@ private:
     std::deque<uint32_t> active_ring_tokens_{};
     std::vector<uint32_t> pinned_{};
     std::vector<uint32_t> recalled_{};
+    struct TurnReplay {
+        size_t skip = 0;
+        size_t prompt = 0;
+        std::vector<uint32_t> tokens;
+    } turn_{};
     bool needs_replay_ = false;
 };
 
