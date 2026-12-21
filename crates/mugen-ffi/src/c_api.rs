@@ -227,6 +227,7 @@ pub struct MugenEngine {
     last_turn_mounts: Vec<MugenPageMountC>,
     last_turn_synth_tokens: Vec<u32>,
     selected_builtin_pages: Vec<PageId>,
+    vocab_piece_cache: HashMap<TokenId, Box<[u8]>>,
     tapped_tensors: u64,
     step_tick: u64,
 }
@@ -255,6 +256,20 @@ impl MugenEngine {
 }
 
 impl MugenEngine {
+    fn reconstruct_query_utf8(&self, query: &[TokenId]) -> Option<String> {
+        let mut raw = Vec::new();
+        for t in query {
+            if let Some(piece) = self.vocab_piece_cache.get(t) {
+                raw.extend_from_slice(piece);
+            }
+        }
+        if raw.is_empty() {
+            None
+        } else {
+            Some(String::from_utf8_lossy(&raw).into_owned())
+        }
+    }
+
     fn combined_ring_tail_entries(&self) -> Vec<(TokenId, Vec<u8>)> {
         self.ring_token_fifo
             .iter()
@@ -433,6 +448,7 @@ pub unsafe extern "C" fn mugen_engine_create(
             last_turn_mounts: Vec::new(),
             last_turn_synth_tokens: Vec::new(),
             selected_builtin_pages: Vec::new(),
+            vocab_piece_cache: HashMap::new(),
             tapped_tensors: 0,
             step_tick: 0,
         });
@@ -535,13 +551,29 @@ pub unsafe extern "C" fn mugen_engine_open_session(
         let mut page_tokens_store: HashMap<PageId, Box<[TokenId]>> = HashMap::new();
         let mut any_warm = false;
 
+        let mut vocab_piece_cache: HashMap<TokenId, Box<[u8]>> = HashMap::new();
+        for (tok, piece) in &unreplayed_tail {
+            if !piece.is_empty() {
+                vocab_piece_cache
+                    .entry(*tok)
+                    .or_insert_with(|| piece.clone().into_boxed_slice());
+            }
+        }
+
         for rp in store.restored_pages() {
             page_tokens_store.insert(rp.page_id, rp.tokens.clone().into_boxed_slice());
             if rp.tier == TierState::WarmKv {
                 warm_page_set.insert(rp.page_id);
                 any_warm = true;
             }
-            builtin_selector.on_page_evicted(rp.page_id, &rp.tokens, 1.0, rp.tier, rp.unix_ts);
+            let text_opt = if rp.utf8_text.is_empty() {
+                None
+            } else {
+                Some(rp.utf8_text.as_str())
+            };
+            builtin_selector.on_page_evicted_with_text(
+                rp.page_id, &rp.tokens, text_opt, 1.0, rp.tier, rp.unix_ts,
+            );
             if rp.tier == TierState::ColdTok {
                 builtin_selector.attach_cold_tokens(rp.page_id, rp.tokens.clone());
             }
@@ -576,6 +608,7 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             last_turn_mounts: Vec::new(),
             last_turn_synth_tokens: Vec::new(),
             selected_builtin_pages: Vec::new(),
+            vocab_piece_cache,
             tapped_tensors: 0,
             step_tick: initial_tick,
         });
@@ -1498,6 +1531,11 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
                             }
                             piece
                         };
+                        if !final_piece.is_empty() {
+                            eng.vocab_piece_cache
+                                .entry(t)
+                                .or_insert_with(|| final_piece.clone().into_boxed_slice());
+                        }
                         next_fifo.push_back((t, final_piece));
                     }
                     tok_cursor = end;
@@ -1612,8 +1650,13 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
                 t
             };
 
+            let ev_text = if sp.utf8.is_empty() {
+                None
+            } else {
+                Some(sp.utf8.as_str())
+            };
             eng.builtin_selector
-                .on_page_evicted(sp.page_id, &sp.toks, 1.0, tier, now_ts);
+                .on_page_evicted_with_text(sp.page_id, &sp.toks, ev_text, 1.0, tier, now_ts);
             if tier == TierState::ColdTok {
                 eng.builtin_selector
                     .attach_cold_tokens(sp.page_id, sp.toks.clone());
@@ -1913,7 +1956,10 @@ unsafe fn prepare_zone1(
         let raw_candidates = if let Some(candidates) = plugin_candidates {
             candidates
         } else {
-            let ranked = eng.builtin_selector.rank_pages(query, now_ts);
+            let query_utf8 = eng.reconstruct_query_utf8(query);
+            let ranked =
+                eng.builtin_selector
+                    .rank_pages_with_text(query, query_utf8.as_deref(), now_ts);
             let limit = (eng.config.swap_capacity_pages() as usize).min(16);
             let winners = &ranked[..ranked.len().min(limit)];
             if stream && !eng.selected_builtin_pages.is_empty() {
@@ -3337,5 +3383,96 @@ mod tests {
 
             mugen_engine_destroy(eng);
         }
+    }
+
+    #[test]
+    fn fw08_open_session_rebuilds_idf_and_subword_index_deterministically() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mugen_fw08_test_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dir_c = std::ffi::CString::new(tmp.to_str().unwrap()).unwrap();
+
+        let mut cfg = MugenConfigC {
+            w_pin: 64,
+            w_swap: 128,
+            w_ring: 128,
+            sink_tokens: 16,
+            evict_batch_pages: 1,
+            n_layer: 2,
+            n_head_kv: 2,
+            head_dim: 32,
+            page_tokens: 32,
+            quant_type: QuantType::Q8_0 as u8,
+            rope_freq_base: 10_000.0,
+            rope_freq_scale: 1.0,
+        };
+        let mut eng: *mut MugenEngine = ptr::null_mut();
+        assert_eq!(
+            unsafe { mugen_engine_open_session(&cfg, dir_c.as_ptr(), ptr::null(), 0x42, &mut eng) },
+            MugenStatus::Ok
+        );
+
+        // Push 6 pages (192 tokens) so 4 pages evict to SSD with UTF-8 numeric text
+        for p in 0..6u32 {
+            let toks: Vec<u32> = (0..32).map(|k| 1000 + p * 100 + k).collect();
+            let txt = if p == 1 {
+                "契約上限は 278,528 件です                                "
+            } else {
+                "定型議事録フィラーデータ 100,000 件                     "
+            };
+            let mut lens = vec![0u32; toks.len()];
+            lens[0] = txt.len() as u32;
+            let mut ev = 0u32;
+            let mut sh = 0u32;
+            assert_eq!(
+                unsafe {
+                    mugen_step_ring_with_token_texts(
+                        eng,
+                        toks.as_ptr(),
+                        lens.as_ptr(),
+                        toks.len() as u32,
+                        txt.as_ptr().cast::<c_char>(),
+                        txt.len(),
+                        &mut ev,
+                        &mut sh,
+                    )
+                },
+                MugenStatus::Ok
+            );
+        }
+        assert_eq!(unsafe { mugen_engine_flush_session(eng) }, MugenStatus::Ok);
+
+        let query_toks = [9991u32, 9992u32];
+        let before_ranked = unsafe { &*eng }.builtin_selector.rank_pages_with_text(
+            &query_toks,
+            Some("278528件"),
+            2_000_000_000,
+        );
+        assert_eq!(before_ranked[0].0, 1);
+        unsafe { mugen_engine_destroy(eng) };
+
+        let mut reopened: *mut MugenEngine = ptr::null_mut();
+        cfg.quant_type = QuantType::Q8_0 as u8;
+        assert_eq!(
+            unsafe {
+                mugen_engine_open_session(&cfg, dir_c.as_ptr(), ptr::null(), 0x42, &mut reopened)
+            },
+            MugenStatus::Ok
+        );
+        let after_ranked = unsafe { &*reopened }.builtin_selector.rank_pages_with_text(
+            &query_toks,
+            Some("278528件"),
+            2_000_000_000,
+        );
+        assert_eq!(
+            before_ranked, after_ranked,
+            "F-W08: bit-exact ranking parity across reopen"
+        );
+        unsafe { mugen_engine_destroy(reopened) };
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
