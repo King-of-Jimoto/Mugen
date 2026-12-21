@@ -1832,6 +1832,7 @@ unsafe fn prepare_zone1(
 
         let stream = matches!(request, Some((true, _)));
         if stream && !eng.repack_gate.can_repack_thinking() {
+            eng.repack_gate.cancel_pre_think_cooldown();
             return MugenStatus::Ok;
         }
         if matches!(request, Some((false, _))) {

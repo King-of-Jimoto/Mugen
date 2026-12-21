@@ -283,6 +283,14 @@ impl StreamRepackGate {
         self.in_think_block && !self.answer_started
     }
 
+    /// A trigger skipped before thinking did not run a selection. Keep
+    /// the next opening tag eligible, including a partially received tag.
+    pub fn cancel_pre_think_cooldown(&mut self) {
+        if !self.in_think_block && !self.answer_started {
+            self.tokens_since_last_trigger = self.cooldown_tokens;
+        }
+    }
+
     pub fn reset_session(&mut self) {
         self.answer_started = false;
         self.tokens_since_last_trigger = self.cooldown_tokens;

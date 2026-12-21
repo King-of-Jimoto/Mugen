@@ -728,6 +728,8 @@ int main() {
         require_true(found_needle_in_zone1, "Page 2 needle token 77000 physically present in Zone 1");
 
         // Stream split `<thi` + `nk>` + split multi-byte UTF-8 `'あ' = E3 81 + 82` (`D53-1`)!
+        const auto newline = ctrl2.step_generated_token(91000u, "\n", true, true);
+        require_true(!newline.repacked_zone1, "pre-thinking delimiter leaves the mount unchanged");
         const auto s1 = ctrl2.step_generated_token(91001u, "<thi", true, true);
         require_true(!s1.repacked_zone1, "<thi prefix does not trigger repack yet");
         const auto s2 = ctrl2.step_generated_token(91002u, "nk>", true, true);
