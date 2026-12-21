@@ -145,11 +145,16 @@ fn mix_bigram(prev_hash: u64, curr_hash: u64) -> u64 {
     splitmix64(prev_hash.rotate_left(17) ^ curr_hash ^ BIGRAM_MIX_SEED)
 }
 
+// Two bits per token and bigram saturate the 64-bit descriptor on
+// large pages. Keep a wider filter in the in-memory index for those pages.
+type WideBloom = [u64; 32];
+
 #[inline]
-fn insert_bloom64(bloom: &mut u64, shingle_hash: u64) {
-    let bit_a = splitmix64(shingle_hash ^ BLOOM_SEED_A) & 63;
-    let bit_b = splitmix64(shingle_hash ^ BLOOM_SEED_B) & 63;
-    *bloom |= (1u64 << bit_a) | (1u64 << bit_b);
+fn insert_bloom(bloom: &mut WideBloom, shingle_hash: u64) {
+    for seed in [BLOOM_SEED_A, BLOOM_SEED_B] {
+        let hash = splitmix64(shingle_hash ^ seed) as usize;
+        bloom[(hash >> 6) % bloom.len()] |= 1u64 << (hash & 63);
+    }
 }
 
 #[inline]
@@ -188,8 +193,8 @@ fn compute_sketch(
     tokens: &[TokenId],
     stop_tokens: &HashSet<TokenId>,
     collapse_adjacent_duplicates: bool,
-) -> (u64, [u64; MINHASH_SKETCHES]) {
-    let mut bloom = 0u64;
+) -> (WideBloom, [u64; MINHASH_SKETCHES]) {
+    let mut bloom = WideBloom::default();
     let mut sketches = [u64::MAX; MINHASH_SKETCHES];
     let mut prev_tok: Option<TokenId> = None;
     let mut prev_hash: Option<u64> = None;
@@ -202,12 +207,12 @@ fn compute_sketch(
             continue;
         }
         let h = hash_token(tok);
-        insert_bloom64(&mut bloom, h);
+        insert_bloom(&mut bloom, h);
         update_minhash(&mut sketches, h);
 
         if let Some(ph) = prev_hash {
             let bg = mix_bigram(ph, h);
-            insert_bloom64(&mut bloom, bg);
+            insert_bloom(&mut bloom, bg);
             update_minhash(&mut sketches, bg);
         }
 
@@ -242,6 +247,7 @@ fn recency_decay(entry_ts: i64, now_ts: i64, half_life_secs: f64) -> f32 {
 pub struct BuiltinMinHashSelector {
     config: SelectorConfig,
     descriptors: Vec<PageDescriptor>,
+    wide_filters: HashMap<PageId, WideBloom>,
     page_ids: Vec<PageId>,
     index: HashMap<PageId, usize>,
     cold_tokens: HashMap<PageId, Vec<TokenId>>,
@@ -279,13 +285,10 @@ impl BuiltinMinHashSelector {
     fn score_descriptor(
         &self,
         desc: &PageDescriptor,
-        query_bloom: u64,
-        query_bloom_pop: f32,
+        bloom_overlap: f32,
         query_minhash: &[u64; MINHASH_SKETCHES],
         now_unix_ts: i64,
     ) -> Option<f32> {
-        let intersection = (desc.bloom64 & query_bloom).count_ones() as f32;
-        let bloom_overlap = intersection / query_bloom_pop;
         if !bloom_overlap.is_finite() || bloom_overlap < self.config.min_bloom_overlap {
             return None;
         }
@@ -327,21 +330,25 @@ impl BuiltinMinHashSelector {
             &self.config.stop_tokens,
             self.config.collapse_adjacent_duplicates,
         );
-        let query_bloom_pop = query_bloom.count_ones();
+        let query_bloom_pop: u32 = query_bloom.iter().map(|w| w.count_ones()).sum();
         if query_bloom_pop == 0 {
             return Vec::new();
         }
-        let query_bloom_pop_f32 = query_bloom_pop as f32;
+        let folded = query_bloom.iter().fold(0, |acc, word| acc | word);
 
         let mut scored: Vec<(usize, f32)> = Vec::new();
         for (idx, desc) in self.descriptors.iter().enumerate() {
-            if let Some(score) = self.score_descriptor(
-                desc,
-                query_bloom,
-                query_bloom_pop_f32,
-                &query_minhash,
-                now_unix_ts,
-            ) {
+            let overlap = if let Some(filter) = self.wide_filters.get(&self.page_ids[idx]) {
+                let hits: u32 = filter
+                    .iter()
+                    .zip(&query_bloom)
+                    .map(|(page, query)| (page & query).count_ones())
+                    .sum();
+                hits as f32 / query_bloom_pop as f32
+            } else {
+                (desc.bloom64 & folded).count_ones() as f32 / folded.count_ones() as f32
+            };
+            if let Some(score) = self.score_descriptor(desc, overlap, &query_minhash, now_unix_ts) {
                 scored.push((idx, score));
             }
         }
@@ -388,11 +395,17 @@ impl PageSelector for BuiltinMinHashSelector {
         tier: TierState,
         unix_ts: i64,
     ) {
-        let (bloom64, minhash) = compute_sketch(
+        let (bloom, minhash) = compute_sketch(
             tokens,
             &self.config.stop_tokens,
             self.config.collapse_adjacent_duplicates,
         );
+        let bloom64 = bloom.iter().fold(0, |acc, word| acc | word);
+        if tokens.len() > 64 {
+            self.wide_filters.insert(page_id, bloom);
+        } else {
+            self.wide_filters.remove(&page_id);
+        }
         let desc = PageDescriptor {
             minhash,
             bloom64,
@@ -441,6 +454,20 @@ impl PageSelector for BuiltinMinHashSelector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saturated_pages_still_rank_matching_phrases_above_recent_noise() {
+        let mut selector = BuiltinMinHashSelector::new();
+        let query: Vec<_> = (10000..10016).collect();
+        let mut page: Vec<_> = (0..512).collect();
+        page[250..266].copy_from_slice(&query);
+        selector.on_page_evicted(0, &page, 1.0, TierState::ColdTok, 100);
+        for id in 1..64 {
+            let noise: Vec<_> = (0..512).map(|i| i + id * 1000 + 20000).collect();
+            selector.on_page_evicted(id.into(), &noise, 1.0, TierState::ColdTok, 101);
+        }
+        assert_eq!(selector.rank_pages(&query, 102)[0].0, 0);
+    }
 
     #[test]
     fn descriptor_fits_in_cache_line_and_recalls_10k_needle() {
