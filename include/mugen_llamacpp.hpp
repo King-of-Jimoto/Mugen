@@ -1424,12 +1424,15 @@ private:
         // entire evicted page in place without any KV operation.
         const size_t capacity = cfg_.w_pin + cfg_.w_swap - start;
         auto& saved = turn_.tokens;
+        if (saved.size() <= capacity) {
+            return;
+        }
         // Keep both chat boundaries when the prompt spans multiple evictions.
         // Only trim prompt tokens already evicted, never the live ring suffix.
         const size_t prompt_budget = (capacity + 1) / 2;
         const size_t saved_prompt = std::min(turn_.prompt, saved.size());
         if (saved_prompt > prompt_budget) {
-            const size_t trim = saved_prompt - prompt_budget;
+            const size_t trim = std::min(saved_prompt - prompt_budget, saved.size() - capacity);
             const auto middle = saved.begin() + prompt_budget / 2;
             discard_range(start + prompt_budget / 2, trim, end);
             saved.erase(middle, middle + trim);

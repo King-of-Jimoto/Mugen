@@ -609,6 +609,11 @@ int main() {
             resumed.prepare_turn_and_decode_prompt(long_prompt);
             for (uint32_t i = 0; i < 127; ++i) {
                 resumed.step_generated_token(92000 + i, " ", false);
+                if (i == 30) {
+                    require_true(backend.live_cells() == 107 && backend.cells().at(33).token_id == 91021 &&
+                                 backend.cells().at(75).token_id == 91063,
+                                 "preserve the full prompt while evicted tokens fit");
+                }
             }
             require_true(backend.live_cells() == 129 && backend.cells().at(12).token_id == 91000 &&
                          backend.cells().at(32).token_id == 91020 && backend.cells().at(33).token_id == 91043 &&
