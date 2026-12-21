@@ -1208,11 +1208,8 @@ public:
         if (callbacks_.retain_turn_on_replay && callbacks_.mode_b_layout == ModeBLayout::ContiguousReplay) {
             needs_replay_ = needs_replay_ || !turn_.tokens.empty();
             turn_ = {};
-            // Reserve at least half the spare space for recent output. When
-            // the prompt is large, keep its suffix including the assistant header.
-            const size_t capacity = cfg_.w_pin - pinned_.size();
-            turn_.prompt = std::min(prompt_tokens.size(), (capacity + 1) / 2);
-            turn_.skip = active_ring_tokens_.size() + prompt_tokens.size() - turn_.prompt;
+            turn_.prompt = prompt_tokens.size();
+            turn_.skip = active_ring_tokens_.size();
         }
         const mugen_turn_plan_t plan =
             repack_zone1(prompt_tokens.data(), static_cast<uint32_t>(prompt_tokens.size()));
@@ -1373,6 +1370,16 @@ private:
         turn_.skip -= skip;
         auto& saved = turn_.tokens;
         saved.insert(saved.end(), active_ring_tokens_.begin() + skip, active_ring_tokens_.begin() + drop);
+        // Keep both chat boundaries when the prompt spans multiple evictions.
+        // Only trim prompt tokens already evicted, never the live ring suffix.
+        const size_t prompt_budget = (capacity + 1) / 2;
+        const size_t saved_prompt = std::min(turn_.prompt, saved.size());
+        if (saved_prompt > prompt_budget) {
+            const size_t trim = saved_prompt - prompt_budget;
+            const auto middle = saved.begin() + prompt_budget / 2;
+            saved.erase(middle, middle + trim);
+            turn_.prompt -= trim;
+        }
         if (saved.size() > capacity) {
             saved.erase(saved.begin() + turn_.prompt, saved.end() - (capacity - turn_.prompt));
         }

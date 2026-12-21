@@ -596,6 +596,18 @@ int main() {
             resumed.prepare_turn_and_decode_prompt({90000});
             require_true(backend.live_cells() == 46 && backend.cells().at(12).token_id == 80028 &&
                          backend.cells().at(45).token_id == 90000, "next prompt clears temporary replay tokens");
+            std::vector<uint32_t> long_prompt;
+            for (uint32_t i = 0; i < 64; ++i) {
+                long_prompt.push_back(91000 + i);
+            }
+            resumed.prepare_turn_and_decode_prompt(long_prompt);
+            for (uint32_t i = 0; i < 63; ++i) {
+                resumed.step_generated_token(92000 + i, " ", false);
+            }
+            require_true(backend.live_cells() == 65 && backend.cells().at(12).token_id == 91000 &&
+                         backend.cells().at(16).token_id == 91004 && backend.cells().at(17).token_id == 91059 &&
+                         backend.cells().at(21).token_id == 91063 && backend.cells().at(22).token_id == 92020 &&
+                         backend.cells().at(64).token_id == 92062, "long prompt preserves both chat boundaries");
         }
     }
 
