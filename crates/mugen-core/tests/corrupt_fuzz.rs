@@ -48,6 +48,24 @@ fn fuzz_5000_random_and_mutated_binary_inputs_zero_panics() {
     });
     let valid_manifest_bytes = valid_idx.to_bytes();
 
+    let mut valid_v2_idx = valid_idx.clone();
+    valid_v2_idx.upsert(PageEntry {
+        page_id: 2,
+        logical_pos_start: 128,
+        kvpage_offset: 0,
+        kvpage_len: 0,
+        tok_offset: 64,
+        tok_count: 64,
+        tier: TierState::ColdTok,
+        unix_ts: 1_700_000_010,
+        minhash64: 101,
+        payload_crc32c: 0,
+    });
+    valid_v2_idx.set_persisted_max_warm_bytes(Some(64 << 20));
+    valid_v2_idx.set_key_sketch(1, [0xA5A5_5A5A_DEAD_BEEF, 0x0123_4567_89AB_CDEF]);
+    valid_v2_idx.set_key_sketch(2, [0xFEDC_BA98_7654_3210, 0xCAFE_BABE_1337_C0DE]);
+    let valid_v2_manifest_bytes = valid_v2_idx.to_bytes();
+
     let mut valid_page_store = PageBlockBuffer::new(sig, 4096).unwrap();
     let (slot_off, slot_crc) = valid_page_store.write_slot(0, &[0x5A; 256]).unwrap();
     let valid_page_bytes = valid_page_store.to_bytes().to_vec();
@@ -67,6 +85,9 @@ fn fuzz_5000_random_and_mutated_binary_inputs_zero_panics() {
 
     for cut in 0..valid_manifest_bytes.len() {
         assert!(ManifestIndex::from_bytes(&valid_manifest_bytes[..cut]).is_err());
+    }
+    for cut in 0..valid_v2_manifest_bytes.len() {
+        assert!(ManifestIndex::from_bytes(&valid_v2_manifest_bytes[..cut]).is_err());
     }
     for cut in 1..valid_wal.len() {
         if cut < 8 {
@@ -105,6 +126,14 @@ fn fuzz_5000_random_and_mutated_binary_inputs_zero_panics() {
         assert!(
             ManifestIndex::from_bytes(&m_mut).is_err(),
             "iter {iter}: bit flip at {bit_pos} must be caught by CRC/validation"
+        );
+
+        let mut v2_mut = valid_v2_manifest_bytes.clone();
+        let v2_bit = (rng.next_u64() as usize) % (v2_mut.len() * 8);
+        v2_mut[v2_bit / 8] ^= 1u8 << (v2_bit % 8);
+        assert!(
+            ManifestIndex::from_bytes(&v2_mut).is_err(),
+            "iter {iter}: v2 bit flip at {v2_bit} must be caught by CRC/validation"
         );
 
         // Flip random bit across either the 4KiB .mgpage header or the slot payload

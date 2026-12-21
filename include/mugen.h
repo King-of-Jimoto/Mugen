@@ -291,6 +291,15 @@ mugen_status_t mugen_materialize_mounted_page_kv(
     size_t          n_floats
 );
 
+mugen_status_t mugen_set_query_key_probe(
+    mugen_engine_t *engine,
+    uint16_t        layer_idx,
+    const float    *k_or_q_pre_ptr,
+    size_t          n_floats
+);
+
+mugen_status_t mugen_clear_query_key_probe(mugen_engine_t *engine);
+
 #ifdef __cplusplus
 }
 #endif
