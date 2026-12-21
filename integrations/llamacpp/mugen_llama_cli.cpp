@@ -656,7 +656,13 @@ int main(int argc, char** argv) {
         const int32_t n_vocab_probe = llama_vocab_n_tokens(vocab);
         uint32_t probe_toks[3] = {0, 1, 2};
         mugen::llamacpp::KvShiftProbeResult shift_probe{};
-        if (llama_kv_can_shift_compat(ctx) && select_distinct_probe_tokens(vocab, probe_toks)) {
+#if defined(MUGEN_LLAMA_LEGACY_KV_API)
+        const bool recurrent_state = false;
+#else
+        // Recurrent state cannot be partially removed by the shift probe.
+        const bool recurrent_state = llama_model_is_hybrid(model) || llama_model_is_recurrent(model);
+#endif
+        if (!recurrent_state && llama_kv_can_shift_compat(ctx) && select_distinct_probe_tokens(vocab, probe_toks)) {
             shift_probe = mugen::llamacpp::probe_kv_shift_logit_invariance(
                 physical_window,
                 probe_toks,
@@ -693,7 +699,7 @@ int main(int argc, char** argv) {
             (void)llama_kv_rm_compat(ctx, 0, 0, static_cast<int32_t>(physical_window));
         }
 
-        const bool non_unit_shift = !shift_probe.unit_gain_verified;
+        const bool non_unit_shift = !recurrent_state && !shift_probe.unit_gain_verified;
         if (non_unit_shift && !opt.allow_yarn_redecode_fallback) {
             char msg_buf[384];
             std::snprintf(
@@ -712,6 +718,14 @@ int main(int argc, char** argv) {
         cb.max_decode_batch = opt.n_batch;
         cb.backend_has_non_unit_shift_gain = non_unit_shift;
         cb.allow_approximate_redecode_on_shift = opt.allow_yarn_redecode_fallback;
+#if !defined(MUGEN_LLAMA_LEGACY_KV_API)
+        if (recurrent_state || non_unit_shift) {
+            cb.mode_b_layout = mugen::llamacpp::ModeBLayout::ContiguousReplay;
+            std::fprintf(stderr, "[mugen] Mode B: replaying the active sequence on eviction and recall changes\n");
+        } else {
+            cb.mode_b_layout = mugen::llamacpp::ModeBLayout::ContiguousShift;
+        }
+#endif
         cb.kv_seq_rm = [ctx](int32_t seq_id, int32_t p0, int32_t p1) -> bool {
             return llama_kv_rm_compat(ctx, seq_id, p0, p1);
         };
