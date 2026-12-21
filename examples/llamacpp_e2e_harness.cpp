@@ -580,7 +580,7 @@ int main() {
             return 0;
         };
         resumed.register_selector(selector);
-        resumed.step_generated_token(80001, ".");
+        resumed.step_generated_token(80001, "<think>");
         require_true(query == std::vector<uint32_t>({70002, 70003, 70004, 70005, 80000, 80001}),
                      "stream repack queries only the current prompt and generated tokens");
         if (recurrent) {
@@ -720,13 +720,38 @@ int main() {
         const auto s1 = ctrl2.step_generated_token(91001u, "<thi", true, true);
         require_true(!s1.repacked_zone1, "<thi prefix does not trigger repack yet");
         const auto s2 = ctrl2.step_generated_token(91002u, "nk>", true, true);
-        require_true(s2.repacked_zone1 && s2.repack_reason == MUGEN_REPACK_THINK_START,
-                     "nk> completed <think> and repacked Zone 1");
+        require_true(!s2.repacked_zone1 && s2.repack_reason == MUGEN_REPACK_THINK_START,
+                     "split think tag triggers scoring without churning equivalent pages");
         require_true(backend2.last_decode_had_logit(), "s2 preserved sampling logits after repack");
 
         (void)ctrl2.step_generated_token(91003u, std::string("\xE3\x81", 2), true, true);
         (void)ctrl2.step_generated_token(91004u, std::string("\x82", 1), true, true);
         require_true(backend2.last_decode_had_logit(), "split UTF-8 tokens decoded without error");
+        std::vector<uint32_t> query;
+        mugen_selector_vtable_t selector{};
+        selector.user_ctx = &query;
+        selector.select_mounts = [](void* ctx, const uint32_t* tokens, uint32_t count,
+                                    uint32_t, mugen_mount_candidate_t*, uint32_t, uint32_t* out_count) {
+            static_cast<std::vector<uint32_t>*>(ctx)->assign(tokens, tokens + count);
+            *out_count = 0;
+            return 0;
+        };
+        ctrl2.register_selector(selector);
+        for (uint32_t i = 0; i < 140; ++i) {
+            ctrl2.step_generated_token(92000 + i, " ");
+        }
+        ctrl2.step_generated_token(93000, ".");
+        require_true(query.size() == needle_prompt.size() + 129 &&
+                     std::equal(needle_prompt.begin(), needle_prompt.end(), query.begin()) &&
+                     query[needle_prompt.size()] == 92012 && query.back() == 93000,
+                     "stream query retains prompt beyond 128 generated tokens");
+        query.clear();
+        ctrl2.step_generated_token(93001, "</thi");
+        ctrl2.step_generated_token(93002, "nk>");
+        for (uint32_t i = 0; i < 35; ++i) {
+            ctrl2.step_generated_token(94000 + i, ".");
+        }
+        require_true(query.empty(), "closing tag during cooldown freezes answer pages");
         require_true(backend2.peak_live_cells() <= window, "post-repack peak KV cells <= 128");
     }
 

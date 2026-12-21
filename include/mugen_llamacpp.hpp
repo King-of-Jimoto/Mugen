@@ -746,9 +746,14 @@ public:
         }
 
         mugen_turn_plan_t plan{};
-        check_status(
-            "mugen_prepare_turn_or_stream",
-            mugen_prepare_turn_or_stream(engine_, query_tokens, n_query_tokens, &plan));
+        uint8_t applied = 0;
+        check_status("mugen_prepare_zone1",
+                     mugen_prepare_zone1(engine_, query_tokens, n_query_tokens, 0, &plan, &applied));
+        return apply_zone1(plan);
+    }
+
+private:
+    mugen_turn_plan_t apply_zone1(const mugen_turn_plan_t& plan) {
 
         uint32_t n_mounts = 0;
         check_status(
@@ -892,6 +897,7 @@ public:
         return plan;
     }
 
+public:
     /// Streams `n_tokens` without attached UTF-8 text (or a single token with `single_token_piece`).
     std::pair<uint32_t, uint32_t> ingest_streaming_tokens(
         const uint32_t* tokens,
@@ -1205,6 +1211,9 @@ public:
         if (!prompt_piece_lens.empty() && prompt_piece_lens.size() != prompt_tokens.size()) {
             throw MugenException("prompt_piece_lens.size() != prompt_tokens.size()", MUGEN_ERR_INVALID_CONFIG);
         }
+        if (prompt_tokens.size() > UINT32_MAX - kMaxQueryTailTokens - 1) {
+            throw MugenException("prompt too large for stream queries", MUGEN_ERR_CAPACITY);
+        }
         if (callbacks_.retain_turn_on_replay && callbacks_.mode_b_layout == ModeBLayout::ContiguousReplay) {
             needs_replay_ = needs_replay_ || !turn_.tokens.empty();
             turn_ = {};
@@ -1213,9 +1222,6 @@ public:
         }
         const mugen_turn_plan_t plan =
             repack_zone1(prompt_tokens.data(), static_cast<uint32_t>(prompt_tokens.size()));
-        // Start stream queries at this prompt. A restored document tail can
-        // otherwise displace the selected page halfway through the answer.
-        recent_query_tail_.clear();
         (void)ingest_streaming_tokens_with_pieces(
             prompt_tokens.data(),
             prompt_piece_lens.empty() ? nullptr : prompt_piece_lens.data(),
@@ -1223,6 +1229,9 @@ public:
             prompt_concatenated_pieces.empty() ? nullptr : prompt_concatenated_pieces.data(),
             prompt_concatenated_pieces.size(),
             true);
+        // Keep one copy of the question plus a rolling tail of generated tokens.
+        turn_.query = prompt_tokens;
+        recent_query_tail_.clear();
         return plan;
     }
 
@@ -1250,10 +1259,18 @@ public:
         // Once the turn itself is on disk, reselecting its pages can replay
         // the same answer twice. Keep the last selection until the next turn.
         if (allow_mid_stream_repack && should_repack != 0 && turn_.tokens.empty()) {
-            std::vector<uint32_t> query(recent_query_tail_.begin(), recent_query_tail_.end());
+            auto query = turn_.query;
+            query.insert(query.end(), recent_query_tail_.begin(), recent_query_tail_.end());
             query.push_back(sampled_token);
-            (void)repack_zone1(query.data(), static_cast<uint32_t>(query.size()));
-            out.repacked_zone1 = true;
+            mugen_turn_plan_t plan{};
+            uint8_t applied = 0;
+            check_status("mugen_prepare_zone1",
+                         mugen_prepare_zone1(engine_, query.data(), static_cast<uint32_t>(query.size()),
+                                             1, &plan, &applied));
+            if (applied) {
+                apply_zone1(plan);
+                out.repacked_zone1 = true;
+            }
             out.repack_reason = reason;
         }
 
@@ -1455,6 +1472,7 @@ private:
     std::vector<uint32_t> pinned_{};
     std::vector<uint32_t> recalled_{};
     struct TurnReplay {
+        std::vector<uint32_t> query;
         size_t skip = 0;
         size_t prompt = 0;
         std::vector<uint32_t> tokens;

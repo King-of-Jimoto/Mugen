@@ -315,6 +315,56 @@ impl BuiltinMinHashSelector {
         Some(score)
     }
 
+    /// Keep identities through scoring, even for cold pages and pages below
+    /// the selection cutoff. Only materialize tokens for accepted plans.
+    pub fn rank_pages(&self, query_tokens: &[TokenId], now_unix_ts: i64) -> Vec<(PageId, f32)> {
+        if self.descriptors.is_empty() || query_tokens.is_empty() {
+            return Vec::new();
+        }
+
+        let (query_bloom, query_minhash) = compute_sketch(
+            query_tokens,
+            &self.config.stop_tokens,
+            self.config.collapse_adjacent_duplicates,
+        );
+        let query_bloom_pop = query_bloom.count_ones();
+        if query_bloom_pop == 0 {
+            return Vec::new();
+        }
+        let query_bloom_pop_f32 = query_bloom_pop as f32;
+
+        let mut scored: Vec<(usize, f32)> = Vec::new();
+        for (idx, desc) in self.descriptors.iter().enumerate() {
+            if let Some(score) = self.score_descriptor(
+                desc,
+                query_bloom,
+                query_bloom_pop_f32,
+                &query_minhash,
+                now_unix_ts,
+            ) {
+                scored.push((idx, score));
+            }
+        }
+
+        scored.sort_by(|a, b| {
+            b.1.total_cmp(&a.1).then_with(|| {
+                self.descriptors[b.0]
+                    .unix_ts
+                    .cmp(&self.descriptors[a.0].unix_ts)
+            })
+        });
+
+        scored
+            .into_iter()
+            .map(|(idx, score)| (self.page_ids[idx], score))
+            .collect()
+    }
+
+    pub fn page_candidate(&self, id: PageId, score: f32) -> Option<MountCandidate> {
+        let idx = *self.index.get(&id)?;
+        Some(self.to_candidate(id, self.descriptors[idx].tier, score))
+    }
+
     #[inline]
     fn to_candidate(&self, page_id: PageId, tier: TierState, score: f32) -> MountCandidate {
         if self.config.emit_synth_for_cold && tier == TierState::ColdTok {
@@ -380,48 +430,10 @@ impl PageSelector for BuiltinMinHashSelector {
         max_results: usize,
         now_unix_ts: i64,
     ) -> Vec<MountCandidate> {
-        if max_results == 0 || self.descriptors.is_empty() || query_tokens.is_empty() {
-            return Vec::new();
-        }
-
-        let (query_bloom, query_minhash) = compute_sketch(
-            query_tokens,
-            &self.config.stop_tokens,
-            self.config.collapse_adjacent_duplicates,
-        );
-        let query_bloom_pop = query_bloom.count_ones();
-        if query_bloom_pop == 0 {
-            return Vec::new();
-        }
-        let query_bloom_pop_f32 = query_bloom_pop as f32;
-
-        let mut scored: Vec<(usize, f32)> = Vec::new();
-        for (idx, desc) in self.descriptors.iter().enumerate() {
-            if let Some(score) = self.score_descriptor(
-                desc,
-                query_bloom,
-                query_bloom_pop_f32,
-                &query_minhash,
-                now_unix_ts,
-            ) {
-                scored.push((idx, score));
-            }
-        }
-
-        scored.sort_by(|a, b| {
-            b.1.total_cmp(&a.1).then_with(|| {
-                self.descriptors[b.0]
-                    .unix_ts
-                    .cmp(&self.descriptors[a.0].unix_ts)
-            })
-        });
-
-        scored.truncate(max_results);
-        scored
+        self.rank_pages(query_tokens, now_unix_ts)
             .into_iter()
-            .map(|(idx, score)| {
-                self.to_candidate(self.page_ids[idx], self.descriptors[idx].tier, score)
-            })
+            .take(max_results)
+            .filter_map(|(id, score)| self.page_candidate(id, score))
             .collect()
     }
 }
