@@ -430,8 +430,18 @@ fn recover_pending_gc_locked(
     let Ok(jmeta) = fs::symlink_metadata(&journal_path) else {
         return Ok(());
     };
-    if jmeta.file_type().is_symlink() {
-        return Err("refusing to follow symlinked .mugen_gc_journal".to_string());
+    if jmeta.file_type().is_symlink() || !jmeta.is_file() {
+        return Err("refusing to follow non-regular or symlinked .mugen_gc_journal".to_string());
+    }
+    let max_gc_journal_bytes = (mugen_core::manifest::MAX_PAGE_ENTRIES as u64)
+        * (mugen_core::manifest::PAGE_ENTRY_LEN as u64)
+        + 4096;
+    if jmeta.len() > max_gc_journal_bytes {
+        return Err(format!(
+            "oversized .mugen_gc_journal ({} bytes > max {})",
+            jmeta.len(),
+            max_gc_journal_bytes
+        ));
     }
     let raw = fs::read(&journal_path).map_err(|e| e.to_string())?;
     let journal = decode_gc_journal(&raw)?;

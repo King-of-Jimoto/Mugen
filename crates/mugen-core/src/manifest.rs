@@ -666,7 +666,12 @@ impl ManifestIndex {
         let mut entries = HashMap::with_capacity(entry_count);
         for chunk in table.chunks_exact(PAGE_ENTRY_LEN) {
             let entry = PageEntry::decode(chunk)?;
-            entries.insert(entry.page_id, entry);
+            let pid = entry.page_id;
+            if entries.insert(pid, entry).is_some() {
+                return Err(MugenError::CorruptRecord(format!(
+                    "duplicate page_id {pid} in manifest.mgidx"
+                )));
+            }
         }
 
         let persisted_max_warm_bytes = if has_quota_footer {
@@ -737,6 +742,13 @@ impl ManifestIndex {
 
 /// Reads up to `MAX_MANIFEST_BYTES` from `path`, rejecting oversized files prior to allocation (`D40`).
 pub fn read_bounded_manifest_bytes(path: &Path) -> Result<Vec<u8>> {
+    let sym_meta = fs::symlink_metadata(path)?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return Err(MugenError::CorruptHeader(format!(
+            "refusing to open non-regular or symlinked manifest at {}",
+            path.display()
+        )));
+    }
     let file = File::open(path)?;
     let len = file.metadata()?.len();
     if len > MAX_MANIFEST_BYTES as u64 {
@@ -910,5 +922,67 @@ mod tests {
             h.join().unwrap();
         }
         let _ = fs::remove_dir_all(&*dir);
+    }
+
+    #[test]
+    fn duplicate_page_id_and_symlink_manifest_rejected() {
+        let geom = ModelGeometry {
+            n_layer: 4,
+            n_head_kv: 2,
+            head_dim: 64,
+            page_tokens: 64,
+            quant_type: QuantType::Q4_0,
+            rope_freq_base: 10_000.0,
+            rope_freq_scale: 1.0,
+            rope_style: RopeStyle::NeoXHalfSplit,
+        };
+        let sig = MugenModelSignature::from_geometry(&geom, [7u8; 16], 42);
+        let mut idx = ManifestIndex::new(sig);
+        idx.upsert(PageEntry {
+            page_id: 0,
+            logical_pos_start: 0,
+            kvpage_offset: 4096,
+            kvpage_len: 4096,
+            tok_offset: 8,
+            tok_count: 64,
+            tier: TierState::WarmKv,
+            unix_ts: 100,
+            minhash64: 11,
+            payload_crc32c: 22,
+        });
+        let single_bytes = idx.try_to_bytes().unwrap();
+        let entry_raw = single_bytes[SIGNATURE_LEN + DIR_HEADER_LEN..].to_vec();
+
+        // Forge a 2-entry manifest containing two identical page_id=0 entries with valid CRCs
+        let mut forged = Vec::new();
+        forged.extend_from_slice(&sig.encode());
+        let mut table = Vec::new();
+        table.extend_from_slice(&entry_raw);
+        table.extend_from_slice(&entry_raw);
+        let table_crc = crc32c(&table);
+        let mut dir_hdr = [0u8; DIR_HEADER_LEN];
+        dir_hdr[0..4].copy_from_slice(&DIR_MAGIC);
+        dir_hdr[4..8].copy_from_slice(&2u32.to_le_bytes());
+        dir_hdr[8..12].copy_from_slice(&table_crc.to_le_bytes());
+        let dir_crc = crc32c(&dir_hdr[0..12]);
+        dir_hdr[12..16].copy_from_slice(&dir_crc.to_le_bytes());
+        forged.extend_from_slice(&dir_hdr);
+        forged.extend_from_slice(&table);
+        assert!(ManifestIndex::from_bytes(&forged).is_err());
+
+        #[cfg(unix)]
+        {
+            let tmp_dir =
+                std::env::temp_dir().join(format!("mugen_man_sym_{}_{}", std::process::id(), 9123));
+            let _ = fs::remove_dir_all(&tmp_dir);
+            fs::create_dir_all(&tmp_dir).unwrap();
+            let real_p = tmp_dir.join("real.mgidx");
+            let sym_p = tmp_dir.join("sym.mgidx");
+            idx.write_atomic(&real_p).unwrap();
+            std::os::unix::fs::symlink(&real_p, &sym_p).unwrap();
+            assert!(read_bounded_manifest_bytes(&sym_p).is_err());
+            assert!(ManifestIndex::read_from_path(&sym_p).is_err());
+            let _ = fs::remove_dir_all(&tmp_dir);
+        }
     }
 }

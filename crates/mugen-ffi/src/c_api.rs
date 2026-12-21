@@ -67,12 +67,18 @@ pub enum MugenCandidateKind {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct MugenMountCandidateC {
-    pub kind: MugenCandidateKind,
+    /// Raw `u32` matching `mugen_candidate_kind_t` in `include/mugen.h` so an untrusted C plugin
+    /// returning an out-of-range discriminant can never trigger Rust enum-discriminant UB.
+    pub kind: u32,
     pub page_id: u64,
     pub synth_tokens: *const u32,
     pub n_tokens: u32,
     pub score: f32,
 }
+
+const _: () = assert!(
+    std::mem::size_of::<MugenMountCandidateC>() == std::mem::size_of::<MugenCandidateKind>() + 28
+);
 
 pub type OnPageEvictedFn = unsafe extern "C" fn(
     user_ctx: *mut c_void,
@@ -650,8 +656,19 @@ pub unsafe extern "C" fn mugen_take_restored_ring_tail(
     out_utf8_len: *mut usize,
 ) -> MugenStatus {
     guard_ffi(|| {
-        if engine.is_null() || out_token_count.is_null() {
+        if engine.is_null()
+            || out_token_count.is_null()
+            || (max_tokens > 0 && out_tokens.is_null())
+            || (max_utf8_bytes > 0 && out_utf8.is_null())
+        {
             return MugenStatus::ErrNullPtr;
+        }
+        if max_tokens == 0
+            && out_tokens.is_null()
+            && out_token_utf8_lens.is_null()
+            && (!out_utf8.is_null() || max_utf8_bytes > 0)
+        {
+            return MugenStatus::ErrInvalidConfig;
         }
         let eng = unsafe { &mut *engine };
         if eng.restored_tail_taken_by_caller || eng.unreplayed_restored_tail.is_empty() {
@@ -687,8 +704,16 @@ pub unsafe extern "C" fn mugen_take_restored_ring_tail(
             }
         }
 
-        if max_tokens == 0 && out_tokens.is_null() && out_token_utf8_lens.is_null() {
+        if max_tokens == 0
+            && out_tokens.is_null()
+            && out_token_utf8_lens.is_null()
+            && out_utf8.is_null()
+            && max_utf8_bytes == 0
+        {
             return MugenStatus::Ok;
+        }
+        if max_tokens == 0 && (!out_utf8.is_null() || max_utf8_bytes > 0) && out_tokens.is_null() {
+            return MugenStatus::ErrInvalidConfig;
         }
         if tok_count_u32 > 0 && out_tokens.is_null() {
             return MugenStatus::ErrNullPtr;
@@ -1770,7 +1795,7 @@ pub unsafe extern "C" fn mugen_prepare_turn_or_stream(
             if let Some(sel_cb) = vt.select_mounts {
                 let mut raw_buf = vec![
                     MugenMountCandidateC {
-                        kind: MugenCandidateKind::RawPage,
+                        kind: MugenCandidateKind::RawPage as u32,
                         page_id: 0,
                         synth_tokens: ptr::null(),
                         n_tokens: 0,
@@ -1794,27 +1819,22 @@ pub unsafe extern "C" fn mugen_prepare_turn_or_stream(
                     let count = (out_count as usize).min(max_cands);
                     let mut parsed = Vec::with_capacity(count);
                     for item in &raw_buf[..count] {
-                        match item.kind {
-                            MugenCandidateKind::RawPage => {
-                                parsed.push(MountCandidate::RawPage {
-                                    page_id: item.page_id,
-                                    score: item.score,
-                                });
-                            }
-                            MugenCandidateKind::SynthSpan => {
-                                if !item.synth_tokens.is_null() && item.n_tokens > 0 {
-                                    let span = unsafe {
-                                        slice::from_raw_parts(
-                                            item.synth_tokens,
-                                            item.n_tokens as usize,
-                                        )
-                                    };
-                                    parsed.push(MountCandidate::SynthSpan {
-                                        tokens: span.to_vec(),
-                                        score: item.score,
-                                    });
-                                }
-                            }
+                        if item.kind == MugenCandidateKind::RawPage as u32 {
+                            parsed.push(MountCandidate::RawPage {
+                                page_id: item.page_id,
+                                score: item.score,
+                            });
+                        } else if item.kind == MugenCandidateKind::SynthSpan as u32
+                            && !item.synth_tokens.is_null()
+                            && item.n_tokens > 0
+                        {
+                            let span = unsafe {
+                                slice::from_raw_parts(item.synth_tokens, item.n_tokens as usize)
+                            };
+                            parsed.push(MountCandidate::SynthSpan {
+                                tokens: span.to_vec(),
+                                score: item.score,
+                            });
                         }
                     }
                     let max_known = eng.allocator.next_page_id().checked_sub(1);
@@ -2177,7 +2197,7 @@ mod tests {
                 ptr::write(
                     out_candidates.add(0),
                     MugenMountCandidateC {
-                        kind: MugenCandidateKind::RawPage,
+                        kind: MugenCandidateKind::RawPage as u32,
                         page_id: 0,
                         synth_tokens: ptr::null(),
                         n_tokens: 0,
@@ -2187,7 +2207,7 @@ mod tests {
                 ptr::write(
                     out_candidates.add(1),
                     MugenMountCandidateC {
-                        kind: MugenCandidateKind::SynthSpan,
+                        kind: MugenCandidateKind::SynthSpan as u32,
                         page_id: 0,
                         synth_tokens: SYNTH_SAMPLE.as_ptr(),
                         n_tokens: 4,
@@ -3084,6 +3104,104 @@ mod tests {
             assert!(frames[0].1.utf8_text.starts_with("NEEDLE_HEAD:"));
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    unsafe extern "C" fn mock_select_bad_discriminant(
+        _user_ctx: *mut c_void,
+        _query_tokens: *const u32,
+        _n_query_tokens: u32,
+        _swap_budget_tokens: u32,
+        out_candidates: *mut MugenMountCandidateC,
+        max_candidates: u32,
+        out_count: *mut u32,
+    ) -> i32 {
+        if max_candidates >= 2 {
+            unsafe {
+                ptr::write(
+                    out_candidates.add(0),
+                    MugenMountCandidateC {
+                        kind: 99,
+                        page_id: 0,
+                        synth_tokens: ptr::null(),
+                        n_tokens: 0,
+                        score: 0.99,
+                    },
+                );
+                ptr::write(
+                    out_candidates.add(1),
+                    MugenMountCandidateC {
+                        kind: MugenCandidateKind::SynthSpan as u32,
+                        page_id: 0,
+                        synth_tokens: SYNTH_SAMPLE.as_ptr(),
+                        n_tokens: 4,
+                        score: 0.85,
+                    },
+                );
+                ptr::write(out_count, 2);
+            }
+        }
+        0
+    }
+
+    #[test]
+    fn unknown_plugin_candidate_kind_and_asymmetric_ring_tail_peek_handled_safely() {
+        unsafe {
+            let mut cfg_uninit = MaybeUninit::<MugenConfigC>::uninit();
+            assert_eq!(
+                mugen_default_config(cfg_uninit.as_mut_ptr()),
+                MugenStatus::Ok
+            );
+            let mut cfg = cfg_uninit.assume_init();
+            cfg.n_layer = 2;
+            cfg.n_head_kv = 2;
+            cfg.head_dim = 32;
+            cfg.page_tokens = 32;
+            cfg.w_pin = 32;
+            cfg.w_swap = 64;
+            cfg.w_ring = 64;
+            cfg.sink_tokens = 4;
+            cfg.evict_batch_pages = 1;
+
+            let mut eng: *mut MugenEngine = ptr::null_mut();
+            assert_eq!(mugen_engine_create(&cfg, &mut eng), MugenStatus::Ok);
+
+            // Asymmetric peek (max_tokens=0, out_tokens=NULL, but non-null out_utf8) -> ErrInvalidConfig
+            let mut tcnt = 0u32;
+            let mut dummy_utf8 = [0u8; 8];
+            assert_eq!(
+                mugen_take_restored_ring_tail(
+                    eng,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    &mut tcnt,
+                    dummy_utf8.as_mut_ptr().cast::<c_char>(),
+                    dummy_utf8.len(),
+                    ptr::null_mut(),
+                ),
+                MugenStatus::ErrInvalidConfig
+            );
+
+            // Register external selector returning invalid discriminant kind=99 alongside valid SynthSpan
+            let vt = MugenSelectorVTable {
+                user_ctx: ptr::null_mut(),
+                on_page_evicted: None,
+                select_mounts: Some(mock_select_bad_discriminant),
+            };
+            assert_eq!(mugen_engine_register_selector(eng, vt), MugenStatus::Ok);
+
+            let q = [101u32, 102, 103];
+            let mut plan = MugenTurnPlanC::default();
+            assert_eq!(
+                mugen_prepare_turn_or_stream(eng, q.as_ptr(), q.len() as u32, &mut plan),
+                MugenStatus::Ok
+            );
+            assert_eq!(plan.n_dma_pages, 0);
+            assert_eq!(plan.n_prefill_tokens, 4);
+
+            mugen_engine_destroy(eng);
         }
     }
 }
