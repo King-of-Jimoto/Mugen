@@ -1,0 +1,1309 @@
+#ifndef MUGEN_LLAMACPP_HPP
+#define MUGEN_LLAMACPP_HPP
+
+// Header-only C++17 RAII integration layer connecting Mugen's 3-Zone Virtual KV &
+// SSD Paging Engine (`mugen.h`) to `llama.cpp` (Zero-Patch Mode B & Direct KV Mode A).
+
+#include "mugen.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace mugen {
+namespace llamacpp {
+
+inline const char* status_to_cstr(mugen_status_t st) noexcept {
+    switch (st) {
+        case MUGEN_OK:
+            return "MUGEN_OK";
+        case MUGEN_ERR_NULL_PTR:
+            return "MUGEN_ERR_NULL_PTR";
+        case MUGEN_ERR_INVALID_CONFIG:
+            return "MUGEN_ERR_INVALID_CONFIG";
+        case MUGEN_ERR_CAPACITY:
+            return "MUGEN_ERR_CAPACITY";
+        case MUGEN_ERR_CORRUPT:
+            return "MUGEN_ERR_CORRUPT";
+        case MUGEN_ERR_PANIC:
+            return "MUGEN_ERR_PANIC";
+        case MUGEN_ERR_INTERNAL:
+            return "MUGEN_ERR_INTERNAL";
+        default:
+            return "MUGEN_ERR_UNKNOWN";
+    }
+}
+
+class MugenException : public std::runtime_error {
+public:
+    MugenException(const std::string& context, mugen_status_t status)
+        : std::runtime_error(context + ": " + status_to_cstr(status)), status_(status) {}
+
+    mugen_status_t status() const noexcept { return status_; }
+
+private:
+    mugen_status_t status_;
+};
+
+/// Full, non-sampled FNV-1a 64-bit vocabulary fingerprint hashing every token ID `0..n_vocab`
+/// with unambiguous length-delimited framing plus BOS/EOS/EOG metadata (`D53-3`).
+/// Always returns a non-zero hash (`!= 0`) so `0` is reserved for unbound `mugen init` sessions (`D54-1`).
+inline uint64_t compute_vocab_fingerprint_fnv1a64(
+    int32_t n_vocab,
+    int32_t bos_id,
+    int32_t eos_id,
+    const std::function<std::pair<std::string, bool>(int32_t)>& token_info_fn) {
+    auto fnv_mix = [](uint64_t h, const void* data, size_t len) noexcept -> uint64_t {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            h ^= static_cast<uint64_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv_mix(h, &n_vocab, sizeof(n_vocab));
+    h = fnv_mix(h, &bos_id, sizeof(bos_id));
+    h = fnv_mix(h, &eos_id, sizeof(eos_id));
+
+    for (int32_t id = 0; id < n_vocab; ++id) {
+        const auto info = token_info_fn(id);
+        const uint8_t eog_flag = info.second ? 1u : 0u;
+        const uint32_t plen = static_cast<uint32_t>(info.first.size());
+        h = fnv_mix(h, &id, sizeof(id));
+        h = fnv_mix(h, &eog_flag, sizeof(eog_flag));
+        h = fnv_mix(h, &plen, sizeof(plen));
+        if (plen > 0) {
+            h = fnv_mix(h, info.first.data(), info.first.size());
+        }
+    }
+    return (h == 0) ? 1ULL : h;
+}
+
+/// Incremental UTF-8 byte assembler for BPE tokenizers that split multi-byte characters
+/// (e.g. Japanese `'あ' = [0xE3, 0x81] + [0x82]` or 4-byte emoji) across consecutive tokens (`D53-1`).
+/// Emits only complete valid UTF-8 codepoints so partial multi-byte prefixes are never written to stdout.
+class Utf8IncrementalAssembler {
+public:
+    std::string push_bytes(const char* raw, size_t len) {
+        if (len > 0 && raw != nullptr) {
+            pending_.append(raw, len);
+        }
+        std::string out;
+        size_t i = 0;
+        const size_t n = pending_.size();
+        while (i < n) {
+            const unsigned char b0 = static_cast<unsigned char>(pending_[i]);
+            size_t seq_len = 0;
+            if (b0 < 0x80u) {
+                seq_len = 1;
+            } else if ((b0 & 0xE0u) == 0xC0u && b0 >= 0xC2u) {
+                seq_len = 2;
+            } else if ((b0 & 0xF0u) == 0xE0u) {
+                seq_len = 3;
+            } else if ((b0 & 0xF8u) == 0xF0u && b0 <= 0xF4u) {
+                seq_len = 4;
+            } else {
+                out.append("\xEF\xBF\xBD", 3);
+                ++i;
+                continue;
+            }
+
+            if (i + seq_len > n) {
+                // Verify available continuation bytes are valid so far; if not, emit replacement immediately
+                bool prefix_valid = true;
+                for (size_t k = 1; k < n - i; ++k) {
+                    const unsigned char bk = static_cast<unsigned char>(pending_[i + k]);
+                    if ((bk & 0xC0u) != 0x80u || !check_second_byte(b0, bk, k)) {
+                        prefix_valid = false;
+                        break;
+                    }
+                }
+                if (prefix_valid) {
+                    break;  // Wait for next token's continuation bytes!
+                }
+                out.append("\xEF\xBF\xBD", 3);
+                ++i;
+                continue;
+            }
+
+            bool valid = true;
+            for (size_t k = 1; k < seq_len; ++k) {
+                const unsigned char bk = static_cast<unsigned char>(pending_[i + k]);
+                if ((bk & 0xC0u) != 0x80u || !check_second_byte(b0, bk, k)) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid) {
+                out.append(pending_, i, seq_len);
+                i += seq_len;
+            } else {
+                out.append("\xEF\xBF\xBD", 3);
+                ++i;
+            }
+        }
+        pending_.erase(0, i);
+        return out;
+    }
+
+    std::string flush_incomplete() {
+        if (pending_.empty()) {
+            return {};
+        }
+        pending_.clear();
+        return std::string("\xEF\xBF\xBD", 3);
+    }
+
+private:
+    static bool check_second_byte(unsigned char b0, unsigned char b1, size_t k) noexcept {
+        if (k != 1) {
+            return true;
+        }
+        if (b0 == 0xE0u && b1 < 0xA0u) {
+            return false;  // overlong 3-byte
+        }
+        if (b0 == 0xEDu && b1 >= 0xA0u) {
+            return false;  // UTF-16 surrogate
+        }
+        if (b0 == 0xF0u && b1 < 0x90u) {
+            return false;  // overlong 4-byte
+        }
+        if (b0 == 0xF4u && b1 >= 0x90u) {
+            return false;  // > U+10FFFF
+        }
+        return true;
+    }
+
+    std::string pending_;
+};
+
+/// Aligns raw detokenized token pieces back onto the verbatim source byte slice `src[0..src_len]`
+/// (`D53-R2-2`).
+///
+/// SentencePiece tokenizers (`add_space_prefix = true`) synthesize a leading `' '` (`0x20`, from `▁`)
+/// on the first piece of a chunk even when `src` does not begin with a space (e.g. `"次の行"` ->
+/// `[" 次の", "行"]`), and `add_special = true` may prepend a BOS piece (`"<s>"` or `"<|begin_of_text|>"`)
+/// absent from `src`. This function returns per-token byte lengths `lens[0..raw_pieces.size()]` whose sum
+/// equals `src_len` (when `raw_pieces` is non-empty) so callers can pass verbatim `src[0..src_len]`
+/// into Mugen's WAL and `ring_tail.mgring` without injecting synthetic spaces or special-token strings.
+inline std::vector<uint32_t> align_token_pieces_to_source_bytes(
+    const char* src,
+    size_t src_len,
+    const std::vector<std::string>& raw_pieces) {
+    const size_t n = raw_pieces.size();
+    std::vector<uint32_t> lens(n, 0);
+    if (n == 0 || src == nullptr || src_len == 0) {
+        return lens;
+    }
+
+    auto piece_matches_at = [&](const std::string& p, size_t pos, size_t& matched_len) -> bool {
+        const size_t rem = src_len - pos;
+        if (p.size() <= rem && (p.empty() || std::memcmp(src + pos, p.data(), p.size()) == 0)) {
+            matched_len = p.size();
+            return true;
+        }
+        // SentencePiece synthesized leading space (`" 次の"` against `"次の..."`)
+        if (!p.empty() && p[0] == ' ' && src[pos] != ' ') {
+            const size_t stripped = p.size() - 1;
+            if (stripped <= rem &&
+                (stripped == 0 || std::memcmp(src + pos, p.data() + 1, stripped) == 0)) {
+                matched_len = stripped;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    size_t cursor = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (cursor >= src_len) {
+            lens[i] = 0;
+            continue;
+        }
+        const std::string& p = raw_pieces[i];
+        size_t matched = 0;
+        if (piece_matches_at(p, cursor, matched)) {
+            lens[i] = static_cast<uint32_t>(matched);
+            cursor += matched;
+            continue;
+        }
+
+        // Check if token `i` is a prepended/inserted special token absent from `src` while token `i+1`
+        // aligns cleanly right at `cursor` (e.g. `["<s>", " Hello"]` for `src = "Hello"`).
+        if (i + 1 < n) {
+            size_t next_matched = 0;
+            if (!raw_pieces[i + 1].empty() && piece_matches_at(raw_pieces[i + 1], cursor, next_matched)) {
+                lens[i] = 0;
+                continue;
+            }
+        }
+
+        if (i + 1 == n) {
+            const size_t tail_rem = src_len - cursor;
+            lens[i] = static_cast<uint32_t>(tail_rem);
+            cursor = src_len;
+            continue;
+        }
+
+        // Fallback for NFKC/normalized pieces: locate where `raw_pieces[i + 1]` anchors in a bounded window.
+        const size_t rem = src_len - cursor;
+        const size_t max_probe = std::min(rem, p.size() + 16);
+        size_t chosen = 0;
+        bool anchored = false;
+        if (!raw_pieces[i + 1].empty()) {
+            for (size_t delta = 1; delta <= max_probe; ++delta) {
+                size_t next_m = 0;
+                if (piece_matches_at(raw_pieces[i + 1], cursor + delta, next_m)) {
+                    chosen = delta;
+                    anchored = true;
+                    break;
+                }
+            }
+        }
+        if (!anchored) {
+            chosen = std::min(rem, p.size());
+        }
+        lens[i] = static_cast<uint32_t>(chosen);
+        cursor += chosen;
+    }
+
+    if (cursor < src_len) {
+        lens[n - 1] += static_cast<uint32_t>(src_len - cursor);
+    }
+    return lens;
+}
+
+/// Determines whether `cparams.rope_scaling_type` must be promoted to `LLAMA_ROPE_SCALING_TYPE_LINEAR`
+/// when `--rope-freq-scale` is explicitly overridden (`D53-R2-3`, `D53-R3-1`).
+///
+/// - When a GGUF model already specifies a scaling method such as `"yarn"` (or `"linear"` / `"longrope"`),
+///   `llama.cpp` preserves that native method while honoring `cparams.rope_freq_scale`, so we MUST NOT
+///   clobber `cparams.rope_scaling_type` (returns `false`, keeping `UNSPECIFIED`).
+/// - Only when the GGUF model has no scaling method (`""`, `"none"`, or `"unspecified"`) AND the caller
+///   explicitly requested a non-unit `freq_scale != 1.0f` must `LLAMA_ROPE_SCALING_TYPE_LINEAR` be set
+///   so `llama.cpp` does not silently reset `rope_freq_scale` back to `1.0f`!
+inline bool should_force_linear_rope_scaling(
+    const std::string& model_rope_scaling_meta,
+    bool freq_scale_explicitly_set,
+    float freq_scale) noexcept {
+    if (!freq_scale_explicitly_set || freq_scale == 1.0f) {
+        return false;
+    }
+    std::string norm;
+    norm.reserve(model_rope_scaling_meta.size());
+    for (char ch : model_rope_scaling_meta) {
+        if (ch >= 'A' && ch <= 'Z') {
+            norm.push_back(static_cast<char>(ch - 'A' + 'a'));
+        } else if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+            norm.push_back(ch);
+        }
+    }
+    return norm.empty() || norm == "none" || norm == "unspecified";
+}
+
+/// Evaluates per-layer effective KV position-shift amplitude multipliers (`D53-R6-1`, `D53-R6-2`).
+///
+/// Returns `true` if `per_layer_effective_shift_gains` is empty (unknown -> fail closed) or if ANY
+/// KV layer's effective shift multiplier differs from `1.0f` by more than `tol` (for example, `gpt-oss`
+/// sliding-window layers retaining a non-unit trained YaRN shift multiplier even under `--rope-freq-scale 1.0`),
+/// while returning `false` when every layer's effective shift gain equals `1.0f` (such as standard/Linear
+/// RoPE or `DeepSeek-V2-Lite-Chat` where context initialization cancels `rope_yarn`'s log multiplier).
+inline bool has_any_non_unit_layer_shift_gain(
+    const std::vector<float>& per_layer_effective_shift_gains,
+    float tol = 1e-4f) noexcept {
+    if (per_layer_effective_shift_gains.empty()) {
+        return true;
+    }
+    for (float g : per_layer_effective_shift_gains) {
+        if (!std::isfinite(g) || std::fabs(g - 1.0f) > tol) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct KvShiftProbeResult {
+    bool unit_gain_verified = false;
+    float relative_l2_error = 0.0f;
+    float max_abs_logit_diff = 0.0f;
+};
+
+/// Empirically verifies on a live backend (`llama_context`) whether `kv_seq_add` position shifts
+/// preserve multi-layer attention logits with effective unit amplitude (`1.0`) across ALL KV layers
+/// (`D53-R6-1`, `D53-R6-2`).
+///
+/// Compares:
+/// - **Pass A (Shifted)**: decode `t0` at `1 + S` and `t1` at `2 + S`, shift `[t0, t1]` by `-1` `S` times
+///   down to `[1, 2]` (amplifying any layer's non-unit shift gain `g_l != 1` to `g_l^S`, including local
+///   sliding-window layers since positions `[1..4]` lie within distance `<= 3`), then decode `t2` at `3`
+///   and `t0` at `4`, capturing logits at both positions `3` and `4`.
+/// - **Pass B (Unshifted Reference)**: decode `t0@1`, `t1@2`, `t2@3`, `t0@4` with identical 1-token steps,
+///   capturing reference logits at positions `3` and `4`.
+/// Clears `[0, clear_end)` via `kv_rm_fn` after both passes so the caller's KV cache remains empty.
+inline KvShiftProbeResult probe_kv_shift_logit_invariance(
+    uint32_t physical_window,
+    const uint32_t probe_tokens[3],
+    const std::function<bool(uint32_t tok, int32_t pos, bool want_logits, std::vector<float>& out_logits)>&
+        decode_one_fn,
+    const std::function<bool(int32_t p0, int32_t p1)>& kv_rm_fn,
+    const std::function<void(int32_t p0, int32_t p1, int32_t delta)>& kv_add_fn,
+    float max_rel_l2_tol = 1.5e-2f,
+    float max_abs_diff_tol = 0.15f) {
+    KvShiftProbeResult res{};
+    if (physical_window < 8 || probe_tokens == nullptr || !decode_one_fn || !kv_rm_fn || !kv_add_fn) {
+        return res;
+    }
+    const uint32_t t0 = probe_tokens[0];
+    const uint32_t t1 = probe_tokens[1];
+    const uint32_t t2 = probe_tokens[2];
+    if (t0 == t1 || t1 == t2 || t0 == t2) {
+        return res;
+    }
+
+    const int32_t shifts =
+        std::min<int32_t>(16, static_cast<int32_t>(physical_window) - 5);
+    const int32_t clear_end = static_cast<int32_t>(
+        std::min<uint32_t>(physical_window, static_cast<uint32_t>(shifts + 5)));
+
+    if (!kv_rm_fn(0, clear_end)) {
+        return res;
+    }
+
+    std::vector<float> dummy;
+    std::vector<float> shifted_l3;
+    std::vector<float> shifted_l4;
+    if (!decode_one_fn(t0, 1 + shifts, false, dummy) ||
+        !decode_one_fn(t1, 2 + shifts, false, dummy)) {
+        (void)kv_rm_fn(0, clear_end);
+        return res;
+    }
+    for (int32_t s = 0; s < shifts; ++s) {
+        const int32_t cur_p0 = 1 + shifts - s;
+        kv_add_fn(cur_p0, cur_p0 + 2, -1);
+        // Devin D53-R7-1 & D53-R8-1: After shifting `[cur_p0, cur_p0 + 2)` by `-1`, the cached pair
+        // occupies `[cur_p0 - 1, cur_p0]`, so the strictly contiguous next slot required by
+        // `llama_batch_allocr::init` (`pos_max + 1`) is `cur_p0 + 1`!
+        const int32_t step_scratch_pos = cur_p0 + 1;
+        if (!decode_one_fn(t2, step_scratch_pos, false, dummy) ||
+            !kv_rm_fn(step_scratch_pos, step_scratch_pos + 1)) {
+            (void)kv_rm_fn(0, clear_end);
+            return res;
+        }
+    }
+    if (!decode_one_fn(t2, 3, true, shifted_l3) ||
+        !decode_one_fn(t0, 4, true, shifted_l4)) {
+        (void)kv_rm_fn(0, clear_end);
+        return res;
+    }
+    if (!kv_rm_fn(0, clear_end)) {
+        return res;
+    }
+
+    std::vector<float> fresh_l3;
+    std::vector<float> fresh_l4;
+    if (!decode_one_fn(t0, 1, false, dummy) ||
+        !decode_one_fn(t1, 2, false, dummy) ||
+        !decode_one_fn(t2, 3, true, fresh_l3) ||
+        !decode_one_fn(t0, 4, true, fresh_l4)) {
+        (void)kv_rm_fn(0, clear_end);
+        return res;
+    }
+    if (!kv_rm_fn(0, clear_end)) {
+        return res;
+    }
+
+    auto compare_vec = [&](const std::vector<float>& a,
+                           const std::vector<float>& b,
+                           float& out_rel_l2,
+                           float& out_max_abs) -> bool {
+        if (a.empty() || a.size() != b.size()) {
+            return false;
+        }
+        double diff_sq = 0.0;
+        double ref_sq = 0.0;
+        float max_abs = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                return false;
+            }
+            const float d = std::fabs(a[i] - b[i]);
+            if (d > max_abs) {
+                max_abs = d;
+            }
+            diff_sq += static_cast<double>(d) * static_cast<double>(d);
+            ref_sq += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+        }
+        const double denom = std::max(std::sqrt(ref_sq), 1e-6);
+        out_rel_l2 = static_cast<float>(std::sqrt(diff_sq) / denom);
+        out_max_abs = max_abs;
+        return true;
+    };
+
+    float rel3 = 0.0f;
+    float abs3 = 0.0f;
+    float rel4 = 0.0f;
+    float abs4 = 0.0f;
+    if (!compare_vec(shifted_l3, fresh_l3, rel3, abs3) ||
+        !compare_vec(shifted_l4, fresh_l4, rel4, abs4)) {
+        return res;
+    }
+
+    res.relative_l2_error = std::max(rel3, rel4);
+    res.max_abs_logit_diff = std::max(abs3, abs4);
+    res.unit_gain_verified =
+        (res.relative_l2_error <= max_rel_l2_tol) && (res.max_abs_logit_diff <= max_abs_diff_tol);
+    return res;
+}
+
+/// Callbacks binding `MugenLlamaController` to a live `llama_context` (or custom KV backend).
+struct LlamaBackendCallbacks {
+    int32_t seq_id = 0;
+    uint32_t max_decode_batch = 512;
+    /// True when the backend's `kv_seq_add` applies a non-unit amplitude multiplier (e.g. YaRN `mscale != 1.0`).
+    bool backend_has_non_unit_shift_gain = false;
+    /// Explicit opt-in fallback (`--allow-yarn-redecode-fallback`) that rebuilds Zone 2 KV via re-decoding
+    /// when neither Mode A Direct KV nor `kv_seq_shift_unit_gain` is provided (`D53-R5-1`).
+    bool allow_approximate_redecode_on_shift = false;
+
+    std::function<bool(
+        const uint32_t* tokens,
+        const int32_t* positions,
+        uint32_t n_tokens,
+        bool compute_last_logit)>
+        decode_tokens_at_positions;
+
+    std::function<bool(int32_t seq_id, int32_t p0, int32_t p1)> kv_seq_rm;
+    std::function<void(int32_t seq_id, int32_t p0, int32_t p1, int32_t delta)> kv_seq_add;
+    /// Optional unit-gain position shift callback that rotates `K` with effective amplitude `1.0`
+    /// while preserving all layers' cached `V` tensors untouched (`D53-R4-1`, `D53-R5-1`).
+    std::function<bool(int32_t seq_id, int32_t p0, int32_t p1, int32_t delta)>
+        kv_seq_shift_unit_gain;
+
+    std::function<bool(
+        uint16_t layer_idx,
+        uint32_t slot_start,
+        uint64_t logical_pos,
+        uint32_t n_tokens,
+        float* out_k_pre,
+        float* out_v)>
+        tap_layer_pre_rope_kv;
+
+    std::function<bool(
+        uint16_t layer_idx,
+        uint32_t slot_start,
+        uint32_t n_tokens,
+        const float* k_rot,
+        const float* v)>
+        write_kv_slots;
+};
+
+struct StepTokenOutcome {
+    bool repacked_zone1 = false;
+    mugen_repack_reason_t repack_reason = MUGEN_REPACK_NONE;
+    uint32_t evicted_pages = 0;
+    uint32_t shifted_tokens = 0;
+};
+
+class MugenLlamaController {
+public:
+    static MugenLlamaController create_volatile(
+        const mugen_config_c_t& cfg,
+        LlamaBackendCallbacks callbacks) {
+        validate_callbacks(callbacks);
+        mugen_engine_t* raw = nullptr;
+        const mugen_status_t st = mugen_engine_create(&cfg, &raw);
+        if (st != MUGEN_OK || raw == nullptr) {
+            throw MugenException("mugen_engine_create failed", st == MUGEN_OK ? MUGEN_ERR_INTERNAL : st);
+        }
+        return MugenLlamaController(raw, cfg, std::move(callbacks));
+    }
+
+    static MugenLlamaController open_session(
+        const mugen_config_c_t& cfg,
+        const std::string& session_dir,
+        const uint8_t model_weights_hash_16b[16],
+        uint64_t vocab_hash,
+        LlamaBackendCallbacks callbacks) {
+        validate_callbacks(callbacks);
+        mugen_engine_t* raw = nullptr;
+        const mugen_status_t st = mugen_engine_open_session(
+            &cfg,
+            session_dir.c_str(),
+            model_weights_hash_16b,
+            vocab_hash,
+            &raw);
+        if (st != MUGEN_OK || raw == nullptr) {
+            throw MugenException(
+                "mugen_engine_open_session(" + session_dir + ") failed",
+                st == MUGEN_OK ? MUGEN_ERR_INTERNAL : st);
+        }
+        return MugenLlamaController(raw, cfg, std::move(callbacks));
+    }
+
+    MugenLlamaController(const MugenLlamaController&) = delete;
+    MugenLlamaController& operator=(const MugenLlamaController&) = delete;
+
+    MugenLlamaController(MugenLlamaController&& other) noexcept
+        : engine_(other.engine_),
+          cfg_(other.cfg_),
+          callbacks_(std::move(other.callbacks_)),
+          resident_zone1_pages_(std::move(other.resident_zone1_pages_)),
+          zone1_dirty_(other.zone1_dirty_),
+          tapped_any_layer_(other.tapped_any_layer_),
+          recent_query_tail_(std::move(other.recent_query_tail_)),
+          active_ring_tokens_(std::move(other.active_ring_tokens_)) {
+        other.engine_ = nullptr;
+    }
+
+    MugenLlamaController& operator=(MugenLlamaController&& other) noexcept {
+        if (this != &other) {
+            close();
+            engine_ = other.engine_;
+            cfg_ = other.cfg_;
+            callbacks_ = std::move(other.callbacks_);
+            resident_zone1_pages_ = std::move(other.resident_zone1_pages_);
+            zone1_dirty_ = other.zone1_dirty_;
+            tapped_any_layer_ = other.tapped_any_layer_;
+            recent_query_tail_ = std::move(other.recent_query_tail_);
+            active_ring_tokens_ = std::move(other.active_ring_tokens_);
+            other.engine_ = nullptr;
+        }
+        return *this;
+    }
+
+    ~MugenLlamaController() noexcept { close(); }
+
+    void close() noexcept {
+        if (engine_ != nullptr) {
+            (void)mugen_engine_flush_session(engine_);
+            mugen_engine_destroy(engine_);
+            engine_ = nullptr;
+        }
+    }
+
+    mugen_engine_t* raw_engine() noexcept { return engine_; }
+    const mugen_engine_t* raw_engine() const noexcept { return engine_; }
+    const mugen_config_c_t& config() const noexcept { return cfg_; }
+
+    uint32_t total_physical_window() const noexcept {
+        return cfg_.w_pin + cfg_.w_swap + cfg_.w_ring;
+    }
+
+    void flush_session() {
+        ensure_open();
+        check_status("mugen_engine_flush_session", mugen_engine_flush_session(engine_));
+    }
+
+    std::pair<uint64_t, uint64_t> restored_session_info() const {
+        ensure_open();
+        uint64_t pages = 0;
+        uint64_t next_pos = 0;
+        check_status(
+            "mugen_get_restored_session_info",
+            mugen_get_restored_session_info(engine_, &pages, &next_pos));
+        return {pages, next_pos};
+    }
+
+    void register_selector(mugen_selector_vtable_t vtable) {
+        ensure_open();
+        check_status(
+            "mugen_engine_register_selector",
+            mugen_engine_register_selector(engine_, vtable));
+    }
+
+    void notify_backend_kv_cleared() noexcept {
+        resident_zone1_pages_.clear();
+        active_ring_tokens_.clear();
+        zone1_dirty_ = false;
+    }
+
+    void initialize_zone0_prefix(
+        const std::vector<uint32_t>& sink_tokens,
+        const std::vector<uint32_t>& extra_anchor_tokens = {},
+        bool compute_last_logit = false) {
+        ensure_open();
+        if (sink_tokens.size() != cfg_.sink_tokens) {
+            throw MugenException("sink_tokens.size() must equal cfg.sink_tokens", MUGEN_ERR_INVALID_CONFIG);
+        }
+        if (extra_anchor_tokens.size() > cfg_.w_pin - cfg_.sink_tokens) {
+            throw MugenException("Zone 0 anchor tokens exceed cfg.w_pin", MUGEN_ERR_CAPACITY);
+        }
+
+        if (!extra_anchor_tokens.empty()) {
+            uint32_t s0 = 0;
+            uint32_t s1 = 0;
+            check_status(
+                "mugen_pin_anchor_tokens",
+                mugen_pin_anchor_tokens(
+                    engine_,
+                    static_cast<uint32_t>(extra_anchor_tokens.size()),
+                    &s0,
+                    &s1));
+        }
+
+        std::vector<uint32_t> combined;
+        combined.reserve(sink_tokens.size() + extra_anchor_tokens.size());
+        combined.insert(combined.end(), sink_tokens.begin(), sink_tokens.end());
+        combined.insert(combined.end(), extra_anchor_tokens.begin(), extra_anchor_tokens.end());
+
+        (void)callbacks_.kv_seq_rm(callbacks_.seq_id, 0, static_cast<int32_t>(cfg_.w_pin));
+        decode_contiguous_range(combined.data(), static_cast<uint32_t>(combined.size()), 0, compute_last_logit);
+    }
+
+    /// Replays any un-evicted Zone 2 sliding-ring tail restored from `ring_tail.mgring` with exact
+    /// per-token byte piece boundaries (`D53-4`), preserving un-replayed tail safety even if
+    /// `--w-ring` was shrunk (`D53-2`).
+    uint32_t restore_session_ring_tail(bool compute_last_logit = false) {
+        ensure_open();
+        uint64_t tail_logical_start = 0;
+        uint32_t tail_count = 0;
+        size_t tail_utf8_len = 0;
+        check_status(
+            "mugen_take_restored_ring_tail(peek)",
+            mugen_take_restored_ring_tail(
+                engine_,
+                &tail_logical_start,
+                nullptr,
+                nullptr,
+                0,
+                &tail_count,
+                nullptr,
+                0,
+                &tail_utf8_len));
+        if (tail_count == 0) {
+            return 0;
+        }
+
+        std::vector<uint32_t> tail_tokens(tail_count);
+        std::vector<uint32_t> tail_piece_lens(tail_count);
+        std::vector<char> tail_utf8(tail_utf8_len > 0 ? tail_utf8_len : 1);
+        check_status(
+            "mugen_take_restored_ring_tail(take)",
+            mugen_take_restored_ring_tail(
+                engine_,
+                &tail_logical_start,
+                tail_tokens.data(),
+                tail_piece_lens.data(),
+                tail_count,
+                &tail_count,
+                tail_utf8_len > 0 ? tail_utf8.data() : nullptr,
+                tail_utf8_len,
+                &tail_utf8_len));
+
+        (void)ingest_streaming_tokens_with_pieces(
+            tail_tokens.data(),
+            tail_piece_lens.data(),
+            tail_count,
+            tail_utf8_len > 0 ? tail_utf8.data() : nullptr,
+            tail_utf8_len,
+            compute_last_logit);
+        return tail_count;
+    }
+
+    mugen_turn_plan_t repack_zone1(const uint32_t* query_tokens, uint32_t n_query_tokens) {
+        ensure_open();
+        if (n_query_tokens > 0 && query_tokens == nullptr) {
+            throw MugenException("null query_tokens with n_query_tokens > 0", MUGEN_ERR_NULL_PTR);
+        }
+
+        mugen_turn_plan_t plan{};
+        check_status(
+            "mugen_prepare_turn_or_stream",
+            mugen_prepare_turn_or_stream(engine_, query_tokens, n_query_tokens, &plan));
+
+        uint32_t n_mounts = 0;
+        check_status(
+            "mugen_get_turn_mounts(count)",
+            mugen_get_turn_mounts(engine_, nullptr, 0, &n_mounts));
+        std::vector<mugen_page_mount_t> mounts(n_mounts);
+        if (n_mounts > 0) {
+            check_status(
+                "mugen_get_turn_mounts",
+                mugen_get_turn_mounts(engine_, mounts.data(), n_mounts, &n_mounts));
+        }
+
+        uint32_t n_synth = 0;
+        check_status(
+            "mugen_get_turn_synth_tokens(count)",
+            mugen_get_turn_synth_tokens(engine_, nullptr, 0, &n_synth));
+        std::vector<uint32_t> synth_tokens(n_synth);
+        if (n_synth > 0) {
+            check_status(
+                "mugen_get_turn_synth_tokens",
+                mugen_get_turn_synth_tokens(engine_, synth_tokens.data(), n_synth, &n_synth));
+        }
+
+        const uint32_t z1_start = cfg_.w_pin;
+        const uint32_t z1_end = cfg_.w_pin + cfg_.w_swap;
+
+        std::vector<bool> keep_mount(n_mounts, false);
+        for (uint32_t i = 0; i < n_mounts; ++i) {
+            const auto& m = mounts[i];
+            if (m.is_reused != 0 && is_resident_in_backend(m.page_id, m.slot_start, m.n_tokens)) {
+                keep_mount[i] = true;
+            }
+        }
+
+        if (zone1_dirty_ || !resident_zone1_pages_.empty()) {
+            std::vector<std::pair<uint32_t, uint32_t>> kept_intervals;
+            for (uint32_t i = 0; i < n_mounts; ++i) {
+                if (keep_mount[i]) {
+                    kept_intervals.emplace_back(mounts[i].slot_start, mounts[i].slot_start + mounts[i].n_tokens);
+                }
+            }
+            std::sort(kept_intervals.begin(), kept_intervals.end());
+
+            uint32_t cursor = z1_start;
+            for (const auto& kv_int : kept_intervals) {
+                if (kv_int.first > cursor) {
+                    if (!callbacks_.kv_seq_rm(
+                            callbacks_.seq_id,
+                            static_cast<int32_t>(cursor),
+                            static_cast<int32_t>(kv_int.first))) {
+                        throw std::runtime_error("backend kv_seq_rm failed while clearing Zone 1 gap");
+                    }
+                }
+                cursor = std::max(cursor, kv_int.second);
+            }
+            if (cursor < z1_end) {
+                if (!callbacks_.kv_seq_rm(
+                        callbacks_.seq_id,
+                        static_cast<int32_t>(cursor),
+                        static_cast<int32_t>(z1_end))) {
+                    throw std::runtime_error("backend kv_seq_rm failed while clearing Zone 1 tail");
+                }
+            }
+        }
+
+        std::vector<ResidentMount> next_resident;
+        next_resident.reserve(n_mounts);
+
+        const size_t per_tok_elems =
+            static_cast<size_t>(cfg_.n_head_kv) * static_cast<size_t>(cfg_.head_dim);
+
+        for (uint32_t i = 0; i < n_mounts; ++i) {
+            const auto& m = mounts[i];
+            if (!keep_mount[i]) {
+                bool mounted_via_dma = false;
+                if (callbacks_.write_kv_slots && m.n_tokens == cfg_.page_tokens) {
+                    const size_t page_floats = static_cast<size_t>(m.n_tokens) * per_tok_elems;
+                    std::vector<std::vector<float>> layer_k(cfg_.n_layer, std::vector<float>(page_floats));
+                    std::vector<std::vector<float>> layer_v(cfg_.n_layer, std::vector<float>(page_floats));
+                    bool all_layers_ok = true;
+                    for (uint16_t l = 0; l < cfg_.n_layer; ++l) {
+                        const mugen_status_t mst = mugen_materialize_mounted_page_kv(
+                            engine_,
+                            m.page_id,
+                            l,
+                            layer_k[l].data(),
+                            layer_v[l].data(),
+                            page_floats);
+                        if (mst != MUGEN_OK) {
+                            all_layers_ok = false;
+                            break;
+                        }
+                    }
+                    if (all_layers_ok) {
+                        for (uint16_t l = 0; l < cfg_.n_layer; ++l) {
+                            if (!callbacks_.write_kv_slots(
+                                    l,
+                                    m.slot_start,
+                                    m.n_tokens,
+                                    layer_k[l].data(),
+                                    layer_v[l].data())) {
+                                throw std::runtime_error("backend write_kv_slots failed during Zone 1 DMA mount");
+                            }
+                        }
+                        mounted_via_dma = true;
+                    }
+                }
+
+                if (!mounted_via_dma) {
+                    uint32_t page_tok_count = 0;
+                    check_status(
+                        "mugen_get_page_tokens(count)",
+                        mugen_get_page_tokens(engine_, m.page_id, nullptr, 0, &page_tok_count));
+                    std::vector<uint32_t> page_toks(page_tok_count);
+                    if (page_tok_count > 0) {
+                        check_status(
+                            "mugen_get_page_tokens",
+                            mugen_get_page_tokens(
+                                engine_,
+                                m.page_id,
+                                page_toks.data(),
+                                page_tok_count,
+                                &page_tok_count));
+                        const uint32_t to_decode = std::min(page_tok_count, m.n_tokens);
+                        decode_contiguous_range(page_toks.data(), to_decode, m.slot_start, false);
+                    }
+                }
+            }
+            next_resident.push_back(ResidentMount{m.page_id, m.slot_start, m.n_tokens});
+        }
+
+        if (plan.n_prefill_tokens > 0 && !synth_tokens.empty()) {
+            const uint32_t count =
+                std::min<uint32_t>(plan.n_prefill_tokens, static_cast<uint32_t>(synth_tokens.size()));
+            decode_contiguous_range(synth_tokens.data(), count, plan.prefill_slot_start, false);
+        }
+
+        resident_zone1_pages_ = std::move(next_resident);
+        zone1_dirty_ = (!resident_zone1_pages_.empty() || plan.n_prefill_tokens > 0);
+        return plan;
+    }
+
+    /// Streams `n_tokens` without attached UTF-8 text (or a single token with `single_token_piece`).
+    std::pair<uint32_t, uint32_t> ingest_streaming_tokens(
+        const uint32_t* tokens,
+        size_t n_tokens,
+        const std::string& single_token_piece = std::string(),
+        bool compute_last_logit = true) {
+        if (single_token_piece.empty()) {
+            return ingest_streaming_tokens_with_pieces(
+                tokens,
+                nullptr,
+                n_tokens,
+                nullptr,
+                0,
+                compute_last_logit);
+        }
+        if (n_tokens != 1) {
+            throw MugenException(
+                "multi-token batches with text must use ingest_streaming_tokens_with_pieces",
+                MUGEN_ERR_INVALID_CONFIG);
+        }
+        const uint32_t one_len = static_cast<uint32_t>(single_token_piece.size());
+        return ingest_streaming_tokens_with_pieces(
+            tokens,
+            &one_len,
+            1,
+            single_token_piece.data(),
+            single_token_piece.size(),
+            compute_last_logit);
+    }
+
+    /// Streams `n_tokens` with exact per-token raw byte piece lengths (`token_utf8_lens[0..n_tokens]`,
+    /// summing to `utf8_len`), preserving 1-to-1 token/text correspondence across page boundaries (`D52-6`, `D53-4`).
+    std::pair<uint32_t, uint32_t> ingest_streaming_tokens_with_pieces(
+        const uint32_t* tokens,
+        const uint32_t* token_utf8_lens,
+        size_t n_tokens,
+        const char* utf8_bytes,
+        size_t utf8_len,
+        bool compute_last_logit = true) {
+        ensure_open();
+        if (n_tokens == 0) {
+            return {0, 0};
+        }
+        if (tokens == nullptr) {
+            throw MugenException("null tokens with n_tokens > 0", MUGEN_ERR_NULL_PTR);
+        }
+        if (utf8_len > 0 && (utf8_bytes == nullptr || token_utf8_lens == nullptr)) {
+            throw MugenException("null utf8_bytes or token_utf8_lens with utf8_len > 0", MUGEN_ERR_NULL_PTR);
+        }
+
+        const uint32_t batch_limit = std::max<uint32_t>(1u, callbacks_.max_decode_batch);
+        const uint32_t chunk_cap = std::max<uint32_t>(
+            1u,
+            std::min<uint32_t>({batch_limit, static_cast<uint32_t>(cfg_.page_tokens), cfg_.w_ring}));
+
+        uint32_t sum_evicted = 0;
+        uint32_t sum_shifted = 0;
+        const size_t per_tok_elems =
+            static_cast<size_t>(cfg_.n_head_kv) * static_cast<size_t>(cfg_.head_dim);
+
+        size_t cursor = 0;
+        size_t byte_cursor = 0;
+        while (cursor < n_tokens) {
+            const uint32_t chunk_len =
+                static_cast<uint32_t>(std::min<size_t>(n_tokens - cursor, chunk_cap));
+            const bool is_final_chunk = (cursor + chunk_len == n_tokens);
+
+            size_t chunk_bytes = 0;
+            if (token_utf8_lens != nullptr) {
+                for (uint32_t k = 0; k < chunk_len; ++k) {
+                    chunk_bytes += token_utf8_lens[cursor + k];
+                }
+                if (byte_cursor + chunk_bytes > utf8_len) {
+                    throw MugenException("token_utf8_lens sum exceeds utf8_len", MUGEN_ERR_INVALID_CONFIG);
+                }
+            }
+            const char* chunk_text_ptr =
+                (chunk_bytes > 0 && utf8_bytes != nullptr) ? (utf8_bytes + byte_cursor) : nullptr;
+            const uint32_t* chunk_lens_ptr =
+                (token_utf8_lens != nullptr) ? (token_utf8_lens + cursor) : nullptr;
+
+            uint32_t ev = 0;
+            uint32_t sh = 0;
+            check_status(
+                "mugen_step_ring_with_token_texts",
+                mugen_step_ring_with_token_texts(
+                    engine_,
+                    tokens + cursor,
+                    chunk_lens_ptr,
+                    chunk_len,
+                    chunk_text_ptr,
+                    chunk_bytes,
+                    &ev,
+                    &sh));
+            sum_evicted += ev;
+            sum_shifted += sh;
+
+            uint32_t n_actions = 0;
+            check_status(
+                "mugen_get_last_ring_actions(count)",
+                mugen_get_last_ring_actions(engine_, nullptr, 0, &n_actions));
+            std::vector<mugen_ring_action_t> actions(n_actions);
+            if (n_actions > 0) {
+                check_status(
+                    "mugen_get_last_ring_actions",
+                    mugen_get_last_ring_actions(engine_, actions.data(), n_actions, &n_actions));
+            }
+
+            uint32_t local_write_cursor = 0;
+            for (uint32_t a = 0; a < n_actions; ++a) {
+                const auto& act = actions[a];
+                if (act.kind == MUGEN_RING_ACTION_EVICT_SHIFT) {
+                    const size_t drop_n =
+                        std::min<size_t>(active_ring_tokens_.size(), act.shift_left_tokens);
+                    active_ring_tokens_.erase(
+                        active_ring_tokens_.begin(),
+                        active_ring_tokens_.begin() + static_cast<std::ptrdiff_t>(drop_n));
+
+                    const bool has_mode_a_dma = (callbacks_.write_kv_slots && tapped_any_layer_);
+                    if (has_mode_a_dma) {
+                        // Mode A Direct KV (`ShadowPreRopeRing`): preserves every layer's exact pre-shift `V`
+                        // AND applies fresh single-step RoPE to `K_pre` at `remaining_dst_start`, completely
+                        // bypassing `kv_seq_add` so YaRN `mscale` never compounds (`D53-R4-1`, `D53-R5-1`)!
+                        const uint32_t clear_end = (act.remaining_len > 0)
+                            ? (act.remaining_src_start + act.remaining_len)
+                            : (act.slot_start + act.shift_left_tokens);
+                        if (!callbacks_.kv_seq_rm(
+                                callbacks_.seq_id,
+                                static_cast<int32_t>(act.slot_start),
+                                static_cast<int32_t>(clear_end))) {
+                            throw std::runtime_error("backend kv_seq_rm failed during Mode A Zone 2 shift");
+                        }
+                        if (act.remaining_len > 0) {
+                            std::vector<float> k_rot(per_tok_elems);
+                            std::vector<float> v_raw(per_tok_elems);
+                            for (uint16_t l = 0; l < cfg_.n_layer; ++l) {
+                                for (uint32_t r = 0; r < act.remaining_len; ++r) {
+                                    check_status(
+                                        "mugen_read_ring_kv",
+                                        mugen_read_ring_kv(
+                                            engine_,
+                                            l,
+                                            r,
+                                            k_rot.data(),
+                                            v_raw.data(),
+                                            per_tok_elems));
+                                    if (!callbacks_.write_kv_slots(
+                                            l,
+                                            act.remaining_dst_start + r,
+                                            1,
+                                            k_rot.data(),
+                                            v_raw.data())) {
+                                        throw std::runtime_error(
+                                            "backend write_kv_slots failed during ShadowPreRopeRing refresh");
+                                    }
+                                }
+                            }
+                        }
+                    } else if (callbacks_.kv_seq_shift_unit_gain) {
+                        // Unit-gain shift backend: rotates `K` with effective amplitude `1.0` while keeping
+                        // every layer's cached `V` tensor untouched (`D53-R4-1`, `D53-R5-1`)!
+                        if (!callbacks_.kv_seq_rm(
+                                callbacks_.seq_id,
+                                static_cast<int32_t>(act.slot_start),
+                                static_cast<int32_t>(act.slot_start + act.shift_left_tokens))) {
+                            throw std::runtime_error("backend kv_seq_rm failed during unit-gain Zone 2 shift");
+                        }
+                        if (act.remaining_len > 0) {
+                            if (!callbacks_.kv_seq_shift_unit_gain(
+                                    callbacks_.seq_id,
+                                    static_cast<int32_t>(act.remaining_src_start),
+                                    static_cast<int32_t>(act.remaining_src_start + act.remaining_len),
+                                    -static_cast<int32_t>(act.shift_left_tokens))) {
+                                throw std::runtime_error("backend kv_seq_shift_unit_gain failed");
+                            }
+                        }
+                    } else if (callbacks_.backend_has_non_unit_shift_gain) {
+                        if (!callbacks_.allow_approximate_redecode_on_shift) {
+                            throw MugenException(
+                                "non-unit YaRN shift gain cannot use unmodified kv_seq_add without compounding key norms; "
+                                "provide Mode A Direct KV / kv_seq_shift_unit_gain or explicitly enable allow_approximate_redecode_on_shift",
+                                MUGEN_ERR_INVALID_CONFIG);
+                        }
+                        // Explicit opt-in context-rebuilding fallback (`--allow-yarn-redecode-fallback`):
+                        const uint32_t clear_end = (act.remaining_len > 0)
+                            ? (act.remaining_src_start + act.remaining_len)
+                            : (act.slot_start + act.shift_left_tokens);
+                        if (!callbacks_.kv_seq_rm(
+                                callbacks_.seq_id,
+                                static_cast<int32_t>(act.slot_start),
+                                static_cast<int32_t>(clear_end))) {
+                            throw std::runtime_error("backend kv_seq_rm failed during explicit YaRN redecode fallback");
+                        }
+                        if (act.remaining_len > 0) {
+                            if (active_ring_tokens_.size() < act.remaining_len) {
+                                throw std::runtime_error(
+                                    "internal active_ring_tokens_ shorter than remaining_len during YaRN redecode");
+                            }
+                            std::vector<uint32_t> surviving(
+                                active_ring_tokens_.begin(),
+                                active_ring_tokens_.begin() +
+                                    static_cast<std::ptrdiff_t>(act.remaining_len));
+                            const bool shift_is_final_op =
+                                compute_last_logit && is_final_chunk && (a + 1 == n_actions);
+                            decode_contiguous_range(
+                                surviving.data(),
+                                act.remaining_len,
+                                act.remaining_dst_start,
+                                shift_is_final_op);
+                        }
+                    } else {
+                        if (!callbacks_.kv_seq_rm(
+                                callbacks_.seq_id,
+                                static_cast<int32_t>(act.slot_start),
+                                static_cast<int32_t>(act.slot_start + act.shift_left_tokens))) {
+                            throw std::runtime_error("backend kv_seq_rm failed during Zone 2 eviction");
+                        }
+                        if (act.remaining_len > 0) {
+                            callbacks_.kv_seq_add(
+                                callbacks_.seq_id,
+                                static_cast<int32_t>(act.remaining_src_start),
+                                static_cast<int32_t>(act.remaining_src_start + act.remaining_len),
+                                -static_cast<int32_t>(act.shift_left_tokens));
+                        }
+                    }
+                } else if (act.kind == MUGEN_RING_ACTION_WRITE_SLOTS) {
+                    if (local_write_cursor + act.n_tokens > chunk_len) {
+                        throw std::runtime_error("internal ring write action exceeded chunk_len");
+                    }
+                    const uint32_t* write_ptr = tokens + cursor + local_write_cursor;
+                    for (uint32_t w = 0; w < act.n_tokens; ++w) {
+                        active_ring_tokens_.push_back(write_ptr[w]);
+                    }
+                    const bool want_logit =
+                        compute_last_logit && is_final_chunk && (local_write_cursor + act.n_tokens == chunk_len);
+                    decode_contiguous_range(
+                        write_ptr,
+                        act.n_tokens,
+                        act.slot_start,
+                        want_logit);
+
+                    if (callbacks_.tap_layer_pre_rope_kv) {
+                        const size_t batch_floats = static_cast<size_t>(act.n_tokens) * per_tok_elems;
+                        std::vector<float> k_pre(batch_floats);
+                        std::vector<float> v_buf(batch_floats);
+                        for (uint16_t l = 0; l < cfg_.n_layer; ++l) {
+                            if (callbacks_.tap_layer_pre_rope_kv(
+                                    l,
+                                    act.slot_start,
+                                    act.logical_start,
+                                    act.n_tokens,
+                                    k_pre.data(),
+                                    v_buf.data())) {
+                                check_status(
+                                    "mugen_tap_pre_rope",
+                                    mugen_tap_pre_rope(
+                                        engine_,
+                                        l,
+                                        act.logical_start,
+                                        k_pre.data(),
+                                        v_buf.data(),
+                                        batch_floats));
+                                tapped_any_layer_ = true;
+                            }
+                        }
+                    }
+
+                    local_write_cursor += act.n_tokens;
+                }
+            }
+
+            for (uint32_t j = 0; j < chunk_len; ++j) {
+                push_recent_query_token(tokens[cursor + j]);
+            }
+            cursor += chunk_len;
+            byte_cursor += chunk_bytes;
+        }
+
+        if (token_utf8_lens != nullptr && byte_cursor != utf8_len) {
+            throw MugenException("token_utf8_lens sum did not match utf8_len", MUGEN_ERR_INVALID_CONFIG);
+        }
+
+        return {sum_evicted, sum_shifted};
+    }
+
+    mugen_turn_plan_t prepare_turn_and_decode_prompt(
+        const std::vector<uint32_t>& prompt_tokens,
+        const std::vector<uint32_t>& prompt_piece_lens = {},
+        const std::string& prompt_concatenated_pieces = std::string()) {
+        if (prompt_tokens.empty()) {
+            throw MugenException("prompt_tokens must not be empty", MUGEN_ERR_INVALID_CONFIG);
+        }
+        if (!prompt_piece_lens.empty() && prompt_piece_lens.size() != prompt_tokens.size()) {
+            throw MugenException("prompt_piece_lens.size() != prompt_tokens.size()", MUGEN_ERR_INVALID_CONFIG);
+        }
+        const mugen_turn_plan_t plan =
+            repack_zone1(prompt_tokens.data(), static_cast<uint32_t>(prompt_tokens.size()));
+        (void)ingest_streaming_tokens_with_pieces(
+            prompt_tokens.data(),
+            prompt_piece_lens.empty() ? nullptr : prompt_piece_lens.data(),
+            prompt_tokens.size(),
+            prompt_concatenated_pieces.empty() ? nullptr : prompt_concatenated_pieces.data(),
+            prompt_concatenated_pieces.size(),
+            true);
+        return plan;
+    }
+
+    StepTokenOutcome step_generated_token(
+        uint32_t sampled_token,
+        const std::string& raw_token_piece,
+        bool allow_mid_stream_repack = true,
+        bool allow_novel_identifier_trigger = true) {
+        ensure_open();
+        StepTokenOutcome out{};
+
+        uint8_t should_repack = 0;
+        mugen_repack_reason_t reason = MUGEN_REPACK_NONE;
+        check_status(
+            "mugen_observe_stream_token",
+            mugen_observe_stream_token(
+                engine_,
+                sampled_token,
+                raw_token_piece.empty() ? nullptr : raw_token_piece.data(),
+                raw_token_piece.size(),
+                allow_novel_identifier_trigger ? 1u : 0u,
+                &should_repack,
+                &reason));
+
+        if (allow_mid_stream_repack && should_repack != 0) {
+            std::vector<uint32_t> query(recent_query_tail_.begin(), recent_query_tail_.end());
+            query.push_back(sampled_token);
+            (void)repack_zone1(query.data(), static_cast<uint32_t>(query.size()));
+            out.repacked_zone1 = true;
+            out.repack_reason = reason;
+        }
+
+        const auto ring_res =
+            ingest_streaming_tokens(&sampled_token, 1, raw_token_piece, /*compute_last_logit=*/true);
+        out.evicted_pages = ring_res.first;
+        out.shifted_tokens = ring_res.second;
+        return out;
+    }
+
+private:
+    struct ResidentMount {
+        uint64_t page_id;
+        uint32_t slot_start;
+        uint32_t n_tokens;
+    };
+
+    static constexpr size_t kMaxQueryTailTokens = 128;
+
+    MugenLlamaController(
+        mugen_engine_t* engine,
+        const mugen_config_c_t& cfg,
+        LlamaBackendCallbacks callbacks)
+        : engine_(engine), cfg_(cfg), callbacks_(std::move(callbacks)) {}
+
+    static void validate_callbacks(const LlamaBackendCallbacks& cb) {
+        if (!cb.decode_tokens_at_positions || !cb.kv_seq_rm || !cb.kv_seq_add) {
+            throw MugenException(
+                "LlamaBackendCallbacks requires decode_tokens_at_positions, kv_seq_rm, and kv_seq_add",
+                MUGEN_ERR_NULL_PTR);
+        }
+        const bool can_preserve_v_with_unit_gain =
+            static_cast<bool>(cb.kv_seq_shift_unit_gain) ||
+            (static_cast<bool>(cb.tap_layer_pre_rope_kv) && static_cast<bool>(cb.write_kv_slots));
+        if (cb.backend_has_non_unit_shift_gain &&
+            !can_preserve_v_with_unit_gain &&
+            !cb.allow_approximate_redecode_on_shift) {
+            throw MugenException(
+                "non-unit YaRN shift gain requires Mode A Direct KV, kv_seq_shift_unit_gain, or explicit allow_approximate_redecode_on_shift",
+                MUGEN_ERR_INVALID_CONFIG);
+        }
+    }
+
+    void ensure_open() const {
+        if (engine_ == nullptr) {
+            throw MugenException("MugenLlamaController is closed", MUGEN_ERR_NULL_PTR);
+        }
+    }
+
+    static void check_status(const char* op, mugen_status_t st) {
+        if (st != MUGEN_OK) {
+            throw MugenException(op, st);
+        }
+    }
+
+    bool is_resident_in_backend(uint64_t page_id, uint32_t slot_start, uint32_t n_tokens) const noexcept {
+        for (const auto& rm : resident_zone1_pages_) {
+            if (rm.page_id == page_id && rm.slot_start == slot_start && rm.n_tokens == n_tokens) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void push_recent_query_token(uint32_t tok) {
+        if (recent_query_tail_.size() >= kMaxQueryTailTokens) {
+            recent_query_tail_.pop_front();
+        }
+        recent_query_tail_.push_back(tok);
+    }
+
+    void decode_contiguous_range(
+        const uint32_t* tokens,
+        uint32_t n_tokens,
+        uint32_t slot_start,
+        bool compute_last_logit) {
+        if (n_tokens == 0) {
+            return;
+        }
+        const uint32_t batch_cap = std::max<uint32_t>(1u, callbacks_.max_decode_batch);
+        uint32_t done = 0;
+        std::vector<int32_t> pos_buf;
+
+        while (done < n_tokens) {
+            const uint32_t step = std::min<uint32_t>(n_tokens - done, batch_cap);
+            pos_buf.resize(step);
+            for (uint32_t i = 0; i < step; ++i) {
+                pos_buf[i] = static_cast<int32_t>(slot_start + done + i);
+            }
+            const bool want_logit = compute_last_logit && (done + step == n_tokens);
+            if (!callbacks_.decode_tokens_at_positions(tokens + done, pos_buf.data(), step, want_logit)) {
+                throw std::runtime_error("backend decode_tokens_at_positions returned false");
+            }
+            done += step;
+        }
+    }
+
+    mugen_engine_t* engine_ = nullptr;
+    mugen_config_c_t cfg_{};
+    LlamaBackendCallbacks callbacks_{};
+    std::vector<ResidentMount> resident_zone1_pages_{};
+    bool zone1_dirty_ = false;
+    bool tapped_any_layer_ = false;
+    std::deque<uint32_t> recent_query_tail_{};
+    std::deque<uint32_t> active_ring_tokens_{};
+};
+
+}  // namespace llamacpp
+}  // namespace mugen
+
+#endif  // MUGEN_LLAMACPP_HPP

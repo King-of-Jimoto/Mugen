@@ -1,0 +1,797 @@
+// Cycle-accurate C++17 End-to-End Verification Harness for `include/mugen_llamacpp.hpp`.
+//
+// Verifies physical `[0, W)` KV cell capacity invariants, Zone 0 pinning, Zone 2 streaming
+// eviction + `kv_seq_rm`/`kv_seq_add` shift, persistent SSD session close & reopen across
+// process restarts (including exact per-token byte boundaries in `ring_tail.mgring`),
+// multi-token split UTF-8 BPE assembly (`D53-1`), full non-sampled vocabulary fingerprinting
+// (`D53-3`), unpredictable private `mkdtemp` directory security (`D53-7`), Zone 1 page recall,
+// and mid-stream `<think>` repack preserving sampling logits.
+
+#include "mugen_llamacpp.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
+
+namespace {
+
+void require_true(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "llamacpp_e2e_harness assertion failed: %s\n", msg);
+        std::exit(1);
+    }
+}
+
+/// Creates an unpredictable private (`0700`) temporary directory (`D53-7`) so unprivileged
+/// local users cannot pre-create a fixed path in `/tmp` to DoS CI verification.
+std::filesystem::path create_secure_temp_dir() {
+    namespace fs = std::filesystem;
+#if defined(__unix__) || defined(__APPLE__)
+    std::string tmpl = (fs::temp_directory_path() / "mugen_cpp17_e2e.XXXXXX").string();
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    char* res = ::mkdtemp(buf.data());
+    require_true(res != nullptr, "mkdtemp created private temp dir");
+    return fs::path(res);
+#else
+    const auto base = fs::temp_directory_path();
+    for (uint32_t attempt = 0; attempt < 64; ++attempt) {
+        const auto ticks = static_cast<uint64_t>(
+            std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        fs::path cand = base / ("mugen_cpp17_e2e_" + std::to_string(ticks) + "_" + std::to_string(attempt));
+        std::error_code ec;
+        if (fs::create_directory(cand, ec) && !ec) {
+            return cand;
+        }
+    }
+    std::fprintf(stderr, "Failed to allocate unique temporary directory\n");
+    std::exit(1);
+#endif
+}
+
+struct SimulatedKvCell {
+    uint32_t token_id = 0;
+    bool via_dma = false;
+    int32_t pending_shift_delta = 0;
+    std::vector<float> l0_k;
+    std::vector<float> l0_v;
+    std::vector<float> l1_k;
+    std::vector<float> l1_v;
+};
+
+class SimulatedLlamaKvBackend {
+public:
+    SimulatedLlamaKvBackend(
+        uint32_t max_window,
+        uint16_t n_layer,
+        size_t per_tok_elems,
+        float l0_decode_mscale = 1.0f,
+        float l0_shift_gain = 1.0f,
+        float l1_decode_mscale = 1.0f,
+        float l1_shift_gain = 1.0f)
+        : max_window_(max_window),
+          n_layer_(n_layer),
+          per_tok_elems_(per_tok_elems),
+          l0_decode_mscale_(l0_decode_mscale),
+          l0_shift_gain_(l0_shift_gain),
+          l1_decode_mscale_(l1_decode_mscale),
+          l1_shift_gain_(l1_shift_gain) {}
+
+    mugen::llamacpp::LlamaBackendCallbacks make_callbacks(bool enable_mode_a_dma) {
+        mugen::llamacpp::LlamaBackendCallbacks cb{};
+        cb.seq_id = 0;
+        cb.max_decode_batch = 16;
+
+        cb.decode_tokens_at_positions = [this](
+                                            const uint32_t* tokens,
+                                            const int32_t* positions,
+                                            uint32_t n_tokens,
+                                            bool compute_last_logit) -> bool {
+            // Reproduce llama.cpp `llama_memory_update` -> `build_rope_shift`: queued `kv_seq_add`
+            // deltas coalesce per cell and apply `shift_gain_` ONCE when `llama_decode` runs (`D53-R7-1`)!
+            flush_pending_rope_shifts();
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                const int32_t pos = positions[i];
+                if (pos < 0 || static_cast<uint32_t>(pos) >= max_window_) {
+                    return false;
+                }
+                // Layer 1's V depends on causal context (`context_digest`) present at initial decode time!
+                float context_digest = 0.0f;
+                for (const auto& kv_prev : cells_) {
+                    if (kv_prev.first < pos && !kv_prev.second.l0_v.empty()) {
+                        context_digest += kv_prev.second.l0_v[0] * 0.01f;
+                    }
+                }
+                SimulatedKvCell cell{};
+                cell.token_id = tokens[i];
+                cell.via_dma = false;
+                cell.l0_k.resize(per_tok_elems_);
+                cell.l0_v.resize(per_tok_elems_);
+                cell.l1_k.resize(per_tok_elems_);
+                cell.l1_v.resize(per_tok_elems_);
+                for (size_t e = 0; e < per_tok_elems_; ++e) {
+                    cell.l0_k[e] =
+                        l0_decode_mscale_ * std::sin(static_cast<float>(tokens[i] * 7u + e) * 0.03f);
+                    cell.l0_v[e] = std::cos(static_cast<float>(tokens[i] * 11u + e) * 0.02f);
+                    cell.l1_k[e] =
+                        l1_decode_mscale_ * std::sin(static_cast<float>(tokens[i] * 13u + e) * 0.027f);
+                    cell.l1_v[e] =
+                        std::cos(static_cast<float>(tokens[i] * 17u + e) * 0.019f) + context_digest;
+                }
+                cells_[pos] = std::move(cell);
+                peak_live_cells_ = std::max(peak_live_cells_, cells_.size());
+                if (cells_.size() > max_window_) {
+                    return false;
+                }
+            }
+            ++decode_calls_;
+            decoded_tokens_total_ += n_tokens;
+            last_decode_had_logit_ = compute_last_logit;
+            return true;
+        };
+
+        cb.kv_seq_rm = [this](int32_t seq_id, int32_t p0, int32_t p1) -> bool {
+            if (seq_id != 0 || p0 < 0 || p1 < p0) {
+                return false;
+            }
+            auto it = cells_.lower_bound(p0);
+            while (it != cells_.end() && it->first < p1) {
+                it = cells_.erase(it);
+            }
+            return true;
+        };
+
+        cb.kv_seq_add = [this](int32_t seq_id, int32_t p0, int32_t p1, int32_t delta) {
+            require_true(seq_id == 0, "seq_id == 0");
+            std::vector<std::pair<int32_t, SimulatedKvCell>> moved;
+            auto it = cells_.lower_bound(p0);
+            while (it != cells_.end() && it->first < p1) {
+                // Reproduce llama.cpp `llama_kv_cells::seq_add`: update cell position and accumulate
+                // `pending_shift_delta += delta` WITHOUT applying `build_rope_shift` until next decode!
+                it->second.pending_shift_delta += delta;
+                moved.emplace_back(it->first + delta, std::move(it->second));
+                it = cells_.erase(it);
+            }
+            for (auto& kv : moved) {
+                require_true(
+                    kv.first >= 0 && static_cast<uint32_t>(kv.first) < max_window_,
+                    "shifted position within [0, max_window)");
+                cells_[kv.first] = std::move(kv.second);
+            }
+            peak_live_cells_ = std::max(peak_live_cells_, cells_.size());
+        };
+
+        if (enable_mode_a_dma) {
+            cb.tap_layer_pre_rope_kv = [this](
+                                           uint16_t layer_idx,
+                                           uint32_t /*slot_start*/,
+                                           uint64_t logical_pos,
+                                           uint32_t n_tokens,
+                                           float* out_k_pre,
+                                           float* out_v) -> bool {
+                if (layer_idx >= n_layer_) {
+                    return false;
+                }
+                for (uint32_t t = 0; t < n_tokens; ++t) {
+                    const uint64_t lp = logical_pos + t;
+                    for (size_t e = 0; e < per_tok_elems_; ++e) {
+                        const float base = static_cast<float>((lp + 1) * 13 + layer_idx * 5 + e);
+                        out_k_pre[t * per_tok_elems_ + e] = std::sin(base * 0.025f);
+                        out_v[t * per_tok_elems_ + e] = std::cos(base * 0.019f);
+                    }
+                }
+                return true;
+            };
+
+            cb.write_kv_slots = [this](
+                                    uint16_t layer_idx,
+                                    uint32_t slot_start,
+                                    uint32_t n_tokens,
+                                    const float* k_rot,
+                                    const float* v) -> bool {
+                if (layer_idx >= n_layer_ || slot_start + n_tokens > max_window_) {
+                    return false;
+                }
+                for (uint32_t t = 0; t < n_tokens; ++t) {
+                    const int32_t pos = static_cast<int32_t>(slot_start + t);
+                    auto& cell = cells_[pos];
+                    cell.via_dma = true;
+                    if (layer_idx == 0) {
+                        cell.l0_k.assign(
+                            k_rot + t * per_tok_elems_,
+                            k_rot + (t + 1) * per_tok_elems_);
+                        cell.l0_v.assign(
+                            v + t * per_tok_elems_,
+                            v + (t + 1) * per_tok_elems_);
+                    } else if (layer_idx == 1) {
+                        cell.l1_k.assign(
+                            k_rot + t * per_tok_elems_,
+                            k_rot + (t + 1) * per_tok_elems_);
+                        cell.l1_v.assign(
+                            v + t * per_tok_elems_,
+                            v + (t + 1) * per_tok_elems_);
+                    }
+                }
+                peak_live_cells_ = std::max(peak_live_cells_, cells_.size());
+                ++dma_writes_;
+                return cells_.size() <= max_window_;
+            };
+        }
+
+        return cb;
+    }
+
+    /// Runs `mugen::llamacpp::probe_kv_shift_logit_invariance` against this simulated multi-layer
+    /// KV backend, computing causal softmax attention across BOTH layer 0 (global) and layer 1
+    /// (local sliding-window `w_swa = 8`) so any per-layer non-unit shift gain skews output logits!
+    mugen::llamacpp::KvShiftProbeResult run_live_shift_probe(uint32_t window) {
+        const uint32_t ptoks[3] = {101u, 103u, 105u};
+        auto cb = make_callbacks(false);
+        return mugen::llamacpp::probe_kv_shift_logit_invariance(
+            window,
+            ptoks,
+            [this, &cb](
+                uint32_t tok,
+                int32_t pos,
+                bool want_logits,
+                std::vector<float>& out_logits) -> bool {
+                // Reproduce llama.cpp b9000 `llama_batch_allocr::init` strict contiguous-position check!
+                if (!cells_.empty() && pos != cells_.rbegin()->first + 1) {
+                    return false;
+                }
+                if (!cb.decode_tokens_at_positions(&tok, &pos, 1, want_logits)) {
+                    return false;
+                }
+                if (want_logits) {
+                    out_logits.assign(16, 0.0f);
+                    std::vector<float> q0(per_tok_elems_);
+                    std::vector<float> q1(per_tok_elems_);
+                    for (size_t e = 0; e < per_tok_elems_; ++e) {
+                        q0[e] = std::sin(static_cast<float>(tok * 7u + e) * 0.03f);
+                        q1[e] = std::sin(static_cast<float>(tok * 13u + e) * 0.027f);
+                    }
+                    // Multi-layer causal softmax attention (Layer 0 global, Layer 1 sliding-window <= 8)
+                    std::vector<double> w0;
+                    std::vector<double> w1;
+                    std::vector<const SimulatedKvCell*> vis0;
+                    std::vector<const SimulatedKvCell*> vis1;
+                    for (const auto& kv : cells_) {
+                        if (kv.first <= pos) {
+                            double dot0 = 0.0;
+                            for (size_t e = 0; e < per_tok_elems_; ++e) {
+                                dot0 += static_cast<double>(q0[e]) * kv.second.l0_k[e];
+                            }
+                            w0.push_back(std::exp(dot0 * 0.2));
+                            vis0.push_back(&kv.second);
+                            if (pos - kv.first <= 8) {
+                                double dot1 = 0.0;
+                                for (size_t e = 0; e < per_tok_elems_; ++e) {
+                                    dot1 += static_cast<double>(q1[e]) * kv.second.l1_k[e];
+                                }
+                                w1.push_back(std::exp(dot1 * 0.2));
+                                vis1.push_back(&kv.second);
+                            }
+                        }
+                    }
+                    double sum0 = 1e-12;
+                    for (double x : w0) sum0 += x;
+                    double sum1 = 1e-12;
+                    for (double x : w1) sum1 += x;
+                    for (size_t v = 0; v < 16; ++v) {
+                        double acc = 0.0;
+                        for (size_t j = 0; j < vis0.size(); ++j) {
+                            acc += (w0[j] / sum0) * vis0[j]->l0_v[v % per_tok_elems_];
+                        }
+                        for (size_t j = 0; j < vis1.size(); ++j) {
+                            acc += (w1[j] / sum1) * vis1[j]->l1_v[(v + 3) % per_tok_elems_];
+                        }
+                        out_logits[v] = static_cast<float>(acc);
+                    }
+                }
+                return true;
+            },
+            [&cb](int32_t p0, int32_t p1) -> bool { return cb.kv_seq_rm(0, p0, p1); },
+            [&cb](int32_t p0, int32_t p1, int32_t delta) { cb.kv_seq_add(0, p0, p1, delta); });
+    }
+
+    /// Unit-gain shift callback (`D53-R4-1`, `D53-R5-1`): shifts positions `[p0, p1)` by `delta`
+    /// with effective amplitude `1.0` while preserving multi-layer `l0_v` and `l1_v` bit-for-bit!
+    std::function<bool(int32_t, int32_t, int32_t, int32_t)> make_unit_gain_shift_callback() {
+        return [this](int32_t seq_id, int32_t p0, int32_t p1, int32_t delta) -> bool {
+            if (seq_id != 0 || p0 < 0 || p1 < p0) {
+                return false;
+            }
+            std::vector<std::pair<int32_t, SimulatedKvCell>> moved;
+            auto it = cells_.lower_bound(p0);
+            while (it != cells_.end() && it->first < p1) {
+                moved.emplace_back(it->first + delta, std::move(it->second));
+                it = cells_.erase(it);
+            }
+            for (auto& kv : moved) {
+                if (kv.first < 0 || static_cast<uint32_t>(kv.first) >= max_window_) {
+                    return false;
+                }
+                cells_[kv.first] = std::move(kv.second);
+            }
+            peak_live_cells_ = std::max(peak_live_cells_, cells_.size());
+            return true;
+        };
+    }
+
+    void flush_pending_rope_shifts() {
+        for (auto& kv : cells_) {
+            if (kv.second.pending_shift_delta != 0) {
+                for (float& kv_elem : kv.second.l0_k) {
+                    kv_elem *= l0_shift_gain_;
+                }
+                for (float& kv_elem : kv.second.l1_k) {
+                    kv_elem *= l1_shift_gain_;
+                }
+                kv.second.pending_shift_delta = 0;
+            }
+        }
+    }
+
+    size_t live_cells() const noexcept { return cells_.size(); }
+    size_t peak_live_cells() const noexcept { return peak_live_cells_; }
+    bool last_decode_had_logit() const noexcept { return last_decode_had_logit_; }
+    size_t dma_writes() const noexcept { return dma_writes_; }
+    const std::map<int32_t, SimulatedKvCell>& cells() const noexcept { return cells_; }
+
+private:
+    uint32_t max_window_;
+    uint16_t n_layer_;
+    size_t per_tok_elems_;
+    float l0_decode_mscale_ = 1.0f;
+    float l0_shift_gain_ = 1.0f;
+    float l1_decode_mscale_ = 1.0f;
+    float l1_shift_gain_ = 1.0f;
+    std::map<int32_t, SimulatedKvCell> cells_;
+    size_t peak_live_cells_ = 0;
+    size_t decode_calls_ = 0;
+    size_t decoded_tokens_total_ = 0;
+    size_t dma_writes_ = 0;
+    bool last_decode_had_logit_ = false;
+};
+
+}  // namespace
+
+int main() {
+    namespace fs = std::filesystem;
+    const fs::path base_tmp = create_secure_temp_dir();
+    const fs::path mode_b_dir = base_tmp / "mode_b_session";
+    const fs::path mode_a_dir = base_tmp / "mode_a_session";
+
+    // =========================================================================
+    // Pre-check 1 (Devin D53-1): Utf8IncrementalAssembler handles multi-token BPE
+    // splits of 3-byte Japanese ('あ' = E3 81 + 82) without outputting partial bytes!
+    // =========================================================================
+    {
+        mugen::llamacpp::Utf8IncrementalAssembler utf8_asm;
+        const std::string part1 = utf8_asm.push_bytes("\xE3\x81", 2);
+        require_true(part1.empty(), "incomplete 2/3 UTF-8 prefix held back from stdout");
+        const std::string part2 = utf8_asm.push_bytes("\x82!", 2);
+        require_true(part2 == "あ!", "completed 3-byte UTF-8 character emitted cleanly");
+    }
+
+    // =========================================================================
+    // Pre-check 2 (Devin D53-3): Full non-sampled vocabulary fingerprint detects
+    // a single difference at ID 101 inside a 32,768-token vocabulary!
+    // =========================================================================
+    const uint64_t vocab_hash = mugen::llamacpp::compute_vocab_fingerprint_fnv1a64(
+        32768,
+        1,
+        2,
+        [](int32_t id) -> std::pair<std::string, bool> {
+            return {"tok_" + std::to_string(id), id == 2};
+        });
+    const uint64_t vocab_hash_mut101 = mugen::llamacpp::compute_vocab_fingerprint_fnv1a64(
+        32768,
+        1,
+        2,
+        [](int32_t id) -> std::pair<std::string, bool> {
+            return {(id == 101) ? "tok_ALT_101" : ("tok_" + std::to_string(id)), id == 2};
+        });
+    require_true(vocab_hash != 0 && vocab_hash != vocab_hash_mut101,
+                 "non-sampled vocab fingerprint detects mutation at ID 101 / 32768");
+
+    // =========================================================================
+    // Pre-check 3 (Devin D53-R2-1): All 4 C11 MUGEN_QUANT_* constants (0..3) map
+    // 1-to-1 to mugen-core QuantType, while out-of-range value 4 is rejected!
+    // =========================================================================
+    {
+        const uint8_t valid_quants[4] = {
+            MUGEN_QUANT_FP16,
+            MUGEN_QUANT_BF16,
+            MUGEN_QUANT_Q8_0,
+            MUGEN_QUANT_Q4_0};
+        for (uint8_t qt : valid_quants) {
+            mugen_config_c_t qcfg{};
+            require_true(mugen_default_config(&qcfg) == MUGEN_OK, "default config for quant check");
+            qcfg.quant_type = qt;
+            mugen_engine_t* qeng = nullptr;
+            require_true(mugen_engine_create(&qcfg, &qeng) == MUGEN_OK && qeng != nullptr,
+                         "valid MUGEN_QUANT_* constant accepted by mugen_engine_create");
+            mugen_engine_destroy(qeng);
+        }
+        mugen_config_c_t bad_qcfg{};
+        require_true(mugen_default_config(&bad_qcfg) == MUGEN_OK, "default config for bad quant");
+        bad_qcfg.quant_type = 4;
+        mugen_engine_t* bad_qeng = nullptr;
+        require_true(mugen_engine_create(&bad_qcfg, &bad_qeng) == MUGEN_ERR_INVALID_CONFIG,
+                     "out-of-range quant_type=4 rejected with MUGEN_ERR_INVALID_CONFIG");
+    }
+
+    // =========================================================================
+    // Pre-check 4 (Devin D53-R2-2): align_token_pieces_to_source_bytes strips
+    // SentencePiece synthesized leading spaces (' ') and prepended BOS pieces!
+    // =========================================================================
+    {
+        const std::string sp_src = "次の行";  // 9 UTF-8 bytes (3 + 3 + 3)
+        const std::vector<std::string> sp_raw = {" 次の", "行"};  // 7 + 3 = 10 bytes with dummy ' '
+        const auto sp_lens = mugen::llamacpp::align_token_pieces_to_source_bytes(
+            sp_src.data(), sp_src.size(), sp_raw);
+        require_true(sp_lens.size() == 2 && sp_lens[0] == 6 && sp_lens[1] == 3,
+                     "SentencePiece synthesized leading space stripped cleanly ([6, 3] == 9 bytes)");
+
+        const std::string bos_src = "Hello";
+        const std::vector<std::string> bos_raw = {"<s>", " Hello"};
+        const auto bos_lens = mugen::llamacpp::align_token_pieces_to_source_bytes(
+            bos_src.data(), bos_src.size(), bos_raw);
+        require_true(bos_lens.size() == 2 && bos_lens[0] == 0 && bos_lens[1] == 5,
+                     "prepended BOS + SentencePiece leading space aligned to [0, 5]");
+
+        const std::string split_src = "\xE3\x81\x82";  // 3-byte UTF-8 'a'
+        const std::vector<std::string> split_raw = {std::string(" \xE3\x81", 3), std::string("\x82", 1)};
+        const auto split_lens = mugen::llamacpp::align_token_pieces_to_source_bytes(
+            split_src.data(), split_src.size(), split_raw);
+        require_true(split_lens.size() == 2 && split_lens[0] == 2 && split_lens[1] == 1,
+                     "SentencePiece leading space + split UTF-8 BPE aligned to [2, 1]");
+    }
+
+    // =========================================================================
+    // Pre-check 5 (Devin D53-R3-1): YaRN GGUF models preserve native YaRN scaling
+    // when `--rope-freq-scale` is overridden (both 0.5 and 1.0), while unscaled
+    // (`""` / `"none"`) GGUF models promote non-unit scale to LINEAR!
+    // =========================================================================
+    {
+        require_true(
+            !mugen::llamacpp::should_force_linear_rope_scaling("yarn", true, 0.5f) &&
+            !mugen::llamacpp::should_force_linear_rope_scaling("YaRN", true, 1.0f),
+            "YaRN GGUF preserves native YaRN scaling type under --rope-freq-scale");
+        require_true(
+            mugen::llamacpp::should_force_linear_rope_scaling("none", true, 0.5f) &&
+            mugen::llamacpp::should_force_linear_rope_scaling("", true, 0.25f),
+            "unscaled GGUF promotes non-unit --rope-freq-scale to LINEAR");
+        require_true(
+            !mugen::llamacpp::should_force_linear_rope_scaling("none", true, 1.0f) &&
+            !mugen::llamacpp::should_force_linear_rope_scaling("none", false, 0.5f),
+            "unit or unset --rope-freq-scale leaves scaling type untouched");
+    }
+
+    mugen_config_c_t cfg{};
+    require_true(mugen_default_config(&cfg) == MUGEN_OK, "mugen_default_config");
+    cfg.w_pin = 32;
+    cfg.w_swap = 64;
+    cfg.w_ring = 32;
+    cfg.sink_tokens = 4;
+    cfg.evict_batch_pages = 1;
+    cfg.n_layer = 2;
+    cfg.n_head_kv = 2;
+    cfg.head_dim = 32;
+    cfg.page_tokens = 32;
+
+    const uint32_t window = cfg.w_pin + cfg.w_swap + cfg.w_ring;  // 128 physical KV slots!
+    const size_t per_tok_elems = static_cast<size_t>(cfg.n_head_kv) * cfg.head_dim;  // 64
+    const uint8_t weights_hash[16] = {
+        0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
+        0x90, 0xA0, 0xB0, 0xC0, 0xD0, 0xE0, 0xF0, 0x01};
+
+    const std::vector<uint32_t> sink_toks = {1, 2, 3, 4};
+    const std::vector<uint32_t> sys_toks = {11, 12, 13, 14, 15, 16, 17, 18};  // total Zone 0 = 12
+
+    // =========================================================================
+    // Phase 1: Zero-Patch Mode B stream (20 pages = 640 tokens + 19 tail tokens)
+    //          with exact per-token byte piece lengths (`D52-6`, `D53-4`).
+    // =========================================================================
+    {
+        SimulatedLlamaKvBackend backend(window, cfg.n_layer, per_tok_elems);
+        auto ctrl = mugen::llamacpp::MugenLlamaController::open_session(
+            cfg,
+            mode_b_dir.string(),
+            weights_hash,
+            vocab_hash,
+            backend.make_callbacks(/*enable_mode_a_dma=*/false));
+
+        mugen::llamacpp::MugenLlamaController moved_ctrl = std::move(ctrl);
+        moved_ctrl.initialize_zone0_prefix(sink_toks, sys_toks, false);
+
+        std::vector<uint32_t> corpus;
+        std::vector<uint32_t> piece_lens;
+        std::string concat_pieces;
+        corpus.reserve(659);
+        piece_lens.reserve(659);
+
+        for (uint32_t p = 0; p < 20; ++p) {
+            for (uint32_t t = 0; t < 32; ++t) {
+                const uint32_t tid = (p == 2) ? (77000u + t) : (1000u + p * 40u + t);
+                corpus.push_back(tid);
+                const std::string pc = (p == 2 && t == 0) ? "MUGEN-77000:" : "w";
+                piece_lens.push_back(static_cast<uint32_t>(pc.size()));
+                concat_pieces.append(pc);
+            }
+        }
+        for (uint32_t t = 0; t < 19; ++t) {
+            corpus.push_back(88000u + t);
+            // Uneven piece lengths in tail (`D53-4`): 1 byte vs 9 bytes!
+            const std::string pc = (t == 18) ? "TAIL_END!" : "x";
+            piece_lens.push_back(static_cast<uint32_t>(pc.size()));
+            concat_pieces.append(pc);
+        }
+
+        const auto stats = moved_ctrl.ingest_streaming_tokens_with_pieces(
+            corpus.data(),
+            piece_lens.data(),
+            corpus.size(),
+            concat_pieces.data(),
+            concat_pieces.size(),
+            false);
+        require_true(stats.first == 20, "20 pages evicted to SSD");
+        require_true(backend.peak_live_cells() <= window, "Mode B peak KV cells <= 128");
+        moved_ctrl.flush_session();
+    }
+
+    // Reopening with vocab_hash_mut101 (differing ONLY at token ID 101!) MUST fail closed (`D53-3`)!
+    {
+        SimulatedLlamaKvBackend bad_backend(window, cfg.n_layer, per_tok_elems);
+        bool rejected = false;
+        try {
+            auto bad_ctrl = mugen::llamacpp::MugenLlamaController::open_session(
+                cfg,
+                mode_b_dir.string(),
+                weights_hash,
+                vocab_hash_mut101,
+                bad_backend.make_callbacks(false));
+            (void)bad_ctrl;
+        } catch (const mugen::llamacpp::MugenException&) {
+            rejected = true;
+        }
+        require_true(rejected, "mismatched vocab at token 101 rejected on reopen");
+    }
+
+    // =========================================================================
+    // Phase 2: Reopen SSD session -> verify ring_tail.mgring exact restoration,
+    //          Page 2 needle recall, split multi-token UTF-8 streaming (`D53-1`),
+    //          and `<thi` + `nk>` mid-stream repack!
+    // =========================================================================
+    {
+        SimulatedLlamaKvBackend backend2(window, cfg.n_layer, per_tok_elems);
+        auto ctrl2 = mugen::llamacpp::MugenLlamaController::open_session(
+            cfg,
+            mode_b_dir.string(),
+            weights_hash,
+            vocab_hash,
+            backend2.make_callbacks(/*enable_mode_a_dma=*/false));
+
+        ctrl2.initialize_zone0_prefix(sink_toks, sys_toks, false);
+        const uint32_t tail_restored = ctrl2.restore_session_ring_tail(false);
+        require_true(tail_restored == 19, "19 un-evicted Zone 2 tail tokens restored from SSD");
+        require_true(backend2.cells().count(96) == 1 && backend2.cells().at(96).token_id == 88000u,
+                     "restored ring tail occupies physical Zone 2 slot 96");
+
+        const std::vector<uint32_t> needle_prompt = {77002u, 77003u, 77004u, 77005u, 77006u};
+        const mugen_turn_plan_t plan = ctrl2.prepare_turn_and_decode_prompt(needle_prompt);
+        require_true(plan.n_prefill_tokens >= 32, "Mode B recalled Page 2 tokens into Zone 1");
+        require_true(backend2.last_decode_had_logit(), "prompt final token computed logits");
+        require_true(backend2.peak_live_cells() <= window, "reopened peak KV cells <= 128");
+
+        bool found_needle_in_zone1 = false;
+        for (int32_t pos = 32; pos < 96; ++pos) {
+            auto it = backend2.cells().find(pos);
+            if (it != backend2.cells().end() && it->second.token_id == 77000u) {
+                found_needle_in_zone1 = true;
+                break;
+            }
+        }
+        require_true(found_needle_in_zone1, "Page 2 needle token 77000 physically present in Zone 1");
+
+        // Stream split `<thi` + `nk>` + split multi-byte UTF-8 `'あ' = E3 81 + 82` (`D53-1`)!
+        const auto s1 = ctrl2.step_generated_token(91001u, "<thi", true, true);
+        require_true(!s1.repacked_zone1, "<thi prefix does not trigger repack yet");
+        const auto s2 = ctrl2.step_generated_token(91002u, "nk>", true, true);
+        require_true(s2.repacked_zone1 && s2.repack_reason == MUGEN_REPACK_THINK_START,
+                     "nk> completed <think> and repacked Zone 1");
+        require_true(backend2.last_decode_had_logit(), "s2 preserved sampling logits after repack");
+
+        (void)ctrl2.step_generated_token(91003u, std::string("\xE3\x81", 2), true, true);
+        (void)ctrl2.step_generated_token(91004u, std::string("\x82", 1), true, true);
+        require_true(backend2.last_decode_had_logit(), "split UTF-8 tokens decoded without error");
+        require_true(backend2.peak_live_cells() <= window, "post-repack peak KV cells <= 128");
+    }
+
+    // =========================================================================
+    // Phase 3: Mode A Direct Pre-RoPE KV DMA + ShadowPreRopeRing shift (w_ring=64)
+    // =========================================================================
+    mugen_config_c_t cfg_a = cfg;
+    cfg_a.w_ring = 64;
+    const uint32_t window_a = cfg_a.w_pin + cfg_a.w_swap + cfg_a.w_ring;  // 160 slots
+    {
+        SimulatedLlamaKvBackend backend_a1(window_a, cfg_a.n_layer, per_tok_elems);
+        auto ctrl_a1 = mugen::llamacpp::MugenLlamaController::open_session(
+            cfg_a,
+            mode_a_dir.string(),
+            weights_hash,
+            vocab_hash,
+            backend_a1.make_callbacks(/*enable_mode_a_dma=*/true));
+
+        ctrl_a1.initialize_zone0_prefix(sink_toks, {}, false);
+        std::vector<uint32_t> stream_a(160);
+        for (uint32_t i = 0; i < 160; ++i) {
+            stream_a[i] = 40000u + i;
+        }
+        const auto st_a = ctrl_a1.ingest_streaming_tokens(stream_a.data(), stream_a.size(), "", false);
+        require_true(st_a.first == 3, "Mode A evicted 3 WarmKv pages to SSD");
+        require_true(backend_a1.dma_writes() > 0, "ShadowPreRopeRing refreshed shifted Zone 2 slots");
+        require_true(backend_a1.peak_live_cells() <= window_a, "Mode A stream peak KV cells <= 160");
+        ctrl_a1.flush_session();
+    }
+
+    {
+        SimulatedLlamaKvBackend backend_a2(window_a, cfg_a.n_layer, per_tok_elems);
+        auto ctrl_a2 = mugen::llamacpp::MugenLlamaController::open_session(
+            cfg_a,
+            mode_a_dir.string(),
+            weights_hash,
+            vocab_hash,
+            backend_a2.make_callbacks(/*enable_mode_a_dma=*/true));
+
+        ctrl_a2.initialize_zone0_prefix(sink_toks, {}, false);
+        (void)ctrl_a2.restore_session_ring_tail(false);
+
+        const std::vector<uint32_t> q_a = {40001u, 40002u, 40003u, 40004u};
+        const mugen_turn_plan_t plan_a = ctrl_a2.prepare_turn_and_decode_prompt(q_a);
+        require_true(plan_a.n_dma_pages >= 1, "Mode A scheduled Direct KV DMA mount from SSD");
+        require_true(backend_a2.cells().count(32) == 1 && backend_a2.cells().at(32).via_dma,
+                     "Zone 1 slot 32 populated via Mode A Direct KV DMA");
+        require_true(backend_a2.peak_live_cells() <= window_a, "Mode A reopen peak KV cells <= 160");
+    }
+
+    // =========================================================================
+    // Phase 4 (Devin D53-R4-1, D53-R5-1, D53-R6-1 & D53-R6-2):
+    // 1. `DeepSeek-V2-Lite-Chat` (`freq_scale = 1/40`, canceled `shift_gain = 1.0` on all layers):
+    //    passes `probe_kv_shift_logit_invariance` (`unit_gain_verified == true`) and streams
+    //    with normal fast KV shifts (NO false startup rejection!).
+    // 2. `gpt-oss` with `--rope-freq-scale 1.0` (global layer 0 `shift_gain = 1.0`, sliding-window
+    //    layer 1 `shift_gain = 1.35`): caught by BOTH `has_any_non_unit_layer_shift_gain` AND
+    //    `probe_kv_shift_logit_invariance` (`unit_gain_verified == false`), failing closed unless
+    //    unit-gain shift / Mode A / explicit fallback is enabled!
+    // 3. Unit-gain shift backend (`kv_seq_shift_unit_gain`) preserves BOTH multi-layer `K` norms
+    //    AND multi-layer `V` (`l0_v` & context-dependent `l1_v`) bit-for-bit across shifts!
+    // =========================================================================
+    {
+        require_true(
+            !mugen::llamacpp::has_any_non_unit_layer_shift_gain({1.0f, 1.0f}) &&
+            mugen::llamacpp::has_any_non_unit_layer_shift_gain({1.0f, 1.35f}) &&
+            mugen::llamacpp::has_any_non_unit_layer_shift_gain({}),
+            "has_any_non_unit_layer_shift_gain evaluates every KV layer and fails closed when empty");
+
+        // (1) DeepSeek-V2-Lite-Chat simulation: freq_scale = 1/40, canceled effective shift_gain = 1.0f
+        {
+            SimulatedLlamaKvBackend ds_backend(
+                window_a, cfg_a.n_layer, per_tok_elems, 1.0f, 1.0f, 1.0f, 1.0f);
+            const auto ds_probe = ds_backend.run_live_shift_probe(window_a);
+            require_true(ds_probe.unit_gain_verified,
+                         "DeepSeek-V2-Lite-Chat unit-gain YaRN passes live shift probe without rejection");
+            auto ds_cb = ds_backend.make_callbacks(false);
+            ds_cb.backend_has_non_unit_shift_gain = !ds_probe.unit_gain_verified;
+            auto ds_ctrl =
+                mugen::llamacpp::MugenLlamaController::create_volatile(cfg_a, std::move(ds_cb));
+            ds_ctrl.initialize_zone0_prefix(sink_toks, {}, false);
+            std::vector<uint32_t> ds_toks(96, 51000u);
+            const auto ds_st = ds_ctrl.ingest_streaming_tokens(ds_toks.data(), ds_toks.size(), "", true);
+            require_true(ds_st.first == 1, "DeepSeek-V2-Lite-Chat streamed & shifted normally");
+        }
+
+        // (2) gpt-oss simulation with `--rope-freq-scale 1.0`: Layer 0 global has shift_gain=1.0f,
+        //     Layer 1 sliding-window retains trained 1/32 scale with shift_gain=1.35f!
+        {
+            SimulatedLlamaKvBackend gpt_oss_backend(
+                window_a, cfg_a.n_layer, per_tok_elems, 1.0f, 1.0f, 1.35f, 1.35f);
+            const auto oss_probe = gpt_oss_backend.run_live_shift_probe(window_a);
+            require_true(!oss_probe.unit_gain_verified,
+                         "gpt-oss sliding-window 1.35x shift amplification caught by live shift probe");
+            auto oss_cb = gpt_oss_backend.make_callbacks(false);
+            oss_cb.backend_has_non_unit_shift_gain = !oss_probe.unit_gain_verified;
+            bool rejected_oss = false;
+            try {
+                auto bad_oss =
+                    mugen::llamacpp::MugenLlamaController::create_volatile(cfg_a, std::move(oss_cb));
+                (void)bad_oss;
+            } catch (const mugen::llamacpp::MugenException& ex) {
+                rejected_oss = (ex.status() == MUGEN_ERR_INVALID_CONFIG);
+            }
+            require_true(rejected_oss,
+                         "gpt-oss non-unit SWA shift rejected fail-closed without explicit fallback");
+        }
+
+        // (3) Unit-gain shift backend (`kv_seq_shift_unit_gain`): preserves BOTH multi-layer `K` norms
+        //     AND multi-layer `V` (`l0_v`, context-dependent `l1_v`) bit-for-bit across shifts!
+        constexpr float kYarnMscale = 1.069f;
+        {
+            SimulatedLlamaKvBackend yarn_backend(
+                window_a, cfg_a.n_layer, per_tok_elems,
+                kYarnMscale, kYarnMscale, kYarnMscale, kYarnMscale);
+            const auto y_probe = yarn_backend.run_live_shift_probe(window_a);
+            require_true(!y_probe.unit_gain_verified,
+                         "uncanceled 1.069x YaRN shift gain caught by live shift probe");
+
+            auto yarn_cb = yarn_backend.make_callbacks(false);
+            yarn_cb.backend_has_non_unit_shift_gain = !y_probe.unit_gain_verified;
+            yarn_cb.kv_seq_shift_unit_gain = yarn_backend.make_unit_gain_shift_callback();
+
+            auto yarn_ctrl =
+                mugen::llamacpp::MugenLlamaController::create_volatile(cfg_a, std::move(yarn_cb));
+            yarn_ctrl.initialize_zone0_prefix(sink_toks, {}, false);
+
+            std::vector<uint32_t> batch1(48);
+            for (uint32_t i = 0; i < 48; ++i) {
+                batch1[i] = 60000u + i;
+            }
+            (void)yarn_ctrl.ingest_streaming_tokens(batch1.data(), batch1.size(), "", false);
+
+            std::map<uint32_t, std::pair<std::vector<float>, std::vector<float>>> pre_shift_v;
+            for (uint32_t off = 32; off < 48; ++off) {
+                const auto& c = yarn_backend.cells().at(96 + static_cast<int32_t>(off));
+                pre_shift_v[c.token_id] = {c.l0_v, c.l1_v};
+            }
+
+            std::vector<uint32_t> batch2(32);
+            for (uint32_t i = 0; i < 32; ++i) {
+                batch2[i] = 60048u + i;
+            }
+            const auto s_ev1 =
+                yarn_ctrl.ingest_streaming_tokens(batch2.data(), batch2.size(), "", true);
+            require_true(s_ev1.first == 1, "Page 0 evicted and surviving tokens shifted");
+
+            for (uint32_t i = 0; i < 16; ++i) {
+                const int32_t dst_slot = 96 + static_cast<int32_t>(i);
+                const uint32_t expected_tok = 60032u + i;
+                const auto& c = yarn_backend.cells().at(dst_slot);
+                require_true(c.token_id == expected_tok, "shifted YaRN token ID at dst_slot");
+                require_true(c.l0_v == pre_shift_v.at(expected_tok).first,
+                             "layer 0 V preserved identically across YaRN shift");
+                require_true(c.l1_v == pre_shift_v.at(expected_tok).second,
+                             "layer 1 context-dependent V preserved identically across YaRN shift");
+                for (size_t e = 0; e < per_tok_elems; ++e) {
+                    const float exp_k0 =
+                        kYarnMscale * std::sin(static_cast<float>(expected_tok * 7u + e) * 0.03f);
+                    const float exp_k1 =
+                        kYarnMscale * std::sin(static_cast<float>(expected_tok * 13u + e) * 0.027f);
+                    require_true(
+                        std::fabs(c.l0_k[e] - exp_k0) < 1e-5f &&
+                        std::fabs(c.l1_k[e] - exp_k1) < 1e-5f,
+                        "multi-layer YaRN K norms invariant after shift");
+                }
+            }
+        }
+    }
+
+    std::error_code ec;
+    fs::remove_all(base_tmp, ec);
+    std::printf(
+        "llamacpp_e2e_harness ok: window=%u, mode_b_pages=20+19tail, mode_a_dma_verified=true\n",
+        window);
+    return 0;
+}

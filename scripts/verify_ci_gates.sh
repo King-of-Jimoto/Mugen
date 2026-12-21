@@ -25,7 +25,7 @@ trap 'rm -rf "${TMP_ADAPTER_DIR}"' EXIT
 
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 
-# Verify both debug-assertions build and -O2 -DNDEBUG release build (Devin D13)
+# Verify C11 adapter in both debug-assertions build and -O2 -DNDEBUG release build (Devin D13)
 gcc -std=c11 -Wall -Wextra -Werror -pedantic \
   -Iinclude examples/llama_cpp_adapter.c \
   "${TARGET_DIR}/release/libmugen_ffi.a" -lpthread -ldl -lm \
@@ -37,3 +37,16 @@ gcc -std=c11 -O2 -DNDEBUG -Wall -Wextra -Werror -pedantic \
   "${TARGET_DIR}/release/libmugen_ffi.a" -lpthread -ldl -lm \
   -o "${TMP_ADAPTER_DIR}/llama_cpp_adapter_rel"
 "${TMP_ADAPTER_DIR}/llama_cpp_adapter_rel"
+
+# Verify C++17 llama.cpp RAII controller & SSD session E2E harness in debug and -O2 -DNDEBUG
+g++ -std=c++17 -Wall -Wextra -Werror -pedantic \
+  -Iinclude examples/llamacpp_e2e_harness.cpp \
+  "${TARGET_DIR}/release/libmugen_ffi.a" -lpthread -ldl -lm \
+  -o "${TMP_ADAPTER_DIR}/llamacpp_e2e_harness_dbg"
+"${TMP_ADAPTER_DIR}/llamacpp_e2e_harness_dbg"
+
+g++ -std=c++17 -O2 -DNDEBUG -Wall -Wextra -Werror -pedantic \
+  -Iinclude examples/llamacpp_e2e_harness.cpp \
+  "${TARGET_DIR}/release/libmugen_ffi.a" -lpthread -ldl -lm \
+  -o "${TMP_ADAPTER_DIR}/llamacpp_e2e_harness_rel"
+"${TMP_ADAPTER_DIR}/llamacpp_e2e_harness_rel"
