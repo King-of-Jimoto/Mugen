@@ -1203,6 +1203,9 @@ public:
         }
         const mugen_turn_plan_t plan =
             repack_zone1(prompt_tokens.data(), static_cast<uint32_t>(prompt_tokens.size()));
+        // Start stream queries at this prompt. A restored document tail can
+        // otherwise displace the selected page halfway through the answer.
+        recent_query_tail_.clear();
         (void)ingest_streaming_tokens_with_pieces(
             prompt_tokens.data(),
             prompt_piece_lens.empty() ? nullptr : prompt_piece_lens.data(),

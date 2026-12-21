@@ -563,11 +563,25 @@ int main() {
                      "recall precedes ring survivors and prompt after restart");
         require_true(cb.kv_seq_rm(0, 0, -1), "external sequence reset");
         resumed.notify_backend_kv_cleared();
-        resumed.step_generated_token(80000, "x", false);
+        resumed.step_generated_token(80000, " ", false);
         require_true(backend.cells().at(12).token_id == input[0] &&
                      backend.cells().at(44).token_id == input[64] &&
                      backend.cells().at(80).token_id == 80000 && backend.last_decode_had_logit(),
                      "generation restores the active sequence after an external reset");
+
+        std::vector<uint32_t> query;
+        mugen_selector_vtable_t selector{};
+        selector.user_ctx = &query;
+        selector.select_mounts = [](void* ctx, const uint32_t* tokens, uint32_t count,
+                                    uint32_t, mugen_mount_candidate_t*, uint32_t, uint32_t* out_count) {
+            static_cast<std::vector<uint32_t>*>(ctx)->assign(tokens, tokens + count);
+            *out_count = 0;
+            return 0;
+        };
+        resumed.register_selector(selector);
+        resumed.step_generated_token(80001, ".");
+        require_true(query == std::vector<uint32_t>({70002, 70003, 70004, 70005, 80000, 80001}),
+                     "stream repack queries only the current prompt and generated tokens");
     }
 
     // =========================================================================
