@@ -18,10 +18,14 @@ use mugen_core::key_sketch::{
 };
 use mugen_core::manifest::crc32c;
 use mugen_core::packer::{
-    pack_hybrid_budget, sanitize_plugin_candidates, RepackTriggerReason, SanitizeConfig,
-    StreamRepackGate,
+    pack_hybrid_budget, pack_hybrid_budget_with_micro_anchors, sanitize_plugin_candidates,
+    select_top_pages_with_supersession, MicroAnchorCandidate, RepackTriggerReason, SanitizeConfig,
+    StreamRepackGate, DEFAULT_SUPERSESSION_TIE_EPS,
 };
 use mugen_core::quant::{dequantize_tensor, quantize_tensor};
+use mugen_core::rollup_cow::{
+    is_high_entropy_global_query, RollupEngine, SalientIdfRollupSummarizer,
+};
 use mugen_core::rope::RopeTable;
 use mugen_core::selector::{BuiltinMinHashSelector, PageSelector};
 use mugen_core::session::assemble_valid_utf8_with_carry;
@@ -231,6 +235,8 @@ pub struct MugenEngine {
     last_turn_mounts: Vec<MugenPageMountC>,
     last_turn_synth_tokens: Vec<u32>,
     selected_builtin_pages: Vec<PageId>,
+    selected_plugin_signature: Vec<(u8, u64, f32)>,
+    rollup_engine: RollupEngine<SalientIdfRollupSummarizer>,
     vocab_piece_cache: HashMap<TokenId, Box<[u8]>>,
     key_center: RunningKeyCenter,
     active_query_key_sketch: Option<[u64; 2]>,
@@ -309,6 +315,24 @@ impl MugenEngine {
 impl Drop for MugenEngine {
     fn drop(&mut self) {
         let _ = self.flush_disk_session_internal();
+    }
+}
+
+fn fnv1a_tokens_64(tokens: &[TokenId]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &t in tokens {
+        for b in t.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn plugin_candidate_sig(c: &MountCandidate) -> (u8, u64, f32) {
+    match c {
+        MountCandidate::RawPage { page_id, score } => (0, *page_id, *score),
+        MountCandidate::SynthSpan { tokens, score } => (1, fnv1a_tokens_64(tokens), *score),
     }
 }
 
@@ -454,6 +478,9 @@ pub unsafe extern "C" fn mugen_engine_create(
             last_turn_mounts: Vec::new(),
             last_turn_synth_tokens: Vec::new(),
             selected_builtin_pages: Vec::new(),
+            selected_plugin_signature: Vec::new(),
+            rollup_engine: RollupEngine::new(8, SalientIdfRollupSummarizer::default())
+                .expect("fanout 8 valid"),
             vocab_piece_cache: HashMap::new(),
             key_center: RunningKeyCenter::new(),
             active_query_key_sketch: None,
@@ -555,6 +582,8 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             };
 
         let mut builtin_selector = BuiltinMinHashSelector::new();
+        let mut rollup_engine =
+            RollupEngine::new(8, SalientIdfRollupSummarizer::default()).expect("fanout 8 valid");
         let mut warm_page_set = HashSet::new();
         let mut page_tokens_store: HashMap<PageId, Box<[TokenId]>> = HashMap::new();
         let mut any_warm = false;
@@ -585,6 +614,7 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             if let Some(sk) = rp.key_sketch {
                 builtin_selector.attach_key_sketch(rp.page_id, sk);
             }
+            rollup_engine.ingest_evicted_page(rp.page_id, rp.tokens.clone());
             if rp.tier == TierState::ColdTok {
                 builtin_selector.attach_cold_tokens(rp.page_id, rp.tokens.clone());
             }
@@ -619,6 +649,8 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             last_turn_mounts: Vec::new(),
             last_turn_synth_tokens: Vec::new(),
             selected_builtin_pages: Vec::new(),
+            selected_plugin_signature: Vec::new(),
+            rollup_engine,
             vocab_piece_cache,
             key_center: RunningKeyCenter::new(),
             active_query_key_sketch: None,
@@ -1738,6 +1770,8 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
             if let Some(sk) = sp.key_sketch {
                 eng.builtin_selector.attach_key_sketch(sp.page_id, sk);
             }
+            eng.rollup_engine
+                .ingest_evicted_page(sp.page_id, sp.toks.clone());
             if tier == TierState::ColdTok {
                 eng.builtin_selector
                     .attach_cold_tokens(sp.page_id, sp.toks.clone());
@@ -1962,6 +1996,7 @@ unsafe fn prepare_zone1(
         if matches!(request, Some((false, _))) {
             eng.repack_gate.reset_session();
             eng.stream_utf8_carry.clear();
+            eng.selected_plugin_signature.clear();
         }
         eng.step_tick = eng.step_tick.saturating_add(1);
         let now_ts = SystemClock.now_unix_secs();
@@ -2030,13 +2065,96 @@ unsafe fn prepare_zone1(
             }
         });
 
-        // Built-in candidates are whole, equal-cost pages. Compare the exact
-        // winning set with the previous IDs before converting cold pages to
-        // anonymous token spans. Plugins control their own arbitrary spans.
+        let check_warm_availability = eng.disk_session.is_some()
+            || eng.any_historical_warm_kv
+            || eng.tapped_layers.iter().any(|&b| b);
+
         let mut selected = Vec::new();
-        let raw_candidates = if let Some(candidates) = plugin_candidates {
-            candidates
+        let mut next_plugin_sig = eng.selected_plugin_signature.clone();
+
+        let packed = if let Some(candidates) = plugin_candidates {
+            let page_cost = u32::from(eng.config.geometry.page_tokens);
+            let mut sorted_cands = candidates.clone();
+            sorted_cands.sort_by(|a, b| {
+                let sa = plugin_candidate_sig(a).2;
+                let sb = plugin_candidate_sig(b).2;
+                sb.total_cmp(&sa)
+            });
+            let mut proposed_sig: Vec<(u8, u64, f32)> = Vec::new();
+            let mut rem_budget = eng.config.w_swap;
+            for c in &sorted_cands {
+                let cost = match c {
+                    MountCandidate::RawPage { .. } => page_cost,
+                    MountCandidate::SynthSpan { tokens, .. } => {
+                        u32::try_from(tokens.len()).unwrap_or(u32::MAX)
+                    }
+                };
+                if cost <= rem_budget {
+                    rem_budget -= cost;
+                    proposed_sig.push(plugin_candidate_sig(c));
+                }
+            }
+
+            if stream && !eng.selected_plugin_signature.is_empty() {
+                let mut cur_ids: Vec<(u8, u64)> = eng
+                    .selected_plugin_signature
+                    .iter()
+                    .map(|&(k, id, _)| (k, id))
+                    .collect();
+                let mut prop_ids: Vec<(u8, u64)> =
+                    proposed_sig.iter().map(|&(k, id, _)| (k, id)).collect();
+                cur_ids.sort_unstable();
+                prop_ids.sort_unstable();
+                if cur_ids == prop_ids {
+                    return MugenStatus::Ok;
+                }
+                let latest_scores: HashMap<(u8, u64), f32> = candidates
+                    .iter()
+                    .map(|c| {
+                        let (k, id, s) = plugin_candidate_sig(c);
+                        ((k, id), s)
+                    })
+                    .collect();
+                let current_score: f32 = eng
+                    .selected_plugin_signature
+                    .iter()
+                    .map(|&(k, id, prev_s)| latest_scores.get(&(k, id)).copied().unwrap_or(prev_s))
+                    .sum();
+                let proposed_score: f32 = proposed_sig.iter().map(|&(_, _, s)| s).sum();
+                if !eng.repack_gate.should_swap(current_score, proposed_score) {
+                    return MugenStatus::Ok;
+                }
+            }
+            next_plugin_sig = proposed_sig;
+
+            let demoted_cands: Vec<MountCandidate> = candidates
+                .into_iter()
+                .filter_map(|c| match c {
+                    MountCandidate::RawPage { page_id, score }
+                        if check_warm_availability && !eng.warm_page_set.contains(&page_id) =>
+                    {
+                        eng.page_tokens_store
+                            .get(&page_id)
+                            .filter(|toks| !toks.is_empty())
+                            .map(|toks| MountCandidate::SynthSpan {
+                                tokens: toks.to_vec(),
+                                score,
+                            })
+                    }
+                    other => Some(other),
+                })
+                .collect();
+
+            let Ok(p) = pack_hybrid_budget(
+                &demoted_cands,
+                eng.config.w_swap,
+                eng.config.geometry.page_tokens,
+            ) else {
+                return MugenStatus::ErrInternal;
+            };
+            p
         } else {
+            next_plugin_sig.clear();
             let query_utf8 = eng.reconstruct_query_utf8(query);
             let ranked = eng.builtin_selector.rank_pages_hybrid(
                 query,
@@ -2045,54 +2163,109 @@ unsafe fn prepare_zone1(
                 now_ts,
             );
             let limit = (eng.config.swap_capacity_pages() as usize).min(16);
-            let winners = &ranked[..ranked.len().min(limit)];
+            let has_overflow_scatter = ranked.len() > limit && limit >= 4;
+            let full_page_cap = if has_overflow_scatter {
+                limit - 1
+            } else {
+                limit
+            };
+            let winners = select_top_pages_with_supersession(
+                &ranked,
+                full_page_cap,
+                DEFAULT_SUPERSESSION_TIE_EPS,
+            );
+
             if stream && !eng.selected_builtin_pages.is_empty() {
-                let current = ranked
+                let mut cur_ids = eng.selected_builtin_pages.clone();
+                let mut prop_ids: Vec<PageId> = winners.iter().map(|(id, _)| *id).collect();
+                cur_ids.sort_unstable();
+                prop_ids.sort_unstable();
+                if cur_ids == prop_ids {
+                    return MugenStatus::Ok;
+                }
+                let current: f32 = ranked
                     .iter()
                     .filter(|(id, _)| eng.selected_builtin_pages.contains(id))
-                    .map(|(_, score)| score)
+                    .map(|(_, score)| *score)
                     .sum();
-                let proposed = winners.iter().map(|(_, score)| score).sum();
+                let proposed: f32 = winners.iter().map(|(_, score)| *score).sum();
                 if !eng.repack_gate.should_swap(current, proposed) {
                     return MugenStatus::Ok;
                 }
             }
+
             selected.extend(winners.iter().map(|(id, _)| *id));
-            winners
+            let selected_set: HashSet<PageId> = selected.iter().copied().collect();
+
+            let mut base_candidates: Vec<MountCandidate> = winners
                 .iter()
                 .filter_map(|&(id, score)| eng.builtin_selector.page_candidate(id, score))
-                .collect()
-        };
+                .map(|c| match c {
+                    MountCandidate::RawPage { page_id, score }
+                        if check_warm_availability && !eng.warm_page_set.contains(&page_id) =>
+                    {
+                        eng.page_tokens_store
+                            .get(&page_id)
+                            .filter(|toks| !toks.is_empty())
+                            .map_or(MountCandidate::RawPage { page_id, score }, |toks| {
+                                MountCandidate::SynthSpan {
+                                    tokens: toks.to_vec(),
+                                    score,
+                                }
+                            })
+                    }
+                    other => other,
+                })
+                .collect();
 
-        // Auto-demote any RawPage candidate without active Warm KV (including Mode B Cold-only disk sessions!)
-        let check_warm_availability = eng.disk_session.is_some()
-            || eng.any_historical_warm_kv
-            || eng.tapped_layers.iter().any(|&b| b);
-
-        let candidates: Vec<MountCandidate> = raw_candidates
-            .into_iter()
-            .filter_map(|c| match c {
-                MountCandidate::RawPage { page_id, score }
-                    if check_warm_availability && !eng.warm_page_set.contains(&page_id) =>
-                {
-                    eng.page_tokens_store
-                        .get(&page_id)
-                        .filter(|toks| !toks.is_empty())
-                        .map(|toks| MountCandidate::SynthSpan {
-                            tokens: toks.to_vec(),
-                            score,
-                        })
+            let mut anchor_storage: Vec<(PageId, f32, Vec<TokenId>)> = Vec::new();
+            if has_overflow_scatter {
+                if is_high_entropy_global_query(&ranked) {
+                    let rollup_hits = eng.rollup_engine.route_query(query, true, 2);
+                    for hit in rollup_hits {
+                        if !hit.tokens.is_empty() && hit.level > 0 {
+                            base_candidates.push(MountCandidate::SynthSpan {
+                                tokens: hit.tokens.into_iter().take(12).collect(),
+                                score: 0.25 + f32::from(hit.level) * 0.05,
+                            });
+                        }
+                    }
                 }
-                other => Some(other),
-            })
-            .collect();
+                for &(pid, score) in &ranked {
+                    if !selected_set.contains(&pid) {
+                        if let Some(toks) = eng.builtin_selector.extract_micro_anchor(pid, 8) {
+                            if !toks.is_empty() {
+                                anchor_storage.push((pid, score, toks));
+                            }
+                        }
+                    }
+                }
+            }
+            let micro_refs: Vec<MicroAnchorCandidate<'_>> = anchor_storage
+                .iter()
+                .map(|(pid, s, t)| MicroAnchorCandidate {
+                    page_id: *pid,
+                    tokens: t.as_slice(),
+                    score: *s,
+                })
+                .collect();
+            let reserve = if micro_refs.is_empty() {
+                0
+            } else {
+                u32::from(eng.config.geometry.page_tokens)
+            };
 
-        let Ok(packed) = pack_hybrid_budget(
-            &candidates,
-            eng.config.w_swap,
-            eng.config.geometry.page_tokens,
-        ) else {
-            return MugenStatus::ErrInternal;
+            let Ok(p) = pack_hybrid_budget_with_micro_anchors(
+                &base_candidates,
+                &micro_refs,
+                eng.config.w_swap,
+                eng.config.geometry.page_tokens,
+                reserve,
+                DEFAULT_SUPERSESSION_TIE_EPS,
+            ) else {
+                return MugenStatus::ErrInternal;
+            };
+            p
         };
 
         let synth_len = packed.synth_tokens.len() as u32;
@@ -2119,6 +2292,7 @@ unsafe fn prepare_zone1(
             .collect();
         eng.last_turn_synth_tokens = packed.synth_tokens;
         eng.selected_builtin_pages = selected;
+        eng.selected_plugin_signature = next_plugin_sig;
         if let Some((_, applied)) = request {
             unsafe { ptr::write(applied, 1) };
         }
@@ -3753,5 +3927,153 @@ mod tests {
 
         unsafe { mugen_engine_destroy(reopened) };
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[repr(C)]
+    struct HysteresisPluginCtx {
+        target_pid: u64,
+        score: f32,
+    }
+
+    unsafe extern "C" fn hysteresis_plugin_select(
+        user_ctx: *mut c_void,
+        _query_tokens: *const u32,
+        _n_query_tokens: u32,
+        _swap_budget_tokens: u32,
+        out_candidates: *mut MugenMountCandidateC,
+        max_candidates: u32,
+        out_count: *mut u32,
+    ) -> i32 {
+        if max_candidates == 0 || user_ctx.is_null() {
+            return -1;
+        }
+        let ctx = unsafe { &*(user_ctx.cast::<HysteresisPluginCtx>()) };
+        unsafe {
+            ptr::write(
+                out_candidates,
+                MugenMountCandidateC {
+                    kind: MugenCandidateKind::RawPage as u32,
+                    page_id: ctx.target_pid,
+                    synth_tokens: ptr::null(),
+                    n_tokens: 0,
+                    score: ctx.score,
+                },
+            );
+            ptr::write(out_count, 1);
+        }
+        0
+    }
+
+    #[test]
+    fn fw21_fw22_external_plugin_streaming_hysteresis_parity() {
+        let cfg = MugenConfigC {
+            w_pin: 32,
+            w_swap: 32,
+            w_ring: 64,
+            sink_tokens: 16,
+            evict_batch_pages: 1,
+            n_layer: 2,
+            n_head_kv: 1,
+            head_dim: 32,
+            page_tokens: 32,
+            quant_type: QuantType::Q8_0 as u8,
+            rope_freq_base: 10_000.0,
+            rope_freq_scale: 1.0,
+        };
+        let mut eng: *mut MugenEngine = ptr::null_mut();
+        assert_eq!(
+            unsafe { mugen_engine_create(&cfg, &mut eng) },
+            MugenStatus::Ok
+        );
+
+        // Evict 3 pages (0, 1, 2)
+        for p in 0..5u32 {
+            let toks: Vec<u32> = (0..32).map(|k| 100 + p * 32 + k).collect();
+            let mut ev = 0u32;
+            let mut sh = 0u32;
+            assert_eq!(
+                unsafe { mugen_step_ring(eng, toks.as_ptr(), 32, &mut ev, &mut sh) },
+                MugenStatus::Ok
+            );
+        }
+
+        let mut pctx = Box::new(HysteresisPluginCtx {
+            target_pid: 0,
+            score: 0.900,
+        });
+        let pctx_ptr: *mut HysteresisPluginCtx = &mut *pctx;
+        assert_eq!(
+            unsafe {
+                mugen_engine_register_selector(
+                    eng,
+                    MugenSelectorVTable {
+                        user_ctx: pctx_ptr.cast::<c_void>(),
+                        on_page_evicted: None,
+                        select_mounts: Some(hysteresis_plugin_select),
+                    },
+                )
+            },
+            MugenStatus::Ok
+        );
+
+        let q = [101u32];
+        let mut plan = MugenTurnPlanC::default();
+        let mut applied = 0u8;
+        // Turn start (stream=0) mounts page 0
+        assert_eq!(
+            unsafe { mugen_prepare_zone1(eng, q.as_ptr(), 1, 0, &mut plan, &mut applied) },
+            MugenStatus::Ok
+        );
+        assert_eq!(applied, 1);
+
+        // Enter <think> block
+        let mut should_repack = 0u8;
+        let mut reason = MugenRepackReasonC::None;
+        let open_tag = b"<think>";
+        assert_eq!(
+            unsafe {
+                mugen_observe_stream_token(
+                    eng,
+                    900,
+                    open_tag.as_ptr().cast::<c_char>(),
+                    open_tag.len(),
+                    0,
+                    &mut should_repack,
+                    &mut reason,
+                )
+            },
+            MugenStatus::Ok
+        );
+
+        // F-W21 (a): Identical candidate set during <think> -> applied == 0
+        assert_eq!(
+            unsafe { mugen_prepare_zone1(eng, q.as_ptr(), 1, 1, &mut plan, &mut applied) },
+            MugenStatus::Ok
+        );
+        assert_eq!(applied, 0);
+
+        // F-W21 (b): Different page 1 with +0.001 jitter (0.901 - 0.900 < 0.15) -> blocked!
+        unsafe {
+            (*pctx_ptr).target_pid = 1;
+            (*pctx_ptr).score = 0.901;
+        }
+        assert_eq!(
+            unsafe { mugen_prepare_zone1(eng, q.as_ptr(), 1, 1, &mut plan, &mut applied) },
+            MugenStatus::Ok
+        );
+        assert_eq!(applied, 0);
+
+        // F-W22: High-gain discovery page 2 (+0.35 gain >= 0.15) -> applied == 1!
+        unsafe {
+            (*pctx_ptr).target_pid = 2;
+            (*pctx_ptr).score = 1.250;
+        }
+        assert_eq!(
+            unsafe { mugen_prepare_zone1(eng, q.as_ptr(), 1, 1, &mut plan, &mut applied) },
+            MugenStatus::Ok
+        );
+        assert_eq!(applied, 1);
+
+        unsafe { mugen_engine_destroy(eng) };
     }
 }

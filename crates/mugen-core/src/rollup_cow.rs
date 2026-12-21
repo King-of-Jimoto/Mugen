@@ -55,6 +55,121 @@ impl RollupSummarizer for TopFrequencyRollupSummarizer {
     }
 }
 
+/// Zero-dependency IDF-weighted rollup summarizer suppressing ubiquitous boilerplate tokens
+/// while preserving distinctive terms and chronological order (`#75`).
+#[derive(Debug, Clone)]
+pub struct SalientIdfRollupSummarizer {
+    pub max_summary_tokens: usize,
+    pub stop_tokens: HashSet<TokenId>,
+}
+
+impl Default for SalientIdfRollupSummarizer {
+    fn default() -> Self {
+        Self {
+            max_summary_tokens: 24,
+            stop_tokens: HashSet::new(),
+        }
+    }
+}
+
+impl RollupSummarizer for SalientIdfRollupSummarizer {
+    fn summarize_window(&self, _level: u8, source_pages: &[(PageId, &[TokenId])]) -> Vec<TokenId> {
+        if self.max_summary_tokens == 0 || source_pages.is_empty() {
+            return Vec::new();
+        }
+        struct TokStat {
+            page_df: usize,
+            tf: usize,
+            first_seen: usize,
+            is_boundary: bool,
+        }
+        let mut stats: HashMap<TokenId, TokStat> = HashMap::new();
+        let mut cursor = 0usize;
+        for (_, toks) in source_pages {
+            let mut seen_page = HashSet::new();
+            let last_idx = toks.len().saturating_sub(1);
+            for (pos, &t) in toks.iter().enumerate() {
+                if self.stop_tokens.contains(&t) {
+                    cursor += 1;
+                    continue;
+                }
+                let is_b = pos == 0 || pos == last_idx;
+                let ent = stats.entry(t).or_insert(TokStat {
+                    page_df: 0,
+                    tf: 0,
+                    first_seen: cursor,
+                    is_boundary: false,
+                });
+                ent.tf += 1;
+                ent.is_boundary |= is_b;
+                if seen_page.insert(t) {
+                    ent.page_df += 1;
+                }
+                cursor += 1;
+            }
+        }
+        let n_pages = source_pages.len() as f64;
+        let mut scored: Vec<(TokenId, f64, usize)> = stats
+            .into_iter()
+            .map(|(tok, st)| {
+                let idf = ((n_pages + 1.0) / (st.page_df as f64 + 1.0)).ln() + 1.0;
+                let tf_w = 1.0 + (st.tf.min(4) as f64).ln() * 0.35;
+                let mut score = idf * tf_w;
+                if source_pages.len() >= 2 && st.page_df == source_pages.len() {
+                    let rep = (st.tf as f64 / n_pages).max(1.0);
+                    score *= 0.15 / rep.ln().max(1.0);
+                }
+                if st.is_boundary && source_pages.len() <= 8 {
+                    score *= 1.15;
+                }
+                (tok, score, st.first_seen)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        scored.truncate(self.max_summary_tokens);
+        scored.sort_unstable_by_key(|&(_, _, fs)| fs);
+        scored.into_iter().map(|(t, _, _)| t).collect()
+    }
+}
+
+/// Detects flat, high-entropy global queries suitable for rollup-level blending (`#75`, `F-W19`).
+/// Sharp local needle queries (`top1 >= 1.65 * fourth`) strictly return `false`.
+#[must_use]
+pub fn is_high_entropy_global_query(ranked_scores: &[(PageId, f32)]) -> bool {
+    if ranked_scores.len() < 4 {
+        return false;
+    }
+    let mut pos: Vec<f32> = ranked_scores
+        .iter()
+        .map(|(_, s)| *s)
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .collect();
+    if pos.len() < 4 {
+        return false;
+    }
+    pos.sort_by(|a, b| b.total_cmp(a));
+    pos.truncate(8);
+    let top1 = pos[0];
+    let fourth = pos[3];
+    if top1 <= 0.0 || top1 >= 1.65 * fourth {
+        return false;
+    }
+    let sum: f64 = pos.iter().map(|&s| f64::from(s)).sum();
+    if sum <= 0.0 {
+        return false;
+    }
+    let ent: f64 = pos
+        .iter()
+        .map(|&s| {
+            let p = f64::from(s) / sum;
+            -p * p.ln()
+        })
+        .sum();
+    let max_ent = (pos.len() as f64).ln();
+    let norm_ent = if max_ent > 0.0 { ent / max_ent } else { 0.0 };
+    norm_ent >= 0.88 && top1 < 1.35 * fourth
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RollupNode {
     pub meta_id: u64,
@@ -355,5 +470,57 @@ mod tests {
         assert_eq!(branch_a.get_page(1005), None);
         assert_eq!(branch_b.get_page(1005), Some(&[8888][..]));
         assert_eq!(store.fork_session().get_page(42), Some(&[42, 43][..]));
+    }
+
+    #[test]
+    fn fw19_fw20_salient_idf_rollup_sharp_needle_guard_and_16k_page_latency() {
+        // SalientIdfRollupSummarizer suppresses ubiquitous boilerplate (token 7 occurs 8x in every page)
+        let s = SalientIdfRollupSummarizer {
+            max_summary_tokens: 4,
+            stop_tokens: HashSet::new(),
+        };
+        let p0 = vec![7, 7, 7, 7, 9001, 7, 7, 7, 7];
+        let p1 = vec![7, 7, 7, 7, 9002, 7, 7, 7, 7];
+        let p2 = vec![7, 7, 7, 7, 9003, 7, 7, 7, 7];
+        let p3 = vec![7, 7, 7, 7, 9004, 7, 7, 7, 7];
+        let sum = s.summarize_window(1, &[(0, &p0), (1, &p1), (2, &p2), (3, &p3)]);
+        assert_eq!(sum, vec![9001, 9002, 9003, 9004]);
+
+        // F-W19: Sharp needle peak NEVER triggers global rollup dilution
+        let sharp = vec![(10, 0.95), (11, 0.22), (12, 0.20), (13, 0.19), (14, 0.18)];
+        assert!(!is_high_entropy_global_query(&sharp));
+
+        let flat_global = vec![
+            (1, 0.52),
+            (2, 0.51),
+            (3, 0.50),
+            (4, 0.49),
+            (5, 0.48),
+            (6, 0.48),
+            (7, 0.47),
+            (8, 0.47),
+        ];
+        assert!(is_high_entropy_global_query(&flat_global));
+
+        // F-W20: 16,000-page RollupEngine ingestion & sub-millisecond frontier routing
+        let mut eng = RollupEngine::new(
+            8,
+            SalientIdfRollupSummarizer {
+                max_summary_tokens: 16,
+                stop_tokens: HashSet::new(),
+            },
+        )
+        .unwrap();
+        for pid in 0..16_000u64 {
+            eng.ingest_evicted_page(pid, vec![1, 2, 1000 + (pid % 64) as u32, (pid / 64) as u32]);
+        }
+        let t0 = std::time::Instant::now();
+        let hits = eng.route_query(&[1005], true, 4);
+        let elapsed = t0.elapsed();
+        assert!(!hits.is_empty());
+        assert!(
+            elapsed.as_micros() < 5_000,
+            "F-W20: expected fast frontier routing on 16k pages, got {elapsed:?}"
+        );
     }
 }
