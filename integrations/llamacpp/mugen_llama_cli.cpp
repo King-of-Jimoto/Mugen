@@ -871,7 +871,13 @@ int main(int argc, char** argv) {
             mugen::llamacpp::Utf8IncrementalAssembler stdout_utf8;
             // LFM3 can still emit a reasoning prefix in non-thinking mode.
             // Hold at most one ring until the answer boundary or end of generation.
-            bool awaiting_answer = lfm3_chat;
+            // The closing tag is also a user-defined vocabulary piece. Keep
+            // it verbatim in tag examples and after the first answer boundary.
+            const auto mentions_thinking_tag = [](const std::string& text) {
+                return text.find("<think>") != std::string::npos || text.find("</think>") != std::string::npos;
+            };
+            bool awaiting_answer = lfm3_chat && !mentions_thinking_tag(opt.prompt) &&
+                                   !mentions_thinking_tag(opt.system_prompt);
             std::string pending;
             for (uint32_t step = 0; step < opt.max_new_tokens; ++step) {
                 const llama_token next_tok = llama_sampler_sample(sampler, ctx, -1);
@@ -882,12 +888,12 @@ int main(int argc, char** argv) {
                 const std::string raw_piece = token_to_piece(vocab, next_tok);
                 const std::string complete_utf8 =
                     stdout_utf8.push_bytes(raw_piece.data(), raw_piece.size());
-                if (lfm3_chat && raw_piece == "</think>") {
+                if (awaiting_answer && raw_piece == "</think>") {
                     pending.clear();
                     awaiting_answer = false;
                 } else if (awaiting_answer) {
                     pending += complete_utf8;
-                    if (step + 1 == mcfg.w_ring) {
+                    if (step + 1 == mcfg.w_ring || (step > 0 && raw_piece == "<think>")) {
                         std::fwrite(pending.data(), 1, pending.size(), stdout);
                         std::fflush(stdout);
                         pending.clear();
