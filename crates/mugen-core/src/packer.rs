@@ -284,8 +284,20 @@ impl StreamRepackGate {
     }
 
     pub fn observe(&mut self, token: TokenId, fragment: &str) -> Option<RepackTriggerReason> {
+        self.observe_filtered(token, fragment, true)
+    }
+
+    /// Observes one streamed token while optionally suppressing `NovelIdentifier` triggers
+    /// (`allow_novel_identifier == false`) without losing multi-token `<think>` / `</think>`
+    /// tag assembly or double-counting cooldown ticks.
+    pub fn observe_filtered(
+        &mut self,
+        token: TokenId,
+        fragment: &str,
+        allow_novel_identifier: bool,
+    ) -> Option<RepackTriggerReason> {
         self.tokens_since_last_trigger = self.tokens_since_last_trigger.saturating_add(1);
-        let is_novel = self.seen_tokens.insert(token);
+        let is_novel = self.seen_tokens.insert(token) && allow_novel_identifier;
 
         self.tag_tail.push_str(fragment);
         let think_reason = self.detect_think_boundary();
@@ -318,29 +330,38 @@ impl StreamRepackGate {
                 >= f64::from(self.min_score_gain)
     }
 
+    /// Consumes only up to the end of the latest matched `<think>` / `</think>` tag so any
+    /// trailing prefix of a subsequent split tag (e.g. `"></"` followed by `"think>"`) remains
+    /// buffered in `self.tag_tail` (`D52-8`).
     fn detect_think_boundary(&mut self) -> Option<RepackTriggerReason> {
-        let open_pos = self.tag_tail.rfind(Self::THINK_OPEN);
-        let close_pos = self.tag_tail.rfind(Self::THINK_CLOSE);
+        let open_end = self
+            .tag_tail
+            .rfind(Self::THINK_OPEN)
+            .map(|o| o + Self::THINK_OPEN.len());
+        let close_end = self
+            .tag_tail
+            .rfind(Self::THINK_CLOSE)
+            .map(|c| c + Self::THINK_CLOSE.len());
 
-        match (open_pos, close_pos) {
-            (Some(o), Some(c)) if o > c => {
+        match (open_end, close_end) {
+            (Some(oe), Some(ce)) if oe > ce => {
                 self.in_think_block = true;
-                self.tag_tail.clear();
+                self.tag_tail.drain(..oe);
                 Some(RepackTriggerReason::ThinkStart)
             }
-            (Some(_), Some(_)) => {
+            (Some(_), Some(ce)) => {
                 self.in_think_block = false;
-                self.tag_tail.clear();
+                self.tag_tail.drain(..ce);
                 Some(RepackTriggerReason::ThinkEnd)
             }
-            (Some(_), None) => {
+            (Some(oe), None) => {
                 self.in_think_block = true;
-                self.tag_tail.clear();
+                self.tag_tail.drain(..oe);
                 Some(RepackTriggerReason::ThinkStart)
             }
-            (None, Some(_)) => {
+            (None, Some(ce)) => {
                 self.in_think_block = false;
-                self.tag_tail.clear();
+                self.tag_tail.drain(..ce);
                 Some(RepackTriggerReason::ThinkEnd)
             }
             (None, None) => None,
@@ -411,6 +432,34 @@ mod tests {
             Some(RepackTriggerReason::ThinkStart)
         );
         assert!(gate.in_think_block());
+        // Cooldown advances 1 tick per observe_filtered call and suppresses novel-id when requested
+        assert_eq!(gate.observe_filtered(12, "alpha_var", false), None);
+        assert_eq!(gate.observe_filtered(13, "</thi", false), None);
+        assert_eq!(
+            gate.observe_filtered(14, "nk>", false),
+            Some(RepackTriggerReason::ThinkEnd)
+        );
+        assert!(!gate.in_think_block());
+
+        // Devin D52-8: Back-to-back tag sharing boundary fragment ("<think", "></", "think>")
+        // during cooldown MUST preserve trailing "</" after matching "<think>"!
+        let mut boundary_gate = StreamRepackGate::new(3, 0.25).unwrap();
+        assert_eq!(
+            boundary_gate.observe(20, "."),
+            Some(RepackTriggerReason::Delimiter)
+        );
+        // Tick 1 (<3): "<think"
+        assert_eq!(boundary_gate.observe(21, "<think"), None);
+        // Tick 2 (<3): "></" -> completes "<think>" (suppressed by cooldown) and MUST keep "</"!
+        assert_eq!(boundary_gate.observe(22, "></"), None);
+        assert!(boundary_gate.in_think_block());
+        // Tick 3 (==3): "think>" -> combines with preserved "</" to fire ThinkEnd!
+        assert_eq!(
+            boundary_gate.observe(23, "think>"),
+            Some(RepackTriggerReason::ThinkEnd)
+        );
+        assert!(!boundary_gate.in_think_block());
+
         assert!(!gate.should_swap(1.0, 1.10));
         assert!(gate.should_swap(1.0, 1.30));
         // Overflow safety at f32::MAX

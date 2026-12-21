@@ -182,6 +182,21 @@ impl ThreeZoneAllocator {
         Ok(())
     }
 
+    pub fn set_resume_cursor(
+        &mut self,
+        next_page_id: PageId,
+        ring_logical_start: LogicalPos,
+    ) -> Result<()> {
+        if self.ring_used != 0 {
+            return Err(MugenError::InvalidConfig(
+                "cannot set resume cursor while Zone 2 ring contains active tokens".to_string(),
+            ));
+        }
+        self.next_page_id = next_page_id;
+        self.ring_logical_start = ring_logical_start;
+        Ok(())
+    }
+
     pub fn pin_anchor_tokens(&mut self, n_tokens: u32) -> Result<(PhysicalSlot, PhysicalSlot)> {
         let start = self.anchor_used;
         let end = start.checked_add(n_tokens).ok_or_else(|| {

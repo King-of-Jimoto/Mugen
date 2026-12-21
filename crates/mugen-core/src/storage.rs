@@ -386,7 +386,16 @@ impl PageBlockFile {
         self.file.sync_all()?;
         Ok(())
     }
+
+    pub fn truncate_to_slots(&mut self, slot_count: u64) -> Result<()> {
+        let new_len = compute_slot_offset(slot_count, self.aligned_page_bytes)?;
+        self.file.set_len(new_len)?;
+        self.file.sync_all()?;
+        Ok(())
+    }
 }
+
+pub type RecoveredWalFrames = (Vec<(u64, usize, TokenWalRecord)>, usize);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenWalRecord {
@@ -457,7 +466,7 @@ impl TokenWal {
         Self::try_encode_frame(rec).expect("WAL frame exceeds MAX_WAL_FRAME_BYTES")
     }
 
-    pub fn recover_frames(raw: &[u8]) -> Result<(Vec<TokenWalRecord>, usize)> {
+    pub fn recover_frames_with_offsets(raw: &[u8]) -> Result<RecoveredWalFrames> {
         validate_wal_header(raw)?;
         let mut cursor = WAL_FILE_MAGIC.len();
         let mut records = Vec::new();
@@ -465,7 +474,7 @@ impl TokenWal {
         while cursor < raw.len() {
             match decode_wal_frame_at(raw, cursor) {
                 Ok((record, next_cursor)) => {
-                    records.push(record);
+                    records.push((cursor as u64, next_cursor, record));
                     cursor = next_cursor;
                 }
                 Err(_) => break,
@@ -473,6 +482,11 @@ impl TokenWal {
         }
 
         Ok((records, cursor))
+    }
+
+    pub fn recover_frames(raw: &[u8]) -> Result<(Vec<TokenWalRecord>, usize)> {
+        let (frames, cursor) = Self::recover_frames_with_offsets(raw)?;
+        Ok((frames.into_iter().map(|(_, _, r)| r).collect(), cursor))
     }
 
     pub fn decode_strict_with_offsets(raw: &[u8]) -> Result<Vec<(u64, TokenWalRecord)>> {
