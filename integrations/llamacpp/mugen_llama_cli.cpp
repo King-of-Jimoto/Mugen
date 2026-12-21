@@ -621,7 +621,11 @@ int main(int argc, char** argv) {
             !std::strstr(tmpl, "<|im_sep|>")) {
             assistant_header = "<|im_end|>\n<|im_start|>assistant\n";
             const char* generation = std::strstr(tmpl, "if add_generation_prompt");
-            if (generation && std::strstr(generation, "<think></think>")) {
+            // Preserve the template's literal empty reasoning block, including
+            // newlines. A bare assistant header can start a reasoning turn.
+            if (generation && std::strstr(generation, "<think>\\n\\n</think>\\n\\n")) {
+                assistant_header += "<think>\n\n</think>\n\n";
+            } else if (generation && std::strstr(generation, "<think></think>")) {
                 assistant_header += "<think></think>";
             }
         }
