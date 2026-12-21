@@ -512,6 +512,7 @@ int main() {
         SimulatedLlamaKvBackend backend(160, cfg.n_layer, per_tok_elems);
         auto cb = backend.make_callbacks(false);
         cb.mode_b_layout = layout;
+        cb.retain_turn_on_replay = recurrent;
         cb.max_decode_batch = 13;  // unaligned with both ring and page boundaries
         cb.kv_seq_rm = [recurrent, remove = cb.kv_seq_rm](int32_t seq, int32_t lo, int32_t hi) {
             if (recurrent && (lo != 0 || hi != -1)) {
@@ -582,6 +583,20 @@ int main() {
         resumed.step_generated_token(80001, ".");
         require_true(query == std::vector<uint32_t>({70002, 70003, 70004, 70005, 80000, 80001}),
                      "stream repack queries only the current prompt and generated tokens");
+        if (recurrent) {
+            for (uint32_t i = 2; i <= 60; ++i) {
+                resumed.step_generated_token(80000 + i, " ", false);
+            }
+            // 20 spare prefix slots hold the four prompt tokens and the
+            // newest 16 evicted answer tokens ahead of 33 ring survivors.
+            require_true(backend.live_cells() == 65 && backend.cells().at(12).token_id == 70002 &&
+                         backend.cells().at(15).token_id == 70005 && backend.cells().at(16).token_id == 80012 &&
+                         backend.cells().at(31).token_id == 80027 && backend.cells().at(32).token_id == 80028 &&
+                         backend.cells().at(64).token_id == 80060, "replay keeps prompt and answer across evictions");
+            resumed.prepare_turn_and_decode_prompt({90000});
+            require_true(backend.live_cells() == 46 && backend.cells().at(12).token_id == 80028 &&
+                         backend.cells().at(45).token_id == 90000, "next prompt clears temporary replay tokens");
+        }
     }
 
     // =========================================================================

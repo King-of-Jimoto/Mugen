@@ -751,6 +751,7 @@ int main(int argc, char** argv) {
 #if !defined(MUGEN_LLAMA_LEGACY_KV_API)
         if (recurrent_state || non_unit_shift) {
             cb.mode_b_layout = mugen::llamacpp::ModeBLayout::ContiguousReplay;
+            cb.retain_turn_on_replay = lfm3_chat;
             std::fprintf(stderr, "[mugen] Mode B: replaying the active sequence on eviction and recall changes\n");
         } else {
             cb.mode_b_layout = mugen::llamacpp::ModeBLayout::ContiguousShift;
