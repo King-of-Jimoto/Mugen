@@ -55,6 +55,7 @@ struct CliOptions {
     int32_t n_gpu_layers = 99;
     uint32_t n_batch = 512;
     uint32_t max_new_tokens = 256;
+    bool raw_output = false;
     float temperature = 0.0f;
 };
 
@@ -69,6 +70,7 @@ void print_usage(const char* prog) {
         "  --ingest-file <path>   Stream an arbitrary-length UTF-8 file in 1 MiB blocks into Mugen\n"
         "  --prompt <text>        User turn prompt to answer with Zone 1 page recall\n"
         "  --max-tokens <N>       Maximum generated assistant tokens (default: 256)\n"
+        "  --raw-output           Stream generated text verbatim, including LFM3 reasoning and tags\n"
         "  --w-pin <N>            Zone 0 pinned capacity (default: 256)\n"
         "  --w-swap <N>           Zone 1 swappable page mount capacity (default: 5888)\n"
         "  --w-ring <N>           Zone 2 sliding ring capacity (default: 2048)\n"
@@ -164,6 +166,8 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             opt.ingest_file = need_val("--ingest-file");
         } else if (a == "--prompt" || a == "-p") {
             opt.prompt = need_val("--prompt");
+        } else if (a == "--raw-output") {
+            opt.raw_output = true;
         } else if (a == "--max-tokens" || a == "-n") {
             if (!parse_u32_checked("--max-tokens", need_val("--max-tokens"), opt.max_new_tokens)) {
                 return false;
@@ -871,13 +875,9 @@ int main(int argc, char** argv) {
             mugen::llamacpp::Utf8IncrementalAssembler stdout_utf8;
             // LFM3 can still emit a reasoning prefix in non-thinking mode.
             // Hold at most one ring until the answer boundary or end of generation.
-            // The closing tag is also a user-defined vocabulary piece. Keep
-            // it verbatim in tag examples and after the first answer boundary.
-            const auto mentions_thinking_tag = [](const std::string& text) {
-                return text.find("<think>") != std::string::npos || text.find("</think>") != std::string::npos;
-            };
-            bool awaiting_answer = lfm3_chat && !mentions_thinking_tag(opt.prompt) &&
-                                   !mentions_thinking_tag(opt.system_prompt);
+            // A literal closing tag and the first answer delimiter share a
+            // token ID. Only the caller can request verbatim output.
+            bool awaiting_answer = lfm3_chat && !opt.raw_output;
             std::string pending;
             for (uint32_t step = 0; step < opt.max_new_tokens; ++step) {
                 const llama_token next_tok = llama_sampler_sample(sampler, ctx, -1);
@@ -893,7 +893,7 @@ int main(int argc, char** argv) {
                     awaiting_answer = false;
                 } else if (awaiting_answer) {
                     pending += complete_utf8;
-                    if (step + 1 == mcfg.w_ring || (step > 0 && raw_piece == "<think>")) {
+                    if (step + 1 == mcfg.w_ring) {
                         std::fwrite(pending.data(), 1, pending.size(), stdout);
                         std::fflush(stdout);
                         pending.clear();
