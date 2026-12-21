@@ -2128,10 +2128,7 @@ mod tests {
         let cfg = compact_test_config(16384);
         let layer_elems = 32 * 64;
         let q_bytes = quantize_tensor(&vec![0.25_f32; layer_elems], QuantType::Q8_0).unwrap();
-        let full_page: Vec<u8> = std::iter::repeat_n(q_bytes.as_slice(), 4)
-            .flatten()
-            .copied()
-            .collect();
+        let full_page = q_bytes.repeat(4);
 
         {
             let mut store = DiskSessionStore::open_or_create(&dir, &cfg, [0x22; 16], 333).unwrap();
