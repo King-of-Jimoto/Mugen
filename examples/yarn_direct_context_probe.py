@@ -52,6 +52,8 @@ import math
 import json
 import re
 import subprocess
+import tempfile
+import os
 import sys
 import time
 from dataclasses import dataclass
@@ -149,6 +151,13 @@ def score_answer(output: str, expected: int) -> bool:
 
 
 def run_llama(args, prompt: str, checkpoint: int) -> str:
+    # Prompt goes through a file: at 524k tokens it is ~800 KB of text,
+    # which is needlessly close to argv limits.
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".txt", delete=False, encoding="utf-8"
+    ) as fh:
+        fh.write(prompt)
+        prompt_path = fh.name
     cmd = [
         args.llama_cli,
         "-m", args.model,
@@ -158,7 +167,7 @@ def run_llama(args, prompt: str, checkpoint: int) -> str:
         "--temp", "0",
         "-n", str(args.predict),
         "--no-display-prompt",
-        "-p", prompt,
+        "-f", prompt_path,
     ]
     if args.rope_scaling == "yarn":
         cmd += [
@@ -168,7 +177,10 @@ def run_llama(args, prompt: str, checkpoint: int) -> str:
         ]
     if args.gpu_layers is not None:
         cmd += ["-ngl", str(args.gpu_layers)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
+    finally:
+        os.unlink(prompt_path)
     if proc.returncode != 0:
         raise RuntimeError(
             f"llama-cli exited {proc.returncode}: {proc.stderr[-1000:]}"
@@ -193,11 +205,18 @@ def main() -> int:
     parser.add_argument("--gpu-layers", type=int, default=99)
     parser.add_argument("--timeout", type=int, default=7200, help="per-run seconds")
     parser.add_argument("--out", help="write JSON results to this path")
+    parser.add_argument("--variants", help="comma-separated variant names to run (default: all)")
     parser.add_argument("--dry-run", action="store_true",
                         help="generate prompts and self-test the scorer only")
     args = parser.parse_args()
 
     checkpoints = [int(x) for x in args.checkpoints.split(",") if x.strip()]
+    variants = VARIANTS
+    if args.variants:
+        wanted = {x.strip() for x in args.variants.split(",") if x.strip()}
+        variants = [v for v in VARIANTS if v.name in wanted]
+        if not variants:
+            parser.error(f"no variant matches {sorted(wanted)}")
     count_tokens, approximate = make_token_counter(args.tokenizer_bin, args.model)
 
     if args.dry_run:
@@ -208,7 +227,7 @@ def main() -> int:
         assert score_answer("", 50) is False
         assert score_answer("わかりません", 50) is False
         for target in checkpoints:
-            for variant in VARIANTS:
+            for variant in variants:
                 doc = build_document(variant, target, count_tokens)
                 print(
                     f"checkpoint={target} variant={variant.name} "
@@ -223,7 +242,7 @@ def main() -> int:
 
     results = []
     for target in checkpoints:
-        for variant in VARIANTS:
+        for variant in variants:
             prompt = build_document(variant, target, count_tokens)
             started = time.time()
             output = run_llama(args, prompt, target)
