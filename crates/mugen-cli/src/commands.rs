@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Subcommand implementation for the `mugen` diagnostics, GC, and benchmark CLI.
+//! Subcommand implementation for the `mugen` session management, diagnostics, GC, and benchmark CLI.
 
 use std::collections::HashMap;
 use std::fs;
@@ -14,10 +14,13 @@ use mugen_core::manifest::{
     crc32c, open_unique_sibling_temp_inheriting_perms, read_bounded_manifest_bytes,
     sync_parent_dir, CompatibilityVerdict, ManifestIndex,
 };
+use mugen_core::session::{read_ring_tail_file, read_session_config_file};
 use mugen_core::storage::{PageBlockFile, TokenWal, TokenWalRecord};
 use mugen_core::types::{QuantType, TierState};
 use mugen_ffi::os_lock::{LockAcquireError, OsFileLock};
-use mugen_ffi::session::migrate_legacy_quota_journal_locked;
+use mugen_ffi::session::{
+    fork_session_dir_with_src_lock, migrate_legacy_quota_journal_locked, DiskSessionStore,
+};
 
 const GC_JOURNAL_MAGIC: [u8; 8] = *b"MUGENGC\x03";
 
@@ -177,13 +180,17 @@ struct DecodedGcJournal {
 
 pub fn run_cli(args: &[String]) -> Result<String, String> {
     if args.len() < 2 {
-        return Err("usage: mugen <inspect|verify|gc|stats|bench> [args...] [--json]".to_string());
+        return Err(
+            "usage: mugen <init|inspect|verify|gc|fork|stats|bench> [args...] [--json]".to_string(),
+        );
     }
 
     match args[1].as_str() {
+        "init" => run_init(&args[2..]),
         "inspect" | "stats" => run_inspect(&args[2..]),
         "verify" => run_verify(&args[2..]),
         "gc" => run_gc(&args[2..]),
+        "fork" => run_fork(&args[2..]),
         "bench" => run_bench(&args[2..]),
         other => Err(format!("unknown subcommand: {other}")),
     }
@@ -550,6 +557,282 @@ fn verify_entry_against_wal(
     Ok(())
 }
 
+fn verify_full_session_files(
+    session_dir: &Path,
+    manifest_path: &Path,
+    pages_path: &Path,
+    wal_path: &Path,
+) -> Result<(ManifestIndex, usize, usize, usize), String> {
+    let idx = ManifestIndex::read_from_path(manifest_path).map_err(|e| e.to_string())?;
+    let entries = idx.entries();
+    let warm_entries: Vec<_> = entries
+        .iter()
+        .copied()
+        .filter(|e| e.tier == TierState::WarmKv)
+        .collect();
+
+    let mut warm_verified = 0usize;
+    if !warm_entries.is_empty() || pages_path.exists() {
+        verify_pages_file_matches_manifest(pages_path, &idx)?;
+        warm_verified = warm_entries.len();
+    }
+
+    let mut wal_records_count = 0usize;
+    if !entries.is_empty() || wal_path.exists() {
+        if !wal_path.exists() {
+            return Err(format!(
+                "missing tokens.mgtok at {} while manifest lists {} page(s)",
+                wal_path.display(),
+                entries.len()
+            ));
+        }
+        let wal_by_offset = validate_wal_offset_index(wal_path)?;
+        wal_records_count = wal_by_offset.len();
+
+        for entry in &entries {
+            verify_entry_against_wal(
+                entry.page_id,
+                entry.logical_pos_start,
+                entry.tok_offset,
+                entry.tok_count,
+                &wal_by_offset,
+            )?;
+        }
+    }
+
+    if idx.persisted_max_warm_bytes().is_none() {
+        let _ = read_session_config_file(&session_dir.join("session_config.mgcfg"))
+            .map_err(|e| format!("corrupt session_config.mgcfg: {e}"))?;
+    }
+    let ring_tail_tokens = read_ring_tail_file(&session_dir.join("ring_tail.mgring"))
+        .map_err(|e| format!("corrupt ring_tail.mgring: {e}"))?
+        .map_or(0, |t| t.entries.len());
+
+    Ok((idx, warm_verified, wal_records_count, ring_tail_tokens))
+}
+
+fn parse_quant_flag(raw: &str) -> Result<(QuantType, &'static str), String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "fp16" | "f16" => Ok((QuantType::Fp16, "fp16")),
+        "bf16" => Ok((QuantType::Bf16, "bf16")),
+        "q8_0" | "q8" => Ok((QuantType::Q8_0, "q8_0")),
+        "q4_0" | "q4" => Ok((QuantType::Q4_0, "q4_0")),
+        other => Err(format!(
+            "unsupported --quant '{other}' (expected fp16, bf16, q8_0, or q4_0)"
+        )),
+    }
+}
+
+fn run_init(tail: &[String]) -> Result<String, String> {
+    let mut json = false;
+    let mut target: Option<&str> = None;
+    let mut cfg = MugenConfig::default_8b_8k();
+    let mut explicit_max_warm_bytes: Option<u64> = None;
+    let mut quant_label = "q8_0";
+    let mut vocab_hash: u64 = 0;
+
+    let mut i = 0usize;
+    while i < tail.len() {
+        let arg = tail[i].as_str();
+        if arg == "--json" {
+            json = true;
+            i += 1;
+        } else if arg == "--layers" {
+            let v = tail
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --layers".to_string())?;
+            cfg.geometry.n_layer = v
+                .parse::<u16>()
+                .map_err(|e| format!("invalid --layers '{v}': {e}"))?;
+            i += 2;
+        } else if arg == "--kv-heads" {
+            let v = tail
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --kv-heads".to_string())?;
+            cfg.geometry.n_head_kv = v
+                .parse::<u16>()
+                .map_err(|e| format!("invalid --kv-heads '{v}': {e}"))?;
+            i += 2;
+        } else if arg == "--head-dim" {
+            let v = tail
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --head-dim".to_string())?;
+            cfg.geometry.head_dim = v
+                .parse::<u16>()
+                .map_err(|e| format!("invalid --head-dim '{v}': {e}"))?;
+            i += 2;
+        } else if arg == "--page-tokens" {
+            let v = tail
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --page-tokens".to_string())?;
+            cfg.geometry.page_tokens = v
+                .parse::<u16>()
+                .map_err(|e| format!("invalid --page-tokens '{v}': {e}"))?;
+            i += 2;
+        } else if arg == "--quant" {
+            let v = tail
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --quant".to_string())?;
+            let (qt, ql) = parse_quant_flag(v)?;
+            cfg.geometry.quant_type = qt;
+            quant_label = ql;
+            i += 2;
+        } else if arg == "--rope-freq-base" {
+            let v = tail
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --rope-freq-base".to_string())?;
+            cfg.geometry.rope_freq_base = v
+                .parse::<f32>()
+                .map_err(|e| format!("invalid --rope-freq-base '{v}': {e}"))?;
+            i += 2;
+        } else if arg == "--rope-freq-scale" {
+            let v = tail
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --rope-freq-scale".to_string())?;
+            cfg.geometry.rope_freq_scale = v
+                .parse::<f32>()
+                .map_err(|e| format!("invalid --rope-freq-scale '{v}': {e}"))?;
+            i += 2;
+        } else if arg == "--max-warm-bytes" {
+            let v = tail
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --max-warm-bytes".to_string())?;
+            let parsed_q = v
+                .parse::<u64>()
+                .map_err(|e| format!("invalid --max-warm-bytes '{v}': {e}"))?;
+            cfg.max_warm_bytes = parsed_q;
+            explicit_max_warm_bytes = Some(parsed_q);
+            i += 2;
+        } else if arg == "--vocab-hash" {
+            let v = tail
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --vocab-hash".to_string())?;
+            vocab_hash = v
+                .parse::<u64>()
+                .map_err(|e| format!("invalid --vocab-hash '{v}': {e}"))?;
+            i += 2;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option for init: {arg}"));
+        } else if target.is_none() {
+            target = Some(arg);
+            i += 1;
+        } else {
+            return Err(format!("unexpected extra argument: {arg}"));
+        }
+    }
+
+    let dir_raw = target.ok_or_else(|| "missing <session_dir>".to_string())?;
+    let session_dir = Path::new(dir_raw);
+
+    if cfg.geometry.page_tokens > 0 {
+        let p = u32::from(cfg.geometry.page_tokens);
+        cfg.w_swap = cfg.w_swap.max(p).div_ceil(p).saturating_mul(p);
+        let min_ring = p.saturating_mul(cfg.evict_batch_pages.max(1));
+        cfg.w_ring = cfg.w_ring.max(min_ring).div_ceil(p).saturating_mul(p);
+    }
+    cfg.validate().map_err(|e| e.to_string())?;
+
+    fs::create_dir_all(session_dir).map_err(|e| e.to_string())?;
+    let lock = acquire_exclusive_lock(session_dir)?;
+
+    if session_dir.join("manifest.mgidx").exists() {
+        return Err(format!(
+            "session already initialized at {}",
+            session_dir.display()
+        ));
+    }
+
+    let mut store = DiskSessionStore::open_or_create_with_lock_and_init_quota(
+        lock,
+        session_dir,
+        &cfg,
+        [0u8; 16],
+        vocab_hash,
+        explicit_max_warm_bytes,
+    )
+    .map_err(|e| e.to_string())?;
+    store.flush().map_err(|e| e.to_string())?;
+
+    if json {
+        Ok(format!(
+            "{{\"initialized\":true,\"n_layer\":{},\"n_head_kv\":{},\"head_dim\":{},\"page_tokens\":{},\"quant_type\":\"{}\"}}",
+            cfg.geometry.n_layer,
+            cfg.geometry.n_head_kv,
+            cfg.geometry.head_dim,
+            cfg.geometry.page_tokens,
+            quant_label
+        ))
+    } else {
+        Ok(format!(
+            "initialized session at {}: layers={} kv_heads={} head_dim={} page_tokens={} quant={}",
+            session_dir.display(),
+            cfg.geometry.n_layer,
+            cfg.geometry.n_head_kv,
+            cfg.geometry.head_dim,
+            cfg.geometry.page_tokens,
+            quant_label
+        ))
+    }
+}
+
+fn run_fork(tail: &[String]) -> Result<String, String> {
+    let mut json = false;
+    let mut src_arg: Option<&str> = None;
+    let mut dst_arg: Option<&str> = None;
+
+    for arg in tail {
+        if arg == "--json" {
+            json = true;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown option for fork: {arg}"));
+        } else if src_arg.is_none() {
+            src_arg = Some(arg.as_str());
+        } else if dst_arg.is_none() {
+            dst_arg = Some(arg.as_str());
+        } else {
+            return Err(format!("unexpected extra argument: {arg}"));
+        }
+    }
+
+    let src_raw = src_arg.ok_or_else(|| "missing <src_session_dir>".to_string())?;
+    let dst_raw = dst_arg.ok_or_else(|| "missing <dst_session_dir>".to_string())?;
+    let src_dir = Path::new(src_raw);
+    let dst_dir = Path::new(dst_raw);
+
+    if !src_dir.is_dir() {
+        return Err(format!(
+            "source session directory does not exist: {}",
+            src_dir.display()
+        ));
+    }
+
+    let src_manifest = src_dir.join("manifest.mgidx");
+    let src_pages = src_dir.join("pages.mgpage");
+    let src_wal = src_dir.join("tokens.mgtok");
+
+    let maybe_src_lock = prepare_readonly_diagnostic_session(src_dir, &src_pages)?;
+    let (_, _, _, ring_tail_tokens) =
+        verify_full_session_files(src_dir, &src_manifest, &src_pages, &src_wal)?;
+
+    let pages_copied = fork_session_dir_with_src_lock(maybe_src_lock.as_ref(), src_dir, dst_dir)
+        .map_err(|e| e.to_string())?;
+
+    if json {
+        Ok(format!(
+            "{{\"forked\":true,\"pages\":{},\"ring_tail_tokens\":{}}}",
+            pages_copied, ring_tail_tokens
+        ))
+    } else {
+        Ok(format!(
+            "forked session {} -> {}: pages={} ring_tail_tokens={}",
+            src_dir.display(),
+            dst_dir.display(),
+            pages_copied,
+            ring_tail_tokens
+        ))
+    }
+}
+
 fn run_inspect(tail: &[String]) -> Result<String, String> {
     let mut json = false;
     let mut target: Option<&str> = None;
@@ -580,23 +863,28 @@ fn run_inspect(tail: &[String]) -> Result<String, String> {
         .iter()
         .filter(|e| e.tier == TierState::ColdTok)
         .count();
+    let ring_tail_tokens = read_ring_tail_file(&session_dir.join("ring_tail.mgring"))
+        .map_err(|e| e.to_string())?
+        .map_or(0, |t| t.entries.len());
     let sig = idx.signature();
 
     if json {
         Ok(format!(
-            "{{\"total_pages\":{},\"warm_pages\":{},\"cold_pages\":{},\"n_layer\":{},\"page_tokens\":{}}}",
+            "{{\"total_pages\":{},\"warm_pages\":{},\"cold_pages\":{},\"ring_tail_tokens\":{},\"n_layer\":{},\"page_tokens\":{}}}",
             idx.len(),
             warm,
             cold,
+            ring_tail_tokens,
             sig.n_layer,
             sig.page_tokens
         ))
     } else {
         Ok(format!(
-            "Mugen Session: total_pages={} warm={} cold={} layers={} page_tokens={}",
+            "Mugen Session: total_pages={} warm={} cold={} ring_tail_tokens={} layers={} page_tokens={}",
             idx.len(),
             warm,
             cold,
+            ring_tail_tokens,
             sig.n_layer,
             sig.page_tokens
         ))
@@ -626,9 +914,8 @@ fn run_verify(tail: &[String]) -> Result<String, String> {
     let (session_dir, manifest_path, pages_path, wal_path) = resolve_session_paths(dir);
     let _maybe_lock = prepare_readonly_diagnostic_session(&session_dir, &pages_path)?;
 
-    let idx = ManifestIndex::read_from_path(&manifest_path).map_err(|e| e.to_string())?;
-
     if manifest_only {
+        let idx = ManifestIndex::read_from_path(&manifest_path).map_err(|e| e.to_string())?;
         return if json {
             Ok(format!(
                 "{{\"verified\":true,\"scope\":\"manifest_only\",\"entries\":{}}}",
@@ -642,55 +929,24 @@ fn run_verify(tail: &[String]) -> Result<String, String> {
         };
     }
 
-    let entries = idx.entries();
-    let warm_entries: Vec<_> = entries
-        .iter()
-        .copied()
-        .filter(|e| e.tier == TierState::WarmKv)
-        .collect();
-
-    let mut warm_verified = 0usize;
-    if !warm_entries.is_empty() || pages_path.exists() {
-        verify_pages_file_matches_manifest(&pages_path, &idx)?;
-        warm_verified = warm_entries.len();
-    }
-
-    let mut wal_records_count = 0usize;
-    if !entries.is_empty() || wal_path.exists() {
-        if !wal_path.exists() {
-            return Err(format!(
-                "missing tokens.mgtok at {} while manifest lists {} page(s)",
-                wal_path.display(),
-                entries.len()
-            ));
-        }
-        let wal_by_offset = validate_wal_offset_index(&wal_path)?;
-        wal_records_count = wal_by_offset.len();
-
-        for entry in &entries {
-            verify_entry_against_wal(
-                entry.page_id,
-                entry.logical_pos_start,
-                entry.tok_offset,
-                entry.tok_count,
-                &wal_by_offset,
-            )?;
-        }
-    }
+    let (idx, warm_verified, wal_records_count, ring_tail_tokens) =
+        verify_full_session_files(&session_dir, &manifest_path, &pages_path, &wal_path)?;
 
     if json {
         Ok(format!(
-            "{{\"verified\":true,\"scope\":\"full\",\"entries\":{},\"warm_verified\":{},\"wal_records\":{}}}",
+            "{{\"verified\":true,\"scope\":\"full\",\"entries\":{},\"warm_verified\":{},\"wal_records\":{},\"ring_tail_tokens\":{}}}",
             idx.len(),
             warm_verified,
-            wal_records_count
+            wal_records_count,
+            ring_tail_tokens
         ))
     } else {
         Ok(format!(
-            "verified ok (scope=full): entries={} warm_verified={} wal_records={}",
+            "verified ok (scope=full): entries={} warm_verified={} wal_records={} ring_tail_tokens={}",
             idx.len(),
             warm_verified,
-            wal_records_count
+            wal_records_count,
+            ring_tail_tokens
         ))
     }
 }
@@ -1077,8 +1333,6 @@ mod tests {
         let dir_str = dir.to_string_lossy().to_string();
 
         // 1. Devin D38 + D43: Existing `.mugen_session.lock` left behind on disk with read-only `0444` mode
-        //    (simulating `sudo mugen inspect` under umask `022` leaving a `root`-owned `0644` lockfile)
-        //    does NOT block the non-admin session owner from running `mugen gc`!
         let lock_sentinel = dir.join(".mugen_session.lock");
         fs::write(&lock_sentinel, b"").unwrap();
         #[cfg(unix)]
@@ -1097,9 +1351,7 @@ mod tests {
         .unwrap();
         assert!(gc.contains("\"demoted_pages\":2"));
 
-        // 2. Devin D39: Replace manifest.mgidx with a DIFFERENT MugenModelSignature having the exact
-        //    same page entries (whose full-file CRC32C collides due to signature CRC residue!),
-        //    and verify SHA-256 CAS rejects stale GC journal replay without touching pages.mgpage!
+        // 2. Devin D39: SHA-256 CAS rejects stale GC journal replay on CRC32C signature collision
         let post_gc_raw = fs::read(&manifest_path).unwrap();
         let post_gc_sha = sha256(&post_gc_raw);
         let post_gc_idx = ManifestIndex::from_bytes(&post_gc_raw).unwrap();
@@ -1110,7 +1362,6 @@ mod tests {
             alt_model_idx.upsert(e.clone());
         }
         let alt_raw = alt_model_idx.to_bytes();
-        // Prove the algebraic CRC32C collision Devin D39 found, while SHA-256 distinguishes them!
         assert_eq!(crc32c(&post_gc_raw), crc32c(&alt_raw));
         assert_ne!(post_gc_sha, sha256(&alt_raw));
 
@@ -1126,10 +1377,9 @@ mod tests {
         ])
         .is_err());
         fs::remove_file(gc_journal_path(&dir)).unwrap();
-        // Restore matching manifest
         fs::write(&manifest_path, &post_gc_raw).unwrap();
 
-        // 3. Devin D40: Passing an oversized file (> MAX_MANIFEST_BYTES) to `mugen gc` fails closed before reading
+        // 3. Devin D40: Oversized file fails closed before OOM
         let huge_path = dir.join("oversized.bin");
         let hf = fs::File::create(&huge_path).unwrap();
         hf.set_len(300 * 1024 * 1024).unwrap();
@@ -1144,8 +1394,7 @@ mod tests {
         .is_err());
         fs::remove_file(&huge_path).unwrap();
 
-        // 4. Devin D41: Mismatched pages.mgpage signature aborts GC BEFORE publishing .mugen_gc_journal,
-        //    so subsequent `verify --manifest-only` still succeeds!
+        // 4. Devin D41: Mismatched pages.mgpage signature aborts GC before publishing journal
         let mut cold_only_idx = ManifestIndex::new(alt_sig);
         for e in post_gc_idx.entries() {
             let mut ce = e.clone();
@@ -1175,8 +1424,7 @@ mod tests {
         .is_ok());
         fs::remove_file(&cold_man_path).unwrap();
 
-        // 5. Devin D42: Read-only backup directory (chmod 0555, no lockfile creation possible)
-        //    still allows `inspect` and `verify` when no `.mugen_gc_journal` is pending!
+        // 5. Devin D42: Read-only backup directory (chmod 0555) supports inspect/verify
         let _ = fs::remove_file(dir.join(".mugen_session.lock"));
         #[cfg(unix)]
         {
@@ -1196,6 +1444,246 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_init_fork_and_ring_tail_verification_workflow() {
+        let init_dir = std::env::temp_dir().join(format!("mugen_cli_init_{}", std::process::id()));
+        let fork_dir = std::env::temp_dir().join(format!("mugen_cli_fork_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&init_dir);
+        let _ = fs::remove_dir_all(&fork_dir);
+
+        let init_str = init_dir.to_string_lossy().to_string();
+        let fork_str = fork_dir.to_string_lossy().to_string();
+
+        // 1. Initialize a custom 512-token-per-page Q4_0 session with explicit --max-warm-bytes (`D54-1`, `D54-4`)
+        let init_out = run_cli(&[
+            "mugen".into(),
+            "init".into(),
+            init_str.clone(),
+            "--layers".into(),
+            "4".into(),
+            "--kv-heads".into(),
+            "4".into(),
+            "--head-dim".into(),
+            "64".into(),
+            "--page-tokens".into(),
+            "512".into(),
+            "--quant".into(),
+            "q4_0".into(),
+            "--max-warm-bytes".into(),
+            "1048576".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(init_out.contains("\"initialized\":true"));
+        assert!(init_out.contains("\"page_tokens\":512"));
+
+        // Re-initializing an existing session MUST fail closed
+        assert!(run_cli(&["mugen".into(), "init".into(), init_str.clone()]).is_err());
+
+        // Devin D54-1 + D54-4: Reopen pre-initialized empty session (`vocab_hash == 0`) with a REAL
+        // non-zero model `vocab_hash = 0x9988_7766_5544_3322` and default 16 GiB runtime config ->
+        // binds to real model AND enforces persisted `1,048,576` max_warm_bytes!
+        {
+            let mut cfg = MugenConfig::default_8b_8k();
+            cfg.geometry.n_layer = 4;
+            cfg.geometry.n_head_kv = 4;
+            cfg.geometry.head_dim = 64;
+            cfg.geometry.page_tokens = 512;
+            cfg.geometry.quant_type = QuantType::Q4_0;
+            cfg.w_swap = 6144;
+            cfg.w_ring = 4096;
+            let mut store = DiskSessionStore::open_or_create(
+                &init_dir,
+                &cfg,
+                [0x5A; 16],
+                0x9988_7766_5544_3322,
+            )
+            .unwrap();
+            assert_eq!(store.max_warm_bytes(), 1_048_576);
+            let _ = store
+                .persist_evicted_page(0, 0, &[42; 512], "chapter-1", None, 1.0, 1, 2000)
+                .unwrap();
+            store
+                .write_ring_tail(
+                    512,
+                    &[],
+                    &[
+                        (991, "未退避A".as_bytes().to_vec()),
+                        (992, "未退避B".as_bytes().to_vec()),
+                    ],
+                )
+                .unwrap();
+            store.flush().unwrap();
+
+            // Once bound and non-empty, opening with a different vocab_hash MUST fail closed!
+            drop(store);
+            assert!(DiskSessionStore::open_or_create(&init_dir, &cfg, [0x5A; 16], 0x1111).is_err());
+        }
+
+        // 2. Inspect & Verify report both total_pages=1 and ring_tail_tokens=2
+        let insp = run_cli(&[
+            "mugen".into(),
+            "inspect".into(),
+            init_str.clone(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(insp.contains("\"total_pages\":1"));
+        assert!(insp.contains("\"ring_tail_tokens\":2"));
+
+        let ver = run_cli(&[
+            "mugen".into(),
+            "verify".into(),
+            init_str.clone(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(ver.contains("\"verified\":true"));
+        assert!(ver.contains("\"ring_tail_tokens\":2"));
+
+        // 3. Fork into fork_dir and verify forked session
+        let fk = run_cli(&[
+            "mugen".into(),
+            "fork".into(),
+            init_str.clone(),
+            fork_str.clone(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(fk.contains("\"forked\":true"));
+        assert!(fk.contains("\"pages\":1"));
+        assert!(fk.contains("\"ring_tail_tokens\":2"));
+
+        // Forking into an already-populated destination directory MUST fail closed
+        assert!(run_cli(&[
+            "mugen".into(),
+            "fork".into(),
+            init_str.clone(),
+            fork_str.clone()
+        ])
+        .is_err());
+
+        // Corrupting ring_tail.mgring in fork_dir MUST be caught by `mugen verify`
+        let mut corrupted_tail = fs::read(fork_dir.join("ring_tail.mgring")).unwrap();
+        corrupted_tail[22] ^= 0xFF;
+        fs::write(fork_dir.join("ring_tail.mgring"), &corrupted_tail).unwrap();
+        assert!(run_cli(&["mugen".into(), "verify".into(), fork_str]).is_err());
+
+        // Devin D52-R6-1: Verify `mugen gc --max-warm-bytes 0` after `set_max_warm_bytes` Shrink
+        // leaves a 100% reopenable session (zero stale quota journal collision!)
+        let gc_out = run_cli(&[
+            "mugen".into(),
+            "gc".into(),
+            init_str.clone(),
+            "--max-warm-bytes".into(),
+            "0".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(gc_out.contains(r#""remaining_warm_bytes":0"#));
+        {
+            let mut cfg = MugenConfig::default_8b_8k();
+            cfg.geometry.n_layer = 4;
+            cfg.geometry.n_head_kv = 4;
+            cfg.geometry.head_dim = 64;
+            cfg.geometry.page_tokens = 512;
+            cfg.geometry.quant_type = QuantType::Q4_0;
+            cfg.w_swap = 6144;
+            cfg.w_ring = 4096;
+            let reopened_after_gc = DiskSessionStore::open_or_create(
+                &init_dir,
+                &cfg,
+                [0x5A; 16],
+                0x9988_7766_5544_3322,
+            )
+            .unwrap();
+            assert_eq!(reopened_after_gc.max_warm_bytes(), 1_048_576);
+            assert_eq!(reopened_after_gc.restored_pages().len(), 1);
+        }
+
+        // Devin D54-R8-1: Verify `mugen gc` on a session with an interrupted legacy `.mugen_quota_journal`
+        // demoting a WarmKv page FAILS CLOSED and preserves `pages.mgpage` when `tokens.mgtok` is missing!
+        let miss_dir = std::env::temp_dir().join(format!(
+            "mugen_cli_missing_wal_qj_{}_{}",
+            std::process::id(),
+            7781
+        ));
+        let _ = fs::remove_dir_all(&miss_dir);
+        {
+            let mut cfg = MugenConfig::default_8b_8k();
+            cfg.geometry.n_layer = 2;
+            cfg.geometry.n_head_kv = 2;
+            cfg.geometry.head_dim = 32;
+            cfg.geometry.page_tokens = 32;
+            cfg.evict_batch_pages = 1;
+            cfg.w_swap = 64;
+            cfg.w_ring = 32;
+            let qpage = vec![0u8; cfg.geometry.quantized_page_bytes()];
+            let mut st =
+                DiskSessionStore::open_or_create(&miss_dir, &cfg, [0x77; 16], 12345).unwrap();
+            let _ = st
+                .persist_evicted_page(0, 0, &[9; 32], "warm-only", Some(&qpage), 1.0, 1, 500)
+                .unwrap();
+            st.flush().unwrap();
+            drop(st);
+
+            let orig_man_bytes = fs::read(miss_dir.join("manifest.mgidx")).unwrap();
+            let mut midx_before = ManifestIndex::from_bytes(&orig_man_bytes).unwrap();
+            midx_before.set_persisted_max_warm_bytes(None);
+            midx_before
+                .write_atomic(&miss_dir.join("manifest.mgidx"))
+                .unwrap();
+
+            let mut j_idx = midx_before.clone();
+            if let Some(e0) = j_idx.get_mut(0) {
+                e0.tier = TierState::ColdTok;
+                e0.kvpage_offset = 0;
+                e0.kvpage_len = 0;
+                e0.payload_crc32c = 0;
+            }
+            let j_man_bytes = j_idx.try_to_bytes().unwrap();
+            let mut qj_buf = Vec::new();
+            qj_buf.extend_from_slice(b"MUGENQJ\x01");
+            qj_buf.extend_from_slice(&0u64.to_le_bytes());
+            qj_buf.extend_from_slice(&(j_man_bytes.len() as u32).to_le_bytes());
+            qj_buf.extend_from_slice(&j_man_bytes);
+            let crc = crc32c(&qj_buf);
+            qj_buf.extend_from_slice(&crc.to_le_bytes());
+            fs::write(miss_dir.join(".mugen_quota_journal"), &qj_buf).unwrap();
+            fs::write(
+                miss_dir.join("session_config.mgcfg"),
+                mugen_core::session::encode_session_config_bytes(
+                    mugen_core::session::PersistedSessionConfig {
+                        max_warm_bytes: Some(0),
+                    },
+                ),
+            )
+            .unwrap();
+
+            // Delete `tokens.mgtok` to simulate incomplete backup -> `mugen gc` MUST fail closed
+            // and keep `pages.mgpage` Warm KV slot intact (> 4096 bytes)!
+            let pages_len_before = fs::metadata(miss_dir.join("pages.mgpage")).unwrap().len();
+            assert!(pages_len_before > 4096);
+            fs::remove_file(miss_dir.join("tokens.mgtok")).unwrap();
+            let gc_err = run_cli(&[
+                "mugen".into(),
+                "gc".into(),
+                miss_dir.to_str().unwrap().to_string(),
+                "--max-warm-bytes".into(),
+                "0".into(),
+            ]);
+            assert!(gc_err.is_err());
+            assert_eq!(
+                fs::metadata(miss_dir.join("pages.mgpage")).unwrap().len(),
+                pages_len_before
+            );
+        }
+        let _ = fs::remove_dir_all(&miss_dir);
+
+        let _ = fs::remove_dir_all(&init_dir);
+        let _ = fs::remove_dir_all(&fork_dir);
     }
 
     #[test]
