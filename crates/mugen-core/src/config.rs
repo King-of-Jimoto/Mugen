@@ -131,6 +131,82 @@ impl MugenConfig {
         }
     }
 
+    /// Recommends a validated 3-zone `MugenConfig` sized to fit `target_kv_vram_bytes` (`#79`).
+    /// Fails closed with `MugenError::InvalidConfig` if fewer than 4 pages fit inside the budget.
+    pub fn recommend_for_kv_budget_bytes(
+        geometry: ModelGeometry,
+        target_kv_vram_bytes: u64,
+        min_pin_tokens: u32,
+    ) -> Result<Self> {
+        if geometry.page_tokens < 32 || !geometry.page_tokens.is_power_of_two() {
+            return Err(MugenError::InvalidConfig(
+                "page_tokens must be a power of two >= 32".into(),
+            ));
+        }
+        if geometry.head_dim < 32
+            || usize::from(geometry.head_dim) % QUANT_GROUP_SIZE != 0
+            || geometry.head_dim % 2 != 0
+        {
+            return Err(MugenError::InvalidConfig(
+                "head_dim must be even, >= 32, and a multiple of QUANT_GROUP_SIZE".into(),
+            ));
+        }
+        if geometry.n_layer == 0 || geometry.n_head_kv == 0 {
+            return Err(MugenError::InvalidConfig(
+                "n_layer and n_head_kv must be > 0".into(),
+            ));
+        }
+
+        let page_q_bytes = geometry.quantized_page_bytes() as u64;
+        if page_q_bytes == 0 {
+            return Err(MugenError::InvalidConfig(
+                "quantized_page_bytes cannot be 0".into(),
+            ));
+        }
+        let total_pages_u64 = target_kv_vram_bytes / page_q_bytes;
+        if total_pages_u64 < 4 {
+            return Err(MugenError::InvalidConfig(format!(
+                "target_kv_vram_bytes ({target_kv_vram_bytes}) fits only {total_pages_u64} pages (minimum 4 pages required)"
+            )));
+        }
+        let pt = u32::from(geometry.page_tokens);
+        let max_pages_u32 = (u32::MAX / pt).saturating_sub(1);
+        let total_pages = u32::try_from(total_pages_u64)
+            .unwrap_or(max_pages_u32)
+            .min(max_pages_u32);
+
+        let min_pin_pages = min_pin_tokens.max(pt).div_ceil(pt);
+        let max_pin_pages = total_pages.saturating_sub(2).max(1);
+        let pin_pages = (total_pages / 8).max(min_pin_pages).min(max_pin_pages);
+        let rem_pages = total_pages.saturating_sub(pin_pages);
+        if rem_pages < 2 {
+            return Err(MugenError::InvalidConfig(
+                "insufficient pages left for Zone 1 swap and Zone 2 ring".into(),
+            ));
+        }
+        let swap_pages = (rem_pages / 4).max(1).min(rem_pages - 1);
+        let ring_pages = rem_pages - swap_pages;
+        let evict_batch_pages = (ring_pages / 8).clamp(1, 8).min(ring_pages);
+        let sink_tokens = 16u32.min(pin_pages * pt);
+
+        let mut cfg = Self {
+            w_pin: pin_pages * pt,
+            w_swap: swap_pages * pt,
+            w_ring: ring_pages * pt,
+            sink_tokens,
+            evict_batch_pages,
+            max_warm_bytes: (16u64 << 30).max(geometry.aligned_page_bytes()),
+            max_host_staging_bytes: 1 << 30,
+            shift_policy: ShiftPolicy::ShadowPreRopeRing,
+            fallback_policy: FallbackPolicy::AutoDemoteModeB,
+            geometry,
+        };
+        let req_shadow = cfg.required_shadow_ring_bytes()?;
+        cfg.max_host_staging_bytes = req_shadow.max(64 << 20);
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     /// Validates all configuration invariants in a fail-closed manner.
     pub fn validate(&self) -> Result<()> {
         let g = &self.geometry;
@@ -310,5 +386,18 @@ mod tests {
         };
         assert_eq!(fixed.now_unix_secs(), 1_797_761_825);
         assert!(SystemClock.now_unix_secs() > 0);
+    }
+
+    #[test]
+    fn recommend_for_kv_budget_bytes_validates_and_scales_monotonically() {
+        let geom = MugenConfig::default_8b_8k().geometry;
+        assert!(MugenConfig::recommend_for_kv_budget_bytes(geom, 1024, 256).is_err());
+
+        let c_1g = MugenConfig::recommend_for_kv_budget_bytes(geom, 1 << 30, 512).unwrap();
+        let c_4g = MugenConfig::recommend_for_kv_budget_bytes(geom, 4 << 30, 512).unwrap();
+        assert!(c_1g.validate().is_ok());
+        assert!(c_4g.validate().is_ok());
+        assert!(c_4g.total_window() > c_1g.total_window() * 2);
+        assert!(c_1g.w_pin >= 512);
     }
 }

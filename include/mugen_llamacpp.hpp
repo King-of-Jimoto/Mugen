@@ -466,6 +466,47 @@ inline KvShiftProbeResult probe_kv_shift_logit_invariance(
     return res;
 }
 
+/// Computes a validated, page-aligned 3-zone `mugen_config_c_t` sized to `target_kv_vram_bytes` (`#79`).
+inline mugen_config_c_t recommend_config_for_kv_budget(
+    const mugen_config_c_t& base_geom,
+    uint64_t target_kv_vram_bytes,
+    uint32_t min_pin_tokens = 256u) {
+    mugen_config_c_t out = base_geom;
+    const uint32_t pt = (base_geom.page_tokens >= 32u) ? base_geom.page_tokens : 64u;
+    const uint64_t layers = (base_geom.n_layer > 0u) ? base_geom.n_layer : 1u;
+    const uint64_t heads = (base_geom.n_head_kv > 0u) ? base_geom.n_head_kv : 1u;
+    const uint64_t hdim = (base_geom.head_dim >= 32u) ? base_geom.head_dim : 32u;
+    uint64_t group_bytes = 64ULL; // FP16/BF16: 32 elems * 2B
+    if (base_geom.quant_type == MUGEN_QUANT_Q8_0) {
+        group_bytes = 36ULL;
+    } else if (base_geom.quant_type == MUGEN_QUANT_Q4_0) {
+        group_bytes = 20ULL;
+    }
+    const uint64_t groups_per_tok = (heads * hdim) / 32ULL;
+    const uint64_t page_kv_bytes = 2ULL * layers * pt * std::max<uint64_t>(1ULL, groups_per_tok) * group_bytes;
+    const uint64_t total_pages_64 = (page_kv_bytes > 0ULL) ? (target_kv_vram_bytes / page_kv_bytes) : 0ULL;
+    if (total_pages_64 < 4ULL) {
+        throw MugenException("target_kv_vram_bytes fits fewer than 4 KV pages", MUGEN_ERR_INVALID_CONFIG);
+    }
+    const uint32_t max_p = (UINT32_MAX / pt) - 1u;
+    const uint32_t total_pages = static_cast<uint32_t>(std::min<uint64_t>(total_pages_64, max_p));
+    const uint32_t min_pin_p = (std::max<uint32_t>(min_pin_tokens, pt) + pt - 1u) / pt;
+    const uint32_t pin_p = std::min<uint32_t>(
+        std::max<uint32_t>(total_pages / 8u, min_pin_p),
+        total_pages - 2u);
+    const uint32_t rem_p = total_pages - pin_p;
+    const uint32_t swap_p = std::min<uint32_t>(std::max<uint32_t>(1u, rem_p / 4u), rem_p - 1u);
+    const uint32_t ring_p = rem_p - swap_p;
+
+    out.page_tokens = static_cast<uint16_t>(pt);
+    out.w_pin = pin_p * pt;
+    out.w_swap = swap_p * pt;
+    out.w_ring = ring_p * pt;
+    out.sink_tokens = std::min<uint32_t>((base_geom.sink_tokens > 0u) ? base_geom.sink_tokens : 16u, out.w_pin);
+    out.evict_batch_pages = std::min<uint32_t>(std::max<uint32_t>(1u, ring_p / 8u), 8u);
+    return out;
+}
+
 // Fixed slots are for backends that accept sparse positions. Stock llama.cpp
 // requires one consecutive sequence, even when Zone 0/1 have free slots.
 enum class ModeBLayout { FixedSlots, ContiguousShift, ContiguousReplay };
@@ -576,7 +617,9 @@ public:
           pinned_(std::move(other.pinned_)),
           recalled_(std::move(other.recalled_)),
           turn_(std::move(other.turn_)),
-          needs_replay_(other.needs_replay_) {
+          needs_replay_(other.needs_replay_),
+          live_contiguous_mirror_(std::move(other.live_contiguous_mirror_)),
+          lcp_saved_tokens_(other.lcp_saved_tokens_) {
         other.engine_ = nullptr;
     }
 
@@ -595,6 +638,8 @@ public:
             recalled_ = std::move(other.recalled_);
             turn_ = std::move(other.turn_);
             needs_replay_ = other.needs_replay_;
+            live_contiguous_mirror_ = std::move(other.live_contiguous_mirror_);
+            lcp_saved_tokens_ = other.lcp_saved_tokens_;
             other.engine_ = nullptr;
         }
         return *this;
@@ -603,6 +648,7 @@ public:
     ~MugenLlamaController() noexcept { close(); }
 
     void close() noexcept {
+        live_contiguous_mirror_.clear();
         if (engine_ != nullptr) {
             (void)mugen_engine_flush_session(engine_);
             mugen_engine_destroy(engine_);
@@ -617,6 +663,8 @@ public:
     uint32_t total_physical_window() const noexcept {
         return cfg_.w_pin + cfg_.w_swap + cfg_.w_ring;
     }
+
+    uint64_t lcp_saved_tokens() const noexcept { return lcp_saved_tokens_; }
 
     void flush_session() {
         ensure_open();
@@ -643,6 +691,7 @@ public:
     void notify_backend_kv_cleared() noexcept {
         if (contiguous()) {
             // The allocator still owns the ring. Keep its tokens for the next decode.
+            live_contiguous_mirror_.clear();
             needs_replay_ = true;
             return;
         }
@@ -1363,13 +1412,12 @@ private:
     }
 
     void rebuild_sequence(bool compute_last_logit) {
-        // Hybrid models cannot roll back a suffix of recurrent state. Remove
-        // the entire sequence, then prefill only the occupied slots in order.
+        // Two-stage LCP delta replay (#80, F-W28, F-W29):
+        // 1. Attempt partial suffix truncation `kv_seq_rm(seq_id, lcp, -1)` to skip re-evaluating
+        //    unchanged Zone 0 + Zone 1 prefix tokens `[0..lcp)`.
+        // 2. If `lcp == 0` or a recurrent/SSM backend rejects partial truncation (`p0 > 0` returns false),
+        //    transparently fall back to full sequence reset `kv_seq_rm(seq_id, 0, -1)` + full replay.
         try {
-            if (!callbacks_.kv_seq_rm(callbacks_.seq_id, 0, -1)) {
-                throw std::runtime_error("backend failed to reset sequence");
-            }
-            // An explicit recall can reclaim slots lent to the current turn.
             needs_replay_ = true;
             const auto start = static_cast<uint32_t>(pinned_.size() + recalled_.size());
             trim_retained_turn(start, start + static_cast<uint32_t>(turn_.tokens.size()));
@@ -1377,7 +1425,53 @@ private:
             live.insert(live.end(), recalled_.begin(), recalled_.end());
             live.insert(live.end(), turn_.tokens.begin(), turn_.tokens.end());
             live.insert(live.end(), active_ring_tokens_.begin(), active_ring_tokens_.end());
-            decode_contiguous_range(live.data(), static_cast<uint32_t>(live.size()), 0, compute_last_logit);
+
+            size_t lcp = 0;
+            const size_t min_n = std::min(live_contiguous_mirror_.size(), live.size());
+            while (lcp < min_n && live_contiguous_mirror_[lcp] == live[lcp]) {
+                ++lcp;
+            }
+            if (compute_last_logit && lcp == live.size() && !live.empty()) {
+                lcp = live.size() - 1;
+            }
+
+            bool replayed_delta = false;
+            if (lcp > 0 && lcp <= live_contiguous_mirror_.size()) {
+                bool partial_ok = true;
+                if (lcp < live_contiguous_mirror_.size()) {
+                    partial_ok = callbacks_.kv_seq_rm(
+                        callbacks_.seq_id,
+                        static_cast<int32_t>(lcp),
+                        -1);
+                }
+                if (partial_ok) {
+                    lcp_saved_tokens_ += static_cast<uint64_t>(lcp);
+                    const auto delta_len = static_cast<uint32_t>(live.size() - lcp);
+                    if (delta_len > 0u) {
+                        decode_contiguous_range(
+                            live.data() + lcp,
+                            delta_len,
+                            static_cast<uint32_t>(lcp),
+                            compute_last_logit);
+                    }
+                    replayed_delta = true;
+                }
+            }
+
+            if (!replayed_delta) {
+                if (!callbacks_.kv_seq_rm(callbacks_.seq_id, 0, -1)) {
+                    throw std::runtime_error("backend failed to reset sequence");
+                }
+                if (!live.empty()) {
+                    decode_contiguous_range(
+                        live.data(),
+                        static_cast<uint32_t>(live.size()),
+                        0,
+                        compute_last_logit);
+                }
+            }
+
+            live_contiguous_mirror_ = std::move(live);
             needs_replay_ = false;
         } catch (...) {
             close();
@@ -1399,6 +1493,13 @@ private:
             }
             if (first + count < end) {
                 callbacks_.kv_seq_add(callbacks_.seq_id, first + count, end, -static_cast<int32_t>(count));
+            }
+            const size_t s = std::min<size_t>(first, live_contiguous_mirror_.size());
+            const size_t e = std::min<size_t>(static_cast<size_t>(first) + count, live_contiguous_mirror_.size());
+            if (s < e) {
+                live_contiguous_mirror_.erase(
+                    live_contiguous_mirror_.begin() + static_cast<std::ptrdiff_t>(s),
+                    live_contiguous_mirror_.begin() + static_cast<std::ptrdiff_t>(e));
             }
         }
         end -= count;
@@ -1462,6 +1563,7 @@ private:
         const auto pos = start + static_cast<uint32_t>(turn_.tokens.size() + active_ring_tokens_.size());
         decode_contiguous_range(tokens, count, pos, compute_last_logit);
         active_ring_tokens_.insert(active_ring_tokens_.end(), tokens, tokens + count);
+        live_contiguous_mirror_.insert(live_contiguous_mirror_.end(), tokens, tokens + count);
     }
 
     void push_recent_query_token(uint32_t tok) {
@@ -1515,6 +1617,8 @@ private:
         std::vector<uint32_t> tokens;
     } turn_{};
     bool needs_replay_ = false;
+    std::vector<uint32_t> live_contiguous_mirror_{};
+    uint64_t lcp_saved_tokens_ = 0;
 };
 
 }  // namespace llamacpp
