@@ -247,6 +247,17 @@ mugen_status_t mugen_prepare_turn_or_stream(
     mugen_turn_plan_t *out_plan
 );
 
+/* stream=0 begins a turn. stream=1 permits changes inside a thinking block
+ * only. If *out_applied is zero, keep existing KV and ignore out_plan. */
+mugen_status_t mugen_prepare_zone1(
+    mugen_engine_t    *engine,
+    const uint32_t    *latest_tokens,
+    uint32_t           n_tokens,
+    uint8_t            stream,
+    mugen_turn_plan_t *out_plan,
+    uint8_t           *out_applied
+);
+
 mugen_status_t mugen_observe_stream_token(
     mugen_engine_t        *engine,
     uint32_t               token_id,

@@ -226,6 +226,7 @@ pub struct MugenEngine {
     last_ring_actions: Vec<MugenRingActionC>,
     last_turn_mounts: Vec<MugenPageMountC>,
     last_turn_synth_tokens: Vec<u32>,
+    selected_builtin_pages: Vec<PageId>,
     tapped_tensors: u64,
     step_tick: u64,
 }
@@ -431,6 +432,7 @@ pub unsafe extern "C" fn mugen_engine_create(
             last_ring_actions: Vec::new(),
             last_turn_mounts: Vec::new(),
             last_turn_synth_tokens: Vec::new(),
+            selected_builtin_pages: Vec::new(),
             tapped_tensors: 0,
             step_tick: 0,
         });
@@ -573,6 +575,7 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             last_ring_actions: Vec::new(),
             last_turn_mounts: Vec::new(),
             last_turn_synth_tokens: Vec::new(),
+            selected_builtin_pages: Vec::new(),
             tapped_tensors: 0,
             step_tick: initial_tick,
         });
@@ -1773,6 +1776,46 @@ pub unsafe extern "C" fn mugen_prepare_turn_or_stream(
     n_tokens: u32,
     out_plan: *mut MugenTurnPlanC,
 ) -> MugenStatus {
+    // Preserve unconditional selection for existing callers.
+    unsafe { prepare_zone1(engine, latest_tokens, n_tokens, out_plan, None) }
+}
+
+/// Select at the start of a turn or request a conditional mid-stream change.
+/// A skipped change leaves both the allocator and the published plan intact.
+///
+/// # Safety
+/// Same requirements as `mugen_prepare_turn_or_stream`. `out_applied` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn mugen_prepare_zone1(
+    engine: *mut MugenEngine,
+    latest_tokens: *const u32,
+    n_tokens: u32,
+    stream: u8,
+    out_plan: *mut MugenTurnPlanC,
+    out_applied: *mut u8,
+) -> MugenStatus {
+    if out_applied.is_null() {
+        return MugenStatus::ErrNullPtr;
+    }
+    unsafe {
+        ptr::write(out_applied, 0);
+        prepare_zone1(
+            engine,
+            latest_tokens,
+            n_tokens,
+            out_plan,
+            Some((stream != 0, out_applied)),
+        )
+    }
+}
+
+unsafe fn prepare_zone1(
+    engine: *mut MugenEngine,
+    latest_tokens: *const u32,
+    n_tokens: u32,
+    out_plan: *mut MugenTurnPlanC,
+    request: Option<(bool, *mut u8)>,
+) -> MugenStatus {
     guard_ffi(|| {
         if engine.is_null() || out_plan.is_null() {
             return MugenStatus::ErrNullPtr;
@@ -1787,57 +1830,67 @@ pub unsafe extern "C" fn mugen_prepare_turn_or_stream(
             &[]
         };
 
+        let stream = matches!(request, Some((true, _)));
+        if stream && !eng.repack_gate.can_repack_thinking() {
+            eng.repack_gate.cancel_pre_think_cooldown();
+            return MugenStatus::Ok;
+        }
+        if matches!(request, Some((false, _))) {
+            eng.repack_gate.reset_session();
+            eng.stream_utf8_carry.clear();
+        }
         eng.step_tick = eng.step_tick.saturating_add(1);
         let now_ts = SystemClock.now_unix_secs();
         let max_cands = 64usize;
 
-        let raw_candidates: Vec<MountCandidate> = if let Some(vt) = eng.external_vtable {
-            if let Some(sel_cb) = vt.select_mounts {
-                let mut raw_buf = vec![
-                    MugenMountCandidateC {
-                        kind: MugenCandidateKind::RawPage as u32,
-                        page_id: 0,
-                        synth_tokens: ptr::null(),
-                        n_tokens: 0,
-                        score: 0.0,
-                    };
-                    max_cands
-                ];
-                let mut out_count = 0u32;
-                let rc = unsafe {
-                    sel_cb(
-                        vt.user_ctx,
-                        query.as_ptr(),
-                        n_tokens,
-                        eng.config.w_swap,
-                        raw_buf.as_mut_ptr(),
-                        max_cands as u32,
-                        &mut out_count,
-                    )
+        let plugin_candidates = eng.external_vtable.and_then(|vt| {
+            let sel_cb = vt.select_mounts?;
+            let mut raw_buf = vec![
+                MugenMountCandidateC {
+                    kind: MugenCandidateKind::RawPage as u32,
+                    page_id: 0,
+                    synth_tokens: ptr::null(),
+                    n_tokens: 0,
+                    score: 0.0,
                 };
-                if rc == 0 {
-                    let count = (out_count as usize).min(max_cands);
-                    let mut parsed = Vec::with_capacity(count);
-                    for item in &raw_buf[..count] {
-                        if item.kind == MugenCandidateKind::RawPage as u32 {
-                            parsed.push(MountCandidate::RawPage {
-                                page_id: item.page_id,
-                                score: item.score,
-                            });
-                        } else if item.kind == MugenCandidateKind::SynthSpan as u32
-                            && !item.synth_tokens.is_null()
-                            && item.n_tokens > 0
-                        {
-                            let span = unsafe {
-                                slice::from_raw_parts(item.synth_tokens, item.n_tokens as usize)
-                            };
-                            parsed.push(MountCandidate::SynthSpan {
-                                tokens: span.to_vec(),
-                                score: item.score,
-                            });
-                        }
+                max_cands
+            ];
+            let mut out_count = 0u32;
+            let rc = unsafe {
+                sel_cb(
+                    vt.user_ctx,
+                    query.as_ptr(),
+                    n_tokens,
+                    eng.config.w_swap,
+                    raw_buf.as_mut_ptr(),
+                    max_cands as u32,
+                    &mut out_count,
+                )
+            };
+            if rc == 0 {
+                let count = (out_count as usize).min(max_cands);
+                let mut parsed = Vec::with_capacity(count);
+                for item in &raw_buf[..count] {
+                    if item.kind == MugenCandidateKind::RawPage as u32 {
+                        parsed.push(MountCandidate::RawPage {
+                            page_id: item.page_id,
+                            score: item.score,
+                        });
+                    } else if item.kind == MugenCandidateKind::SynthSpan as u32
+                        && !item.synth_tokens.is_null()
+                        && item.n_tokens > 0
+                    {
+                        let span = unsafe {
+                            slice::from_raw_parts(item.synth_tokens, item.n_tokens as usize)
+                        };
+                        parsed.push(MountCandidate::SynthSpan {
+                            tokens: span.to_vec(),
+                            score: item.score,
+                        });
                     }
-                    let max_known = eng.allocator.next_page_id().checked_sub(1);
+                }
+                let max_known = eng.allocator.next_page_id().checked_sub(1);
+                Some(
                     sanitize_plugin_candidates(
                         parsed,
                         SanitizeConfig {
@@ -1846,15 +1899,39 @@ pub unsafe extern "C" fn mugen_prepare_turn_or_stream(
                             strict_plugin_mode: false,
                         },
                     )
-                    .unwrap_or_default()
-                } else {
-                    eng.builtin_selector.select(query, 16, now_ts)
-                }
+                    .unwrap_or_default(),
+                )
             } else {
-                eng.builtin_selector.select(query, 16, now_ts)
+                None
             }
+        });
+
+        // Built-in candidates are whole, equal-cost pages. Compare the exact
+        // winning set with the previous IDs before converting cold pages to
+        // anonymous token spans. Plugins control their own arbitrary spans.
+        let mut selected = Vec::new();
+        let raw_candidates = if let Some(candidates) = plugin_candidates {
+            candidates
         } else {
-            eng.builtin_selector.select(query, 16, now_ts)
+            let ranked = eng.builtin_selector.rank_pages(query, now_ts);
+            let limit = (eng.config.swap_capacity_pages() as usize).min(16);
+            let winners = &ranked[..ranked.len().min(limit)];
+            if stream && !eng.selected_builtin_pages.is_empty() {
+                let current = ranked
+                    .iter()
+                    .filter(|(id, _)| eng.selected_builtin_pages.contains(id))
+                    .map(|(_, score)| score)
+                    .sum();
+                let proposed = winners.iter().map(|(_, score)| score).sum();
+                if !eng.repack_gate.should_swap(current, proposed) {
+                    return MugenStatus::Ok;
+                }
+            }
+            selected.extend(winners.iter().map(|(id, _)| *id));
+            winners
+                .iter()
+                .filter_map(|&(id, score)| eng.builtin_selector.page_candidate(id, score))
+                .collect()
         };
 
         // Auto-demote any RawPage candidate without active Warm KV (including Mode B Cold-only disk sessions!)
@@ -1911,6 +1988,10 @@ pub unsafe extern "C" fn mugen_prepare_turn_or_stream(
             })
             .collect();
         eng.last_turn_synth_tokens = packed.synth_tokens;
+        eng.selected_builtin_pages = selected;
+        if let Some((_, applied)) = request {
+            unsafe { ptr::write(applied, 1) };
+        }
 
         let (prefill_slot_start, n_prefill_tokens) = match mount_plan.synth_slot_range {
             Some((s, e)) => (s, e - s),
@@ -2485,6 +2566,59 @@ mod tests {
             assert_eq!(plan.n_dma_pages, 0);
             assert_eq!(plan.n_prefill_tokens, 32);
 
+            mugen_engine_destroy(eng);
+        }
+    }
+
+    #[test]
+    fn stream_rescores_cold_pages_with_the_same_query_before_replacing() {
+        unsafe {
+            let mut cfg = std::mem::zeroed::<MugenConfigC>();
+            assert_eq!(mugen_default_config(&mut cfg), MugenStatus::Ok);
+            cfg.w_swap = u32::from(cfg.page_tokens);
+            let mut eng = ptr::null_mut();
+            assert_eq!(mugen_engine_create(&cfg, &mut eng), MugenStatus::Ok);
+            let first = vec![100; cfg.page_tokens as usize];
+            let second = vec![200; cfg.page_tokens as usize];
+            let now = SystemClock.now_unix_secs();
+            let select = |query: &[u32], stream| {
+                let mut plan = MugenTurnPlanC::default();
+                let mut applied = 0;
+                assert_eq!(
+                    mugen_prepare_zone1(
+                        eng,
+                        query.as_ptr(),
+                        query.len() as u32,
+                        stream,
+                        &mut plan,
+                        &mut applied
+                    ),
+                    MugenStatus::Ok
+                );
+                applied
+            };
+            (*eng)
+                .builtin_selector
+                .on_page_evicted(0, &first, 1.0, TierState::ColdTok, now - 60);
+            assert_eq!(select(&first, 0), 1);
+            (*eng)
+                .builtin_selector
+                .on_page_evicted(1, &second, 1.0, TierState::ColdTok, now);
+            // An additional page with identical content wins on recency alone.
+            (*eng)
+                .builtin_selector
+                .on_page_evicted(2, &first, 1.0, TierState::ColdTok, now);
+            assert_eq!(select(&second, 1), 0);
+            (*eng).repack_gate.observe(3, "<think>");
+            assert_eq!(select(&first, 1), 0);
+            assert_eq!((*eng).selected_builtin_pages, vec![0]);
+            assert_eq!(select(&second, 1), 1);
+            assert_eq!((*eng).last_turn_synth_tokens, second);
+            (*eng).repack_gate.observe(4, "</think>");
+            (*eng).repack_gate.observe(5, "<think>");
+            assert_eq!(select(&first, 1), 0);
+            assert_eq!(select(&first, 0), 1);
+            assert_eq!((*eng).last_turn_synth_tokens, first);
             mugen_engine_destroy(eng);
         }
     }

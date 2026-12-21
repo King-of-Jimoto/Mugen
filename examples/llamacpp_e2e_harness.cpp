@@ -512,7 +512,7 @@ int main() {
         SimulatedLlamaKvBackend backend(160, cfg.n_layer, per_tok_elems);
         auto cb = backend.make_callbacks(false);
         cb.mode_b_layout = layout;
-        cb.retain_turn_on_replay = recurrent;
+        cb.retain_turn_on_replay = true;
         cb.max_decode_batch = 13;  // unaligned with both ring and page boundaries
         cb.kv_seq_rm = [recurrent, remove = cb.kv_seq_rm](int32_t seq, int32_t lo, int32_t hi) {
             if (recurrent && (lo != 0 || hi != -1)) {
@@ -580,34 +580,45 @@ int main() {
             return 0;
         };
         resumed.register_selector(selector);
-        resumed.step_generated_token(80001, ".");
+        resumed.step_generated_token(80001, "<think>");
         require_true(query == std::vector<uint32_t>({70002, 70003, 70004, 70005, 80000, 80001}),
                      "stream repack queries only the current prompt and generated tokens");
-        if (recurrent) {
-            for (uint32_t i = 2; i <= 60; ++i) {
+        {
+            for (uint32_t i = 2; i <= 124; ++i) {
                 resumed.step_generated_token(80000 + i, " ", false);
+                if (i == 60) {
+                    require_true(backend.live_cells() == 77 && backend.cells().at(12).token_id == 70002 &&
+                                 backend.cells().at(16).token_id == 80000,
+                                 "unused recall slots preserve all evicted turn tokens");
+                }
             }
-            // 20 spare prefix slots hold the four prompt tokens and the
-            // newest 16 evicted answer tokens ahead of 33 ring survivors.
-            require_true(backend.live_cells() == 65 && backend.cells().at(12).token_id == 70002 &&
-                         backend.cells().at(15).token_id == 70005 && backend.cells().at(16).token_id == 80012 &&
-                         backend.cells().at(31).token_id == 80027 && backend.cells().at(32).token_id == 80028 &&
-                         backend.cells().at(64).token_id == 80060, "replay keeps prompt and answer across evictions");
+            // Of 84 spare slots, 21 keep the question and answer opening.
+            // The newest 63 evicted tokens immediately precede the live ring.
+            require_true(backend.live_cells() == 129 && backend.cells().at(12).token_id == 70002 &&
+                         backend.cells().at(15).token_id == 70005 && backend.cells().at(16).token_id == 80000 &&
+                         backend.cells().at(32).token_id == 80016 && backend.cells().at(33).token_id == 80029 &&
+                         backend.cells().at(95).token_id == 80091 && backend.cells().at(96).token_id == 80092 &&
+                         backend.cells().at(128).token_id == 80124, "handoff preserves the prompt and answer");
             resumed.prepare_turn_and_decode_prompt({90000});
-            require_true(backend.live_cells() == 46 && backend.cells().at(12).token_id == 80028 &&
+            require_true(backend.live_cells() == 46 && backend.cells().at(12).token_id == 80092 &&
                          backend.cells().at(45).token_id == 90000, "next prompt clears temporary replay tokens");
             std::vector<uint32_t> long_prompt;
             for (uint32_t i = 0; i < 64; ++i) {
                 long_prompt.push_back(91000 + i);
             }
             resumed.prepare_turn_and_decode_prompt(long_prompt);
-            for (uint32_t i = 0; i < 63; ++i) {
+            for (uint32_t i = 0; i < 127; ++i) {
                 resumed.step_generated_token(92000 + i, " ", false);
+                if (i == 30) {
+                    require_true(backend.live_cells() == 107 && backend.cells().at(33).token_id == 91021 &&
+                                 backend.cells().at(75).token_id == 91063,
+                                 "preserve the full prompt while evicted tokens fit");
+                }
             }
-            require_true(backend.live_cells() == 65 && backend.cells().at(12).token_id == 91000 &&
-                         backend.cells().at(16).token_id == 91004 && backend.cells().at(17).token_id == 91059 &&
-                         backend.cells().at(21).token_id == 91063 && backend.cells().at(22).token_id == 92020 &&
-                         backend.cells().at(64).token_id == 92062, "long prompt preserves both chat boundaries");
+            require_true(backend.live_cells() == 129 && backend.cells().at(12).token_id == 91000 &&
+                         backend.cells().at(32).token_id == 91020 && backend.cells().at(33).token_id == 91043 &&
+                         backend.cells().at(53).token_id == 91063 && backend.cells().at(54).token_id == 92052 &&
+                         backend.cells().at(128).token_id == 92126, "long prompt preserves both chat boundaries");
         }
     }
 
@@ -717,16 +728,43 @@ int main() {
         require_true(found_needle_in_zone1, "Page 2 needle token 77000 physically present in Zone 1");
 
         // Stream split `<thi` + `nk>` + split multi-byte UTF-8 `'あ' = E3 81 + 82` (`D53-1`)!
+        const auto newline = ctrl2.step_generated_token(91000u, "\n", true, true);
+        require_true(!newline.repacked_zone1, "pre-thinking delimiter leaves the mount unchanged");
         const auto s1 = ctrl2.step_generated_token(91001u, "<thi", true, true);
         require_true(!s1.repacked_zone1, "<thi prefix does not trigger repack yet");
         const auto s2 = ctrl2.step_generated_token(91002u, "nk>", true, true);
-        require_true(s2.repacked_zone1 && s2.repack_reason == MUGEN_REPACK_THINK_START,
-                     "nk> completed <think> and repacked Zone 1");
+        require_true(!s2.repacked_zone1 && s2.repack_reason == MUGEN_REPACK_THINK_START,
+                     "split think tag triggers scoring without churning equivalent pages");
         require_true(backend2.last_decode_had_logit(), "s2 preserved sampling logits after repack");
 
         (void)ctrl2.step_generated_token(91003u, std::string("\xE3\x81", 2), true, true);
         (void)ctrl2.step_generated_token(91004u, std::string("\x82", 1), true, true);
         require_true(backend2.last_decode_had_logit(), "split UTF-8 tokens decoded without error");
+        std::vector<uint32_t> query;
+        mugen_selector_vtable_t selector{};
+        selector.user_ctx = &query;
+        selector.select_mounts = [](void* ctx, const uint32_t* tokens, uint32_t count,
+                                    uint32_t, mugen_mount_candidate_t*, uint32_t, uint32_t* out_count) {
+            static_cast<std::vector<uint32_t>*>(ctx)->assign(tokens, tokens + count);
+            *out_count = 0;
+            return 0;
+        };
+        ctrl2.register_selector(selector);
+        for (uint32_t i = 0; i < 140; ++i) {
+            ctrl2.step_generated_token(92000 + i, " ");
+        }
+        ctrl2.step_generated_token(93000, ".");
+        require_true(query.size() == needle_prompt.size() + 129 &&
+                     std::equal(needle_prompt.begin(), needle_prompt.end(), query.begin()) &&
+                     query[needle_prompt.size()] == 92012 && query.back() == 93000,
+                     "stream query retains prompt beyond 128 generated tokens");
+        query.clear();
+        ctrl2.step_generated_token(93001, "</thi");
+        ctrl2.step_generated_token(93002, "nk>");
+        for (uint32_t i = 0; i < 35; ++i) {
+            ctrl2.step_generated_token(94000 + i, ".");
+        }
+        require_true(query.empty(), "closing tag during cooldown freezes answer pages");
         require_true(backend2.peak_live_cells() <= window, "post-repack peak KV cells <= 128");
     }
 

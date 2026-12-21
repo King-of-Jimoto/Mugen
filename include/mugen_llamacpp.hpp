@@ -514,7 +514,7 @@ struct LlamaBackendCallbacks {
     /// Contiguous layouts own the sequence and use kv_seq_rm(seq_id, 0, -1)
     /// to reset it. Only ContiguousShift moves surviving KV on ring eviction.
     ModeBLayout mode_b_layout = ModeBLayout::FixedSlots;
-    /// Use spare prefix capacity for evicted prompt and answer tokens during contiguous replay.
+    /// Use spare prefix and recall capacity for evicted turn tokens in either contiguous layout.
     bool retain_turn_on_replay = false;
 };
 
@@ -746,9 +746,14 @@ public:
         }
 
         mugen_turn_plan_t plan{};
-        check_status(
-            "mugen_prepare_turn_or_stream",
-            mugen_prepare_turn_or_stream(engine_, query_tokens, n_query_tokens, &plan));
+        uint8_t applied = 0;
+        check_status("mugen_prepare_zone1",
+                     mugen_prepare_zone1(engine_, query_tokens, n_query_tokens, 0, &plan, &applied));
+        return apply_zone1(plan);
+    }
+
+private:
+    mugen_turn_plan_t apply_zone1(const mugen_turn_plan_t& plan) {
 
         uint32_t n_mounts = 0;
         check_status(
@@ -892,6 +897,7 @@ public:
         return plan;
     }
 
+public:
     /// Streams `n_tokens` without attached UTF-8 text (or a single token with `single_token_piece`).
     std::pair<uint32_t, uint32_t> ingest_streaming_tokens(
         const uint32_t* tokens,
@@ -1205,7 +1211,10 @@ public:
         if (!prompt_piece_lens.empty() && prompt_piece_lens.size() != prompt_tokens.size()) {
             throw MugenException("prompt_piece_lens.size() != prompt_tokens.size()", MUGEN_ERR_INVALID_CONFIG);
         }
-        if (callbacks_.retain_turn_on_replay && callbacks_.mode_b_layout == ModeBLayout::ContiguousReplay) {
+        if (prompt_tokens.size() > UINT32_MAX - kMaxQueryTailTokens - 1) {
+            throw MugenException("prompt too large for stream queries", MUGEN_ERR_CAPACITY);
+        }
+        if (callbacks_.retain_turn_on_replay && contiguous()) {
             needs_replay_ = needs_replay_ || !turn_.tokens.empty();
             turn_ = {};
             turn_.prompt = prompt_tokens.size();
@@ -1213,9 +1222,6 @@ public:
         }
         const mugen_turn_plan_t plan =
             repack_zone1(prompt_tokens.data(), static_cast<uint32_t>(prompt_tokens.size()));
-        // Start stream queries at this prompt. A restored document tail can
-        // otherwise displace the selected page halfway through the answer.
-        recent_query_tail_.clear();
         (void)ingest_streaming_tokens_with_pieces(
             prompt_tokens.data(),
             prompt_piece_lens.empty() ? nullptr : prompt_piece_lens.data(),
@@ -1223,6 +1229,9 @@ public:
             prompt_concatenated_pieces.empty() ? nullptr : prompt_concatenated_pieces.data(),
             prompt_concatenated_pieces.size(),
             true);
+        // Keep one copy of the question plus a rolling tail of generated tokens.
+        turn_.query = prompt_tokens;
+        recent_query_tail_.clear();
         return plan;
     }
 
@@ -1249,11 +1258,22 @@ public:
 
         // Once the turn itself is on disk, reselecting its pages can replay
         // the same answer twice. Keep the last selection until the next turn.
-        if (allow_mid_stream_repack && should_repack != 0 && turn_.tokens.empty()) {
-            std::vector<uint32_t> query(recent_query_tail_.begin(), recent_query_tail_.end());
+        if (allow_mid_stream_repack && should_repack != 0 && !turn_.evicted) {
+            auto& query = turn_.query;
+            const size_t prompt_size = query.size();
+            query.reserve(prompt_size + kMaxQueryTailTokens + 1);
+            query.insert(query.end(), recent_query_tail_.begin(), recent_query_tail_.end());
             query.push_back(sampled_token);
-            (void)repack_zone1(query.data(), static_cast<uint32_t>(query.size()));
-            out.repacked_zone1 = true;
+            mugen_turn_plan_t plan{};
+            uint8_t applied = 0;
+            const auto status = mugen_prepare_zone1(engine_, query.data(), static_cast<uint32_t>(query.size()),
+                                                     1, &plan, &applied);
+            query.resize(prompt_size);
+            check_status("mugen_prepare_zone1", status);
+            if (applied) {
+                apply_zone1(plan);
+                out.repacked_zone1 = true;
+            }
             out.repack_reason = reason;
         }
 
@@ -1349,6 +1369,10 @@ private:
             if (!callbacks_.kv_seq_rm(callbacks_.seq_id, 0, -1)) {
                 throw std::runtime_error("backend failed to reset sequence");
             }
+            // An explicit recall can reclaim slots lent to the current turn.
+            needs_replay_ = true;
+            const auto start = static_cast<uint32_t>(pinned_.size() + recalled_.size());
+            trim_retained_turn(start, start + static_cast<uint32_t>(turn_.tokens.size()));
             std::vector<uint32_t> live(pinned_);
             live.insert(live.end(), recalled_.begin(), recalled_.end());
             live.insert(live.end(), turn_.tokens.begin(), turn_.tokens.end());
@@ -1361,27 +1385,67 @@ private:
         }
     }
 
-    void retain_evicted_turn(size_t drop) {
-        const size_t capacity = cfg_.w_pin - pinned_.size();
-        if (turn_.prompt == 0 || capacity == 0) {
+    // Shift only the KV intervals actually discarded. If every evicted token
+    // stays visible, even a recurrent backend can continue without replay.
+    void discard_range(uint32_t first, uint32_t count, uint32_t& end) {
+        if (count == 0) {
+            return;
+        }
+        if (callbacks_.mode_b_layout == ModeBLayout::ContiguousReplay) {
+            needs_replay_ = true;
+        } else if (!needs_replay_) {
+            if (!callbacks_.kv_seq_rm(callbacks_.seq_id, first, first + count)) {
+                throw std::runtime_error("backend failed to evict contiguous ring");
+            }
+            if (first + count < end) {
+                callbacks_.kv_seq_add(callbacks_.seq_id, first + count, end, -static_cast<int32_t>(count));
+            }
+        }
+        end -= count;
+    }
+
+    void retain_evicted_turn(uint32_t start, size_t drop) {
+        uint32_t end = start + static_cast<uint32_t>(turn_.tokens.size() + active_ring_tokens_.size());
+        if (turn_.prompt == 0) {
+            discard_range(start, drop, end);
             return;
         }
         const size_t skip = std::min(drop, turn_.skip);
+        discard_range(start, skip, end);
         turn_.skip -= skip;
+        turn_.evicted = turn_.evicted || skip < drop;
         auto& saved = turn_.tokens;
         saved.insert(saved.end(), active_ring_tokens_.begin() + skip, active_ring_tokens_.begin() + drop);
+        trim_retained_turn(start, end);
+    }
+
+    void trim_retained_turn(uint32_t start, uint32_t end) {
+        // No selected page is displaced. Unused Zone 1 slots can keep an
+        // entire evicted page in place without any KV operation.
+        const size_t capacity = cfg_.w_pin + cfg_.w_swap - start;
+        auto& saved = turn_.tokens;
+        if (saved.size() <= capacity) {
+            return;
+        }
         // Keep both chat boundaries when the prompt spans multiple evictions.
         // Only trim prompt tokens already evicted, never the live ring suffix.
         const size_t prompt_budget = (capacity + 1) / 2;
         const size_t saved_prompt = std::min(turn_.prompt, saved.size());
         if (saved_prompt > prompt_budget) {
-            const size_t trim = saved_prompt - prompt_budget;
+            const size_t trim = std::min(saved_prompt - prompt_budget, saved.size() - capacity);
             const auto middle = saved.begin() + prompt_budget / 2;
+            discard_range(start + prompt_budget / 2, trim, end);
             saved.erase(middle, middle + trim);
             turn_.prompt -= trim;
         }
         if (saved.size() > capacity) {
-            saved.erase(saved.begin() + turn_.prompt, saved.end() - (capacity - turn_.prompt));
+            // Keep the start of the response beside a short prompt. Reserve
+            // at most a quarter for this combined prefix unless the prompt
+            // alone needs more, leaving the rest for the most recent tokens.
+            const size_t prefix = std::max(turn_.prompt, capacity / 4);
+            const size_t excess = saved.size() - capacity;
+            discard_range(start + prefix, excess, end);
+            saved.erase(saved.begin() + prefix, saved.begin() + prefix + excess);
         }
     }
 
@@ -1389,19 +1453,8 @@ private:
         const auto start = static_cast<uint32_t>(pinned_.size() + recalled_.size());
         if (active_ring_tokens_.size() == cfg_.w_ring) {
             const uint32_t drop = cfg_.evict_batch_pages * cfg_.page_tokens;
-            retain_evicted_turn(drop);
+            retain_evicted_turn(start, drop);
             active_ring_tokens_.erase(active_ring_tokens_.begin(), active_ring_tokens_.begin() + drop);
-            if (callbacks_.mode_b_layout == ModeBLayout::ContiguousReplay) {
-                needs_replay_ = true;
-            } else if (!needs_replay_) {
-                if (!callbacks_.kv_seq_rm(callbacks_.seq_id, start, start + drop)) {
-                    throw std::runtime_error("backend failed to evict contiguous ring");
-                }
-                if (!active_ring_tokens_.empty()) {
-                    callbacks_.kv_seq_add(callbacks_.seq_id, start + drop, start + cfg_.w_ring,
-                                          -static_cast<int32_t>(drop));
-                }
-            }
         }
         if (needs_replay_) {
             rebuild_sequence(false);
@@ -1455,6 +1508,8 @@ private:
     std::vector<uint32_t> pinned_{};
     std::vector<uint32_t> recalled_{};
     struct TurnReplay {
+        std::vector<uint32_t> query;
+        bool evicted = false;
         size_t skip = 0;
         size_t prompt = 0;
         std::vector<uint32_t> tokens;

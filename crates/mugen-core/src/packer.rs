@@ -245,6 +245,7 @@ pub struct StreamRepackGate {
     min_score_gain: f32,
     tokens_since_last_trigger: u32,
     in_think_block: bool,
+    answer_started: bool,
     seen_tokens: HashSet<TokenId>,
     tag_tail: String,
 }
@@ -266,6 +267,7 @@ impl StreamRepackGate {
             min_score_gain,
             tokens_since_last_trigger: cooldown_tokens,
             in_think_block: false,
+            answer_started: false,
             seen_tokens: HashSet::new(),
             tag_tail: String::new(),
         })
@@ -276,7 +278,21 @@ impl StreamRepackGate {
         self.in_think_block
     }
 
+    #[must_use]
+    pub fn can_repack_thinking(&self) -> bool {
+        self.in_think_block && !self.answer_started
+    }
+
+    /// A trigger skipped before thinking did not run a selection. Keep
+    /// the next opening tag eligible, including a partially received tag.
+    pub fn cancel_pre_think_cooldown(&mut self) {
+        if !self.in_think_block && !self.answer_started {
+            self.tokens_since_last_trigger = self.cooldown_tokens;
+        }
+    }
+
     pub fn reset_session(&mut self) {
+        self.answer_started = false;
         self.tokens_since_last_trigger = self.cooldown_tokens;
         self.in_think_block = false;
         self.seen_tokens.clear();
@@ -343,6 +359,9 @@ impl StreamRepackGate {
             .rfind(Self::THINK_CLOSE)
             .map(|c| c + Self::THINK_CLOSE.len());
 
+        // A tag in the answer must not reopen paging, even if the first
+        // closing boundary fell within the trigger cooldown.
+        self.answer_started |= close_end.is_some();
         match (open_end, close_end) {
             (Some(oe), Some(ce)) if oe > ce => {
                 self.in_think_block = true;
