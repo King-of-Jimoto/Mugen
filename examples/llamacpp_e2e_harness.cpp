@@ -592,10 +592,11 @@ int main() {
                                  "unused recall slots preserve all evicted turn tokens");
                 }
             }
-            // 20 spare prefix slots and 64 unused recall slots hold the
-            // question and newest 80 evicted tokens ahead of 33 ring survivors.
+            // Of 84 spare slots, 21 keep the question and answer opening.
+            // The newest 63 evicted tokens immediately precede the live ring.
             require_true(backend.live_cells() == 129 && backend.cells().at(12).token_id == 70002 &&
-                         backend.cells().at(15).token_id == 70005 && backend.cells().at(16).token_id == 80012 &&
+                         backend.cells().at(15).token_id == 70005 && backend.cells().at(16).token_id == 80000 &&
+                         backend.cells().at(32).token_id == 80016 && backend.cells().at(33).token_id == 80029 &&
                          backend.cells().at(95).token_id == 80091 && backend.cells().at(96).token_id == 80092 &&
                          backend.cells().at(128).token_id == 80124, "handoff preserves the prompt and answer");
             resumed.prepare_turn_and_decode_prompt({90000});

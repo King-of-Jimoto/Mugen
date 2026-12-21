@@ -1436,8 +1436,13 @@ private:
             turn_.prompt -= trim;
         }
         if (saved.size() > capacity) {
-            discard_range(start + turn_.prompt, saved.size() - capacity, end);
-            saved.erase(saved.begin() + turn_.prompt, saved.end() - (capacity - turn_.prompt));
+            // Keep the start of the response beside a short prompt. Reserve
+            // at most a quarter for this combined prefix unless the prompt
+            // alone needs more, leaving the rest for the most recent tokens.
+            const size_t prefix = std::max(turn_.prompt, capacity / 4);
+            const size_t excess = saved.size() - capacity;
+            discard_range(start + prefix, excess, end);
+            saved.erase(saved.begin() + prefix, saved.begin() + prefix + excess);
         }
     }
 
