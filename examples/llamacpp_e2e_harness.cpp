@@ -584,30 +584,35 @@ int main() {
         require_true(query == std::vector<uint32_t>({70002, 70003, 70004, 70005, 80000, 80001}),
                      "stream repack queries only the current prompt and generated tokens");
         {
-            for (uint32_t i = 2; i <= 60; ++i) {
+            for (uint32_t i = 2; i <= 124; ++i) {
                 resumed.step_generated_token(80000 + i, " ", false);
+                if (i == 60) {
+                    require_true(backend.live_cells() == 77 && backend.cells().at(12).token_id == 70002 &&
+                                 backend.cells().at(16).token_id == 80000,
+                                 "unused recall slots preserve all evicted turn tokens");
+                }
             }
-            // 20 spare prefix slots hold the four prompt tokens and the
-            // newest 16 evicted answer tokens ahead of 33 ring survivors.
-            require_true(backend.live_cells() == 65 && backend.cells().at(12).token_id == 70002 &&
+            // 20 spare prefix slots and 64 unused recall slots hold the
+            // question and newest 80 evicted tokens ahead of 33 ring survivors.
+            require_true(backend.live_cells() == 129 && backend.cells().at(12).token_id == 70002 &&
                          backend.cells().at(15).token_id == 70005 && backend.cells().at(16).token_id == 80012 &&
-                         backend.cells().at(31).token_id == 80027 && backend.cells().at(32).token_id == 80028 &&
-                         backend.cells().at(64).token_id == 80060, "replay keeps prompt and answer across evictions");
+                         backend.cells().at(95).token_id == 80091 && backend.cells().at(96).token_id == 80092 &&
+                         backend.cells().at(128).token_id == 80124, "handoff preserves the prompt and answer");
             resumed.prepare_turn_and_decode_prompt({90000});
-            require_true(backend.live_cells() == 46 && backend.cells().at(12).token_id == 80028 &&
+            require_true(backend.live_cells() == 46 && backend.cells().at(12).token_id == 80092 &&
                          backend.cells().at(45).token_id == 90000, "next prompt clears temporary replay tokens");
             std::vector<uint32_t> long_prompt;
             for (uint32_t i = 0; i < 64; ++i) {
                 long_prompt.push_back(91000 + i);
             }
             resumed.prepare_turn_and_decode_prompt(long_prompt);
-            for (uint32_t i = 0; i < 63; ++i) {
+            for (uint32_t i = 0; i < 127; ++i) {
                 resumed.step_generated_token(92000 + i, " ", false);
             }
-            require_true(backend.live_cells() == 65 && backend.cells().at(12).token_id == 91000 &&
-                         backend.cells().at(16).token_id == 91004 && backend.cells().at(17).token_id == 91059 &&
-                         backend.cells().at(21).token_id == 91063 && backend.cells().at(22).token_id == 92020 &&
-                         backend.cells().at(64).token_id == 92062, "long prompt preserves both chat boundaries");
+            require_true(backend.live_cells() == 129 && backend.cells().at(12).token_id == 91000 &&
+                         backend.cells().at(32).token_id == 91020 && backend.cells().at(33).token_id == 91043 &&
+                         backend.cells().at(53).token_id == 91063 && backend.cells().at(54).token_id == 92052 &&
+                         backend.cells().at(128).token_id == 92126, "long prompt preserves both chat boundaries");
         }
     }
 

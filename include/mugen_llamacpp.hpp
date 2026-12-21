@@ -514,7 +514,7 @@ struct LlamaBackendCallbacks {
     /// Contiguous layouts own the sequence and use kv_seq_rm(seq_id, 0, -1)
     /// to reset it. Only ContiguousShift moves surviving KV on ring eviction.
     ModeBLayout mode_b_layout = ModeBLayout::FixedSlots;
-    /// Use spare prefix capacity for evicted prompt and answer tokens in either contiguous layout.
+    /// Use spare prefix and recall capacity for evicted turn tokens in either contiguous layout.
     bool retain_turn_on_replay = false;
 };
 
@@ -1258,15 +1258,18 @@ public:
 
         // Once the turn itself is on disk, reselecting its pages can replay
         // the same answer twice. Keep the last selection until the next turn.
-        if (allow_mid_stream_repack && should_repack != 0 && turn_.tokens.empty()) {
-            auto query = turn_.query;
+        if (allow_mid_stream_repack && should_repack != 0 && !turn_.evicted) {
+            auto& query = turn_.query;
+            const size_t prompt_size = query.size();
+            query.reserve(prompt_size + kMaxQueryTailTokens + 1);
             query.insert(query.end(), recent_query_tail_.begin(), recent_query_tail_.end());
             query.push_back(sampled_token);
             mugen_turn_plan_t plan{};
             uint8_t applied = 0;
-            check_status("mugen_prepare_zone1",
-                         mugen_prepare_zone1(engine_, query.data(), static_cast<uint32_t>(query.size()),
-                                             1, &plan, &applied));
+            const auto status = mugen_prepare_zone1(engine_, query.data(), static_cast<uint32_t>(query.size()),
+                                                     1, &plan, &applied);
+            query.resize(prompt_size);
+            check_status("mugen_prepare_zone1", status);
             if (applied) {
                 apply_zone1(plan);
                 out.repacked_zone1 = true;
@@ -1366,6 +1369,10 @@ private:
             if (!callbacks_.kv_seq_rm(callbacks_.seq_id, 0, -1)) {
                 throw std::runtime_error("backend failed to reset sequence");
             }
+            // An explicit recall can reclaim slots lent to the current turn.
+            needs_replay_ = true;
+            const auto start = static_cast<uint32_t>(pinned_.size() + recalled_.size());
+            trim_retained_turn(start, start + static_cast<uint32_t>(turn_.tokens.size()));
             std::vector<uint32_t> live(pinned_);
             live.insert(live.end(), recalled_.begin(), recalled_.end());
             live.insert(live.end(), turn_.tokens.begin(), turn_.tokens.end());
@@ -1398,17 +1405,25 @@ private:
     }
 
     void retain_evicted_turn(uint32_t start, size_t drop) {
-        const size_t capacity = cfg_.w_pin - pinned_.size();
         uint32_t end = start + static_cast<uint32_t>(turn_.tokens.size() + active_ring_tokens_.size());
-        if (turn_.prompt == 0 || capacity == 0) {
+        if (turn_.prompt == 0) {
             discard_range(start, drop, end);
             return;
         }
         const size_t skip = std::min(drop, turn_.skip);
         discard_range(start, skip, end);
         turn_.skip -= skip;
+        turn_.evicted = turn_.evicted || skip < drop;
         auto& saved = turn_.tokens;
         saved.insert(saved.end(), active_ring_tokens_.begin() + skip, active_ring_tokens_.begin() + drop);
+        trim_retained_turn(start, end);
+    }
+
+    void trim_retained_turn(uint32_t start, uint32_t end) {
+        // No selected page is displaced. Unused Zone 1 slots can keep an
+        // entire evicted page in place without any KV operation.
+        const size_t capacity = cfg_.w_pin + cfg_.w_swap - start;
+        auto& saved = turn_.tokens;
         // Keep both chat boundaries when the prompt spans multiple evictions.
         // Only trim prompt tokens already evicted, never the live ring suffix.
         const size_t prompt_budget = (capacity + 1) / 2;
@@ -1486,6 +1501,7 @@ private:
     std::vector<uint32_t> recalled_{};
     struct TurnReplay {
         std::vector<uint32_t> query;
+        bool evicted = false;
         size_t skip = 0;
         size_t prompt = 0;
         std::vector<uint32_t> tokens;
