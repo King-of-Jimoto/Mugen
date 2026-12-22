@@ -1080,6 +1080,137 @@ int main() {
                      "F-W37 reset_telemetry resets session counters cleanly");
     }
 
+    // =========================================================================
+    // Phase 7 (v0.3 Phase 13: Elastic Direct-First Borrowing — F-D03, F-D04, F-D05):
+    // - F-D03: Ingesting up to W - anchor_used (148 tokens > w_ring=32 inside W=160)
+    //   performs strictly 0 evictions and 0 kv_seq_rm calls after Zone 0 init!
+    // - F-D04: Initial long prompt (130 tokens > w_ring=32, 12 + 130 <= W=160)
+    //   suffers 0 middle-trimming and preserves every single token in [0, 142)!
+    // - F-D05: Overflowing W -> W + 96 smoothly transitions to 3-zone SSD paging,
+    //   reclaims borrowed slots on Zone 1 mount without exceeding W=160, and
+    //   round-trips cleanly across close & reopen!
+    // =========================================================================
+    {
+        mugen_config_c_t el_cfg = cfg;
+        el_cfg.w_pin = 32;
+        el_cfg.w_swap = 96;
+        el_cfg.w_ring = 32; // W = 160, page_tokens = 32, evict_batch_pages = 1
+        const uint32_t el_window = el_cfg.w_pin + el_cfg.w_swap + el_cfg.w_ring;
+
+        // F-D03 & F-D05: Persistent SSD session ingest up to full W, then overflow & reopen
+        const fs::path el_session_dir = base_tmp / "phase13_elastic_session";
+        {
+            SimulatedLlamaKvBackend el_backend(el_window, el_cfg.n_layer, per_tok_elems);
+            auto el_cb = el_backend.make_callbacks(false);
+            el_cb.mode_b_layout = ModeBLayout::ContiguousShift;
+            el_cb.retain_turn_on_replay = true;
+            el_cb.elastic_direct_borrow = true;
+            el_cb.kv_seq_rm = [base_rm = el_cb.kv_seq_rm, el_window](int32_t seq, int32_t lo, int32_t hi) {
+                return base_rm(seq, lo, hi == -1 ? static_cast<int32_t>(el_window) : hi);
+            };
+            auto el_ctrl = mugen::llamacpp::MugenLlamaController::open_session(
+                el_cfg,
+                el_session_dir.string(),
+                weights_hash,
+                vocab_hash,
+                std::move(el_cb));
+            el_ctrl.initialize_zone0_prefix(sink_toks, sys_toks, false); // 4 + 8 = 12 Zone 0 tokens
+            const uint64_t rm_after_z0 = el_ctrl.telemetry().kv_seq_rm_calls;
+
+            // Stream 148 tokens (12 + 148 == 160 == W, 4.625x larger than w_ring=32!)
+            std::vector<uint32_t> full_w_doc(148);
+            for (uint32_t i = 0; i < 148; ++i) {
+                full_w_doc[i] = 71000u + i;
+            }
+            const auto st_in_w =
+                el_ctrl.ingest_streaming_tokens(full_w_doc.data(), full_w_doc.size(), "", false);
+            require_true(st_in_w.first == 0 && el_ctrl.telemetry().evicted_pages_total == 0,
+                         "F-D03 zero evicted pages when ingesting 148 tokens inside W=160");
+            require_true(el_ctrl.telemetry().kv_seq_rm_calls == rm_after_z0,
+                         "F-D03 zero kv_seq_rm calls during full-window W direct ingest");
+            require_true(el_backend.cells().size() == el_window && el_backend.peak_live_cells() == el_window,
+                         "F-D03 100% of physical window W=160 utilized directly");
+
+            // F-D05: Stream 96 more tokens (W -> W + 96) -> evicts 3 pages smoothly, then recall page 0!
+            std::vector<uint32_t> over_doc(96);
+            for (uint32_t i = 0; i < 96; ++i) {
+                over_doc[i] = 72000u + i;
+            }
+            const auto st_over =
+                el_ctrl.ingest_streaming_tokens(over_doc.data(), over_doc.size(), "", false);
+            require_true(st_over.first == 3, "F-D05 exact 3 pages evicted on W -> W+96 overflow");
+            require_true(el_backend.peak_live_cells() <= el_window,
+                         "F-D05 peak live KV cells strictly bounded by W=160 during overflow");
+
+            // Query matching evicted page 0 (`71000..71003`) triggers Zone 1 mount & borrowed-ring reclamation!
+            const mugen_turn_plan_t plan_rec =
+                el_ctrl.prepare_turn_and_decode_prompt({71001u, 71002u, 71003u, 71004u});
+            require_true(plan_rec.n_dma_pages >= 1 || plan_rec.n_prefill_tokens >= 32,
+                         "F-D05 Zone 1 mounted recalled page after reclaiming borrowed slots");
+            require_true(el_backend.peak_live_cells() <= el_window &&
+                         el_backend.cells().size() <= el_window,
+                         "F-D05 active KV cells <= W=160 after Zone 1 reclamation & mount");
+            const auto info1 = el_ctrl.restored_session_info();
+            require_true(info1.first == 7 && info1.second == 260, "F-D05 pre-close logical cursor is 12 + 248 = 260");
+            el_ctrl.flush_session();
+        }
+
+        // Reopen persistent session and verify restored evicted_pages & ring_tail parity (F-D05)
+        {
+            SimulatedLlamaKvBackend el_backend2(el_window, el_cfg.n_layer, per_tok_elems);
+            auto el_cb2 = el_backend2.make_callbacks(false);
+            el_cb2.mode_b_layout = ModeBLayout::ContiguousShift;
+            el_cb2.retain_turn_on_replay = true;
+            el_cb2.elastic_direct_borrow = true;
+            el_cb2.kv_seq_rm = [base_rm = el_cb2.kv_seq_rm, el_window](int32_t seq, int32_t lo, int32_t hi) {
+                return base_rm(seq, lo, hi == -1 ? static_cast<int32_t>(el_window) : hi);
+            };
+            auto el_ctrl2 = mugen::llamacpp::MugenLlamaController::open_session(
+                el_cfg,
+                el_session_dir.string(),
+                weights_hash,
+                vocab_hash,
+                std::move(el_cb2));
+            el_ctrl2.initialize_zone0_prefix(sink_toks, sys_toks, false);
+            const uint32_t tail_n = el_ctrl2.restore_session_ring_tail(false);
+            const auto info2 = el_ctrl2.restored_session_info();
+            require_true(info2.first == 7 && tail_n == 24 && info2.second == 260,
+                         "F-D05 reopened elastic session preserves exact 260 (12 Zone0 + 248 Zone2) logical cursor");
+            require_true(el_backend2.peak_live_cells() <= el_window,
+                         "F-D05 reopened elastic session stays within W=160");
+        }
+
+        // F-D04: Initial long prompt (130 tokens > w_ring=32, 12 + 130 = 142 <= W=160) has ZERO middle-trimming!
+        {
+            SimulatedLlamaKvBackend p_backend(el_window, el_cfg.n_layer, per_tok_elems);
+            auto p_cb = p_backend.make_callbacks(false);
+            p_cb.mode_b_layout = ModeBLayout::ContiguousShift;
+            p_cb.retain_turn_on_replay = true;
+            p_cb.elastic_direct_borrow = true;
+            p_cb.kv_seq_rm = [base_rm = p_cb.kv_seq_rm, el_window](int32_t seq, int32_t lo, int32_t hi) {
+                return base_rm(seq, lo, hi == -1 ? static_cast<int32_t>(el_window) : hi);
+            };
+            auto p_ctrl = mugen::llamacpp::MugenLlamaController::create_volatile(el_cfg, std::move(p_cb));
+            p_ctrl.initialize_zone0_prefix(sink_toks, sys_toks, false);
+
+            std::vector<uint32_t> long_prompt(130);
+            for (uint32_t i = 0; i < 130; ++i) {
+                long_prompt[i] = 75000u + i;
+            }
+            (void)p_ctrl.prepare_turn_and_decode_prompt(long_prompt);
+            require_true(p_ctrl.telemetry().evicted_pages_total == 0,
+                         "F-D04 zero evictions on 130-token initial prompt inside W=160");
+            require_true(p_backend.cells().size() == 12u + 130u,
+                         "F-D04 zero middle-trimming: all 142 tokens remain live in KV cache");
+            for (uint32_t i = 0; i < 130; ++i) {
+                const int32_t pos = static_cast<int32_t>(12u + i);
+                require_true(p_backend.cells().count(pos) == 1 &&
+                             p_backend.cells().at(pos).token_id == 75000u + i,
+                             "F-D04 middle prompt token preserved verbatim at exact contiguous position");
+            }
+        }
+    }
+
     std::error_code ec;
     fs::remove_all(base_tmp, ec);
     std::printf(

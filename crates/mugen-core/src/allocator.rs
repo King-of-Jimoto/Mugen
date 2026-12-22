@@ -67,6 +67,11 @@ pub struct ThreeZoneAllocator {
     ring_used: u32,
     ring_logical_start: LogicalPos,
     next_page_id: PageId,
+    /// When `false` (default), Zone 2 is fixed to `[w_pin + w_swap, total_window)`.
+    /// When `true` (`#98`), Zone 2 elastically borrows unused Zone 0 / Zone 1 slots
+    /// contiguously over `[anchor_used + zone1_used, total_window)` so direct attention
+    /// utilizes 100% of `W` before evicting to SSD.
+    elastic_direct_borrow: bool,
 }
 
 impl ThreeZoneAllocator {
@@ -97,7 +102,42 @@ impl ThreeZoneAllocator {
             ring_used: 0,
             ring_logical_start: 0,
             next_page_id: 0,
+            elastic_direct_borrow: false,
         })
+    }
+
+    #[inline]
+    pub fn set_elastic_direct_borrow(&mut self, enabled: bool) {
+        self.elastic_direct_borrow = enabled;
+    }
+
+    #[inline]
+    pub fn elastic_direct_borrow(&self) -> bool {
+        self.elastic_direct_borrow
+    }
+
+    /// Effective Zone 2 capacity in tokens (`w_ring` when fixed; `total_window - anchor_used - zone1_used`
+    /// when elastic direct borrowing is active, always `>= w_ring`).
+    #[inline]
+    pub fn effective_ring_capacity(&self) -> u32 {
+        if !self.elastic_direct_borrow {
+            self.w_ring
+        } else {
+            self.total_window
+                .saturating_sub(self.anchor_used)
+                .saturating_sub(self.zone1_used)
+        }
+    }
+
+    /// Contiguous physical start slot of Zone 2 (`w_pin + w_swap` when fixed;
+    /// `anchor_used + zone1_used` when elastic direct borrowing is active).
+    #[inline]
+    pub fn active_zone2_start(&self) -> PhysicalSlot {
+        if !self.elastic_direct_borrow {
+            self.w_pin + self.w_swap
+        } else {
+            self.anchor_used + self.zone1_used
+        }
     }
 
     #[inline]
@@ -197,6 +237,80 @@ impl ThreeZoneAllocator {
         Ok(())
     }
 
+    fn evict_one_batch(&mut self, z2_start: PhysicalSlot) -> Result<Zone2StepAction> {
+        let shift_left_tokens = self.evict_batch_pages * self.page_tokens;
+        if shift_left_tokens == 0 || self.ring_used < shift_left_tokens {
+            return Err(MugenError::OutOfCapacity(format!(
+                "Zone 2 ring_used ({}) smaller than evict batch ({shift_left_tokens})",
+                self.ring_used
+            )));
+        }
+        let z2_end = self.total_window;
+        let mut evicted_pages = Vec::with_capacity(self.evict_batch_pages as usize);
+        for i in 0..self.evict_batch_pages {
+            let offset_tokens = i * self.page_tokens;
+            let page_id = self.next_page_id + u64::from(i);
+            let logical_start = self.ring_logical_start + u64::from(offset_tokens);
+            let logical_end = logical_start + u64::from(self.page_tokens);
+            let src_slot_start = z2_start + offset_tokens;
+            let src_slot_end = src_slot_start + self.page_tokens;
+            debug_assert!(src_slot_start >= z2_start && src_slot_end <= z2_end);
+
+            evicted_pages.push(EvictedPageSpan {
+                page_id,
+                logical_start,
+                logical_end,
+                src_slot_start,
+                src_slot_end,
+            });
+        }
+
+        let remaining_len = self.ring_used - shift_left_tokens;
+        let remaining_src_start = z2_start + shift_left_tokens;
+        let remaining_dst_start = z2_start;
+
+        self.next_page_id = self
+            .next_page_id
+            .checked_add(u64::from(self.evict_batch_pages))
+            .ok_or_else(|| {
+                MugenError::OutOfCapacity("Zone 2 next_page_id overflowed u64".to_string())
+            })?;
+        self.ring_logical_start = self
+            .ring_logical_start
+            .checked_add(u64::from(shift_left_tokens))
+            .ok_or_else(|| {
+                MugenError::OutOfCapacity("Zone 2 ring_logical_start overflowed u64".to_string())
+            })?;
+        self.ring_used = remaining_len;
+
+        Ok(Zone2StepAction::EvictAndShift {
+            evicted_pages,
+            shift_left_tokens,
+            remaining_src_start,
+            remaining_dst_start,
+            remaining_len,
+        })
+    }
+
+    /// Gradually evicts `evict_batch_pages` page batches from the head of Zone 2 until
+    /// `ring_used <= target_ring_cap.max(w_ring)` (`F-D02`), returning borrowed Zone 0/1 slots
+    /// cleanly without ever exceeding `total_window`.
+    pub fn reclaim_borrowed_ring_to_capacity(
+        &mut self,
+        target_ring_cap: u32,
+    ) -> Result<Vec<Zone2StepAction>> {
+        let cap = target_ring_cap.max(self.w_ring);
+        let mut actions = Vec::new();
+        if self.ring_used <= cap {
+            return Ok(actions);
+        }
+        let z2_start = self.active_zone2_start();
+        while self.ring_used > cap {
+            actions.push(self.evict_one_batch(z2_start)?);
+        }
+        Ok(actions)
+    }
+
     pub fn pin_anchor_tokens(&mut self, n_tokens: u32) -> Result<(PhysicalSlot, PhysicalSlot)> {
         let start = self.anchor_used;
         let end = start.checked_add(n_tokens).ok_or_else(|| {
@@ -208,6 +322,17 @@ impl ThreeZoneAllocator {
             return Err(MugenError::OutOfCapacity(format!(
                 "Zone 0 capacity exceeded: used={start}, requested={n_tokens}, w_pin={}",
                 self.w_pin
+            )));
+        }
+        if self.elastic_direct_borrow
+            && end
+                .saturating_add(self.zone1_used)
+                .saturating_add(self.ring_used)
+                > self.total_window
+        {
+            return Err(MugenError::OutOfCapacity(format!(
+                "elastic Zone 0 pin requires reclaiming borrowed Zone 2 slots first: anchor_end={end}, zone1_used={}, ring_used={}, total_window={}",
+                self.zone1_used, self.ring_used, self.total_window
             )));
         }
         self.anchor_used = end;
@@ -241,7 +366,24 @@ impl ThreeZoneAllocator {
             )));
         }
 
-        let (z1_start, z1_end) = self.zone1_range();
+        if self.elastic_direct_borrow
+            && self
+                .anchor_used
+                .saturating_add(total_needed)
+                .saturating_add(self.ring_used)
+                > self.total_window
+        {
+            return Err(MugenError::OutOfCapacity(format!(
+                "elastic Zone 1 mount requires reclaiming borrowed Zone 2 slots first: anchor_used={}, needed={total_needed}, ring_used={}, total_window={}",
+                self.anchor_used, self.ring_used, self.total_window
+            )));
+        }
+
+        let (z1_start, z1_end) = if self.elastic_direct_borrow {
+            (self.anchor_used, self.anchor_used + self.w_swap)
+        } else {
+            self.zone1_range()
+        };
         let mut mounted_pages = Vec::with_capacity(sorted_pages.len());
         let mut reused_pages = Vec::new();
         let mut dma_load_pages = Vec::new();
@@ -299,62 +441,17 @@ impl ThreeZoneAllocator {
             return Ok(Vec::new());
         }
 
-        let (z2_start, z2_end) = self.zone2_range();
-        let shift_left_tokens = self.evict_batch_pages * self.page_tokens;
+        let ring_cap = self.effective_ring_capacity();
+        let z2_start = self.active_zone2_start();
         let mut actions = Vec::new();
         let mut remaining = n_tokens;
 
         while remaining > 0 {
-            if self.ring_used == self.w_ring {
-                let mut evicted_pages = Vec::with_capacity(self.evict_batch_pages as usize);
-                for i in 0..self.evict_batch_pages {
-                    let offset_tokens = i * self.page_tokens;
-                    let page_id = self.next_page_id + u64::from(i);
-                    let logical_start = self.ring_logical_start + u64::from(offset_tokens);
-                    let logical_end = logical_start + u64::from(self.page_tokens);
-                    let src_slot_start = z2_start + offset_tokens;
-                    let src_slot_end = src_slot_start + self.page_tokens;
-                    debug_assert!(src_slot_start >= z2_start && src_slot_end <= z2_end);
-
-                    evicted_pages.push(EvictedPageSpan {
-                        page_id,
-                        logical_start,
-                        logical_end,
-                        src_slot_start,
-                        src_slot_end,
-                    });
-                }
-
-                let remaining_len = self.ring_used - shift_left_tokens;
-                let remaining_src_start = z2_start + shift_left_tokens;
-                let remaining_dst_start = z2_start;
-
-                self.next_page_id = self
-                    .next_page_id
-                    .checked_add(u64::from(self.evict_batch_pages))
-                    .ok_or_else(|| {
-                        MugenError::OutOfCapacity("Zone 2 next_page_id overflowed u64".to_string())
-                    })?;
-                self.ring_logical_start = self
-                    .ring_logical_start
-                    .checked_add(u64::from(shift_left_tokens))
-                    .ok_or_else(|| {
-                        MugenError::OutOfCapacity(
-                            "Zone 2 ring_logical_start overflowed u64".to_string(),
-                        )
-                    })?;
-                self.ring_used = remaining_len;
-
-                actions.push(Zone2StepAction::EvictAndShift {
-                    evicted_pages,
-                    shift_left_tokens,
-                    remaining_src_start,
-                    remaining_dst_start,
-                    remaining_len,
-                });
+            if self.ring_used >= ring_cap {
+                actions.push(self.evict_one_batch(z2_start)?);
             }
 
-            let available = self.w_ring - self.ring_used;
+            let available = ring_cap - self.ring_used;
             let chunk = remaining.min(available);
             let slot_start = z2_start + self.ring_used;
             let logical_start = self.ring_logical_start + u64::from(self.ring_used);
@@ -497,5 +594,102 @@ mod tests {
             step_idx += 1;
         }
         assert_eq!(total_written, target_tokens);
+    }
+
+    #[test]
+    fn f_d01_elastic_zero_evictions_up_to_full_window_and_exact_overflow() {
+        // W = 64 + 256 + 192 = 512, page_tokens = 32, evict_batch_pages = 2 (64 tokens)
+        let cfg = test_config();
+        let mut alloc = ThreeZoneAllocator::new(&cfg).expect("valid config");
+        alloc.set_elastic_direct_borrow(true);
+        assert!(alloc.elastic_direct_borrow());
+
+        // Pin 16 extra anchor tokens -> anchor_used = 4 + 16 = 20 (leaving 44 unused in Zone 0 + 256 in Zone 1)
+        let _ = alloc.pin_anchor_tokens(16).expect("pin anchor");
+        assert_eq!(alloc.anchor_used(), 20);
+        assert_eq!(alloc.effective_ring_capacity(), 512 - 20);
+        assert_eq!(alloc.active_zone2_start(), 20);
+
+        // Stream all 492 = W - anchor_used tokens: strictly ZERO evictions!
+        let acts = alloc.append_ring_tokens(492).expect("fill full W");
+        let evictions = acts
+            .iter()
+            .filter(|a| matches!(a, Zone2StepAction::EvictAndShift { .. }))
+            .count();
+        assert_eq!(evictions, 0, "F-D01: zero evictions within full W");
+        assert_eq!(alloc.next_page_id(), 0);
+        assert_eq!(
+            alloc.anchor_used() + alloc.zone1_used() + alloc.ring_used(),
+            alloc.total_window()
+        );
+
+        // +1 token triggers the exact first eviction batch (2 pages = 64 tokens).
+        let acts_over = alloc.append_ring_tokens(1).expect("overflow by 1");
+        let ev_over = acts_over
+            .iter()
+            .filter(|a| matches!(a, Zone2StepAction::EvictAndShift { .. }))
+            .count();
+        assert_eq!(ev_over, 1, "F-D01: +1 token triggers exact first eviction");
+        assert_eq!(alloc.next_page_id(), 2);
+        assert_eq!(alloc.ring_logical_start(), 64);
+        assert_eq!(alloc.ring_used(), 492 - 64 + 1);
+        assert!(
+            alloc.anchor_used() + alloc.zone1_used() + alloc.ring_used() <= alloc.total_window()
+        );
+    }
+
+    #[test]
+    fn f_d02_elastic_reclaim_borrowed_ring_for_zone1_and_zone0_invariants() {
+        let cfg = test_config();
+        let mut alloc = ThreeZoneAllocator::new(&cfg).expect("valid config");
+        alloc.set_elastic_direct_borrow(true);
+        let _ = alloc.pin_anchor_tokens(16).expect("anchor_used = 20");
+        let _ = alloc.append_ring_tokens(492).expect("fill full W = 512");
+
+        // Un-reclaimed Zone 1 mount of 4 pages (128 tokens) fails closed.
+        assert!(matches!(
+            alloc.plan_zone1_mount(&[0, 1, 2, 3], 0, 1),
+            Err(MugenError::OutOfCapacity(_))
+        ));
+
+        // Reclaim borrowed ring down to 512 - 20 - 128 = 364 tokens (2 batches of 64 -> 492 - 128 = 364).
+        let target_z1 = alloc.total_window() - alloc.anchor_used() - 128;
+        let rec_z1 = alloc
+            .reclaim_borrowed_ring_to_capacity(target_z1)
+            .expect("reclaim for Zone 1");
+        assert_eq!(rec_z1.len(), 2);
+        assert_eq!(alloc.ring_used(), 364);
+        assert_eq!(alloc.next_page_id(), 4);
+
+        let plan = alloc
+            .plan_zone1_mount(&[0, 1, 2, 3], 0, 1)
+            .expect("mount 4 pages after reclaim");
+        assert_eq!(plan.mounted_pages[0], (0, 20));
+        assert_eq!(alloc.active_zone2_start(), 20 + 128);
+        assert_eq!(
+            alloc.anchor_used() + alloc.zone1_used() + alloc.ring_used(),
+            alloc.total_window()
+        );
+
+        // Un-reclaimed extra Zone 0 pin fails closed when active slots == total_window.
+        assert!(matches!(
+            alloc.pin_anchor_tokens(12),
+            Err(MugenError::OutOfCapacity(_))
+        ));
+
+        // Reclaim for 12 extra anchor tokens (target = 512 - 32 - 128 = 352 -> 1 batch of 64 -> 300).
+        let target_z0 = alloc.total_window() - (alloc.anchor_used() + 12) - alloc.zone1_used();
+        let rec_z0 = alloc
+            .reclaim_borrowed_ring_to_capacity(target_z0)
+            .expect("reclaim for Zone 0");
+        assert_eq!(rec_z0.len(), 1);
+        assert_eq!(alloc.ring_used(), 300);
+        let r_pin = alloc
+            .pin_anchor_tokens(12)
+            .expect("pin after reclaim succeeds");
+        assert_eq!(r_pin, (20, 32));
+        assert!(
+            alloc.anchor_used() + alloc.zone1_used() + alloc.ring_used() <= alloc.total_window()
+        );
     }
 }

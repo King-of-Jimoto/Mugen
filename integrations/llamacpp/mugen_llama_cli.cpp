@@ -53,6 +53,7 @@ struct CliOptions {
     bool rope_freq_base_set = false;
     bool rope_freq_scale_set = false;
     bool allow_yarn_redecode_fallback = false;
+    bool elastic_direct_borrow = true;
     int32_t n_gpu_layers = 99;
     uint32_t n_batch = 512;
     uint32_t max_new_tokens = 256;
@@ -224,6 +225,8 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             opt.rope_freq_scale_set = true;
         } else if (a == "--allow-yarn-redecode-fallback") {
             opt.allow_yarn_redecode_fallback = true;
+        } else if (a == "--no-elastic-direct") {
+            opt.elastic_direct_borrow = false;
         } else if (a == "--ngl") {
             if (!parse_i32_checked("--ngl", need_val("--ngl"), opt.n_gpu_layers)) {
                 return false;
@@ -760,6 +763,7 @@ int main(int argc, char** argv) {
         mugen::llamacpp::LlamaBackendCallbacks cb{};
         cb.seq_id = 0;
         cb.retain_turn_on_replay = true;
+        cb.elastic_direct_borrow = opt.elastic_direct_borrow;
         cb.max_decode_batch = opt.n_batch;
         cb.backend_has_non_unit_shift_gain = non_unit_shift;
         cb.allow_approximate_redecode_on_shift = opt.allow_yarn_redecode_fallback;
