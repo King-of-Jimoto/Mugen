@@ -563,6 +563,8 @@ struct LlamaBackendCallbacks {
     ModeBLayout mode_b_layout = ModeBLayout::FixedSlots;
     /// Use spare prefix and recall capacity for evicted turn tokens in either contiguous layout.
     bool retain_turn_on_replay = false;
+    /// Borrow unused Zone 0 / Zone 1 physical slots for Zone 2 Direct-Read up to full `W` (#98-#100).
+    bool elastic_direct_borrow = false;
 };
 
 struct StepTokenOutcome {
@@ -912,6 +914,21 @@ private:
         }
 
         if (contiguous()) {
+            if (callbacks_.elastic_direct_borrow) {
+                uint32_t rust_ring_used = 0u;
+                check_status("mugen_engine_ring_used", mugen_engine_ring_used(engine_, &rust_ring_used));
+                if (active_ring_tokens_.size() > rust_ring_used) {
+                    const size_t drop = active_ring_tokens_.size() - rust_ring_used;
+                    const uint32_t old_start = static_cast<uint32_t>(pinned_.size() + recalled_.size());
+                    telemetry_.evicted_pages_total +=
+                        static_cast<uint64_t>(drop / std::max<uint32_t>(1u, cfg_.page_tokens));
+                    retain_evicted_turn(old_start, drop, rust_ring_used);
+                    active_ring_tokens_.erase(
+                        active_ring_tokens_.begin(),
+                        active_ring_tokens_.begin() + static_cast<std::ptrdiff_t>(drop));
+                    needs_replay_ = true;
+                }
+            }
             // The allocator orders raw pages by slot, then places synthetic spans.
             // Insert the entire recall before the live ring in one replay.
             std::vector<uint32_t> next;
@@ -1095,8 +1112,9 @@ public:
         while (cursor < n_tokens) {
             uint32_t chunk_len = static_cast<uint32_t>(std::min<size_t>(n_tokens - cursor, chunk_cap));
             // Bound a contiguous step to one write, optionally after a single eviction.
-            if (contiguous() && active_ring_tokens_.size() < cfg_.w_ring) {
-                chunk_len = std::min(chunk_len, cfg_.w_ring - static_cast<uint32_t>(active_ring_tokens_.size()));
+            const uint32_t eff_ring_cap = effective_contiguous_ring_cap();
+            if (contiguous() && active_ring_tokens_.size() < eff_ring_cap) {
+                chunk_len = std::min(chunk_len, eff_ring_cap - static_cast<uint32_t>(active_ring_tokens_.size()));
             }
             const bool is_final_chunk = (cursor + chunk_len == n_tokens);
 
@@ -1436,7 +1454,16 @@ private:
         mugen_engine_t* engine,
         const mugen_config_c_t& cfg,
         LlamaBackendCallbacks callbacks)
-        : engine_(engine), cfg_(cfg), callbacks_(std::move(callbacks)) {}
+        : engine_(engine), cfg_(cfg), callbacks_(std::move(callbacks)) {
+        if (callbacks_.elastic_direct_borrow) {
+            const mugen_status_t est = mugen_engine_set_elastic_direct(engine_, 1u);
+            if (est != MUGEN_OK) {
+                mugen_engine_destroy(engine_);
+                engine_ = nullptr;
+                throw MugenException("mugen_engine_set_elastic_direct failed", est);
+            }
+        }
+    }
 
     static void validate_callbacks(const LlamaBackendCallbacks& cb) {
         if (!cb.decode_tokens_at_positions || !cb.kv_seq_rm || !cb.kv_seq_add) {
@@ -1501,6 +1528,15 @@ private:
         return callbacks_.mode_b_layout != ModeBLayout::FixedSlots;
     }
 
+    uint32_t effective_contiguous_ring_cap() const noexcept {
+        if (!contiguous() || !callbacks_.elastic_direct_borrow) {
+            return cfg_.w_ring;
+        }
+        const uint32_t used_prefix = static_cast<uint32_t>(pinned_.size() + recalled_.size());
+        const uint32_t total = total_physical_window();
+        return (used_prefix < total) ? std::max(cfg_.w_ring, total - used_prefix) : cfg_.w_ring;
+    }
+
     void rebuild_sequence(bool compute_last_logit) {
         // Two-stage LCP delta replay (#80, F-W28, F-W29):
         // 1. Attempt partial suffix truncation `kv_seq_rm(seq_id, lcp, -1)` to skip re-evaluating
@@ -1510,7 +1546,10 @@ private:
         try {
             needs_replay_ = true;
             const auto start = static_cast<uint32_t>(pinned_.size() + recalled_.size());
-            trim_retained_turn(start, start + static_cast<uint32_t>(turn_.tokens.size()));
+            trim_retained_turn(
+                start,
+                start + static_cast<uint32_t>(turn_.tokens.size()),
+                active_ring_tokens_.size());
             std::vector<uint32_t> live(pinned_);
             live.insert(live.end(), recalled_.begin(), recalled_.end());
             live.insert(live.end(), turn_.tokens.begin(), turn_.tokens.end());
@@ -1594,28 +1633,35 @@ private:
         end -= count;
     }
 
-    void retain_evicted_turn(uint32_t start, size_t drop) {
+    void retain_evicted_turn(uint32_t start, size_t drop, size_t next_ring_size) {
         uint32_t end = start + static_cast<uint32_t>(turn_.tokens.size() + active_ring_tokens_.size());
         if (turn_.prompt == 0) {
-            discard_range(start, drop, end);
+            discard_range(start, static_cast<uint32_t>(drop), end);
             return;
         }
         const size_t skip = std::min(drop, turn_.skip);
-        discard_range(start, skip, end);
+        discard_range(start, static_cast<uint32_t>(skip), end);
         turn_.skip -= skip;
         if (skip < drop) {
             ++telemetry_.retained_turn_zero_copy_hits;
         }
         turn_.evicted = turn_.evicted || skip < drop;
         auto& saved = turn_.tokens;
-        saved.insert(saved.end(), active_ring_tokens_.begin() + skip, active_ring_tokens_.begin() + drop);
-        trim_retained_turn(start, end);
+        saved.insert(
+            saved.end(),
+            active_ring_tokens_.begin() + static_cast<std::ptrdiff_t>(skip),
+            active_ring_tokens_.begin() + static_cast<std::ptrdiff_t>(drop));
+        trim_retained_turn(start, end, next_ring_size);
     }
 
-    void trim_retained_turn(uint32_t start, uint32_t end) {
+    void trim_retained_turn(uint32_t start, uint32_t end, size_t next_ring_size) {
         // No selected page is displaced. Unused Zone 1 slots can keep an
         // entire evicted page in place without any KV operation.
-        const size_t capacity = cfg_.w_pin + cfg_.w_swap - start;
+        const size_t capacity = callbacks_.elastic_direct_borrow
+            ? ((static_cast<size_t>(total_physical_window()) > static_cast<size_t>(start) + next_ring_size)
+                   ? (static_cast<size_t>(total_physical_window()) - static_cast<size_t>(start) - next_ring_size)
+                   : 0u)
+            : (static_cast<size_t>(cfg_.w_pin + cfg_.w_swap) - static_cast<size_t>(start));
         auto& saved = turn_.tokens;
         if (saved.size() <= capacity) {
             return;
@@ -1644,10 +1690,16 @@ private:
 
     void append_contiguous(const uint32_t* tokens, uint32_t count, bool compute_last_logit) {
         const auto start = static_cast<uint32_t>(pinned_.size() + recalled_.size());
-        if (active_ring_tokens_.size() == cfg_.w_ring) {
+        const uint32_t ring_cap = effective_contiguous_ring_cap();
+        if (active_ring_tokens_.size() >= ring_cap) {
             const uint32_t drop = cfg_.evict_batch_pages * cfg_.page_tokens;
-            retain_evicted_turn(start, drop);
+            const size_t next_ring = active_ring_tokens_.size() - drop + count;
+            retain_evicted_turn(start, drop, next_ring);
             active_ring_tokens_.erase(active_ring_tokens_.begin(), active_ring_tokens_.begin() + drop);
+        } else if (callbacks_.elastic_direct_borrow && !turn_.tokens.empty()) {
+            const uint32_t end_now =
+                start + static_cast<uint32_t>(turn_.tokens.size() + active_ring_tokens_.size());
+            trim_retained_turn(start, end_now, active_ring_tokens_.size() + count);
         }
         if (needs_replay_) {
             rebuild_sequence(false);

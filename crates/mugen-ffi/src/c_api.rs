@@ -1137,8 +1137,8 @@ pub unsafe extern "C" fn mugen_tap_pre_rope(
         }
 
         let batch_tokens = n_floats / per_tok;
-        let max_stage_ahead =
-            u64::from(eng.allocator.ring_used()) + u64::from(eng.config.w_ring).saturating_mul(2);
+        let max_stage_ahead = u64::from(eng.allocator.ring_used())
+            + u64::from(eng.allocator.effective_ring_capacity()).saturating_mul(2);
         let Some(end_logical) = logical_pos.checked_add(batch_tokens as u64) else {
             return MugenStatus::ErrCapacity;
         };
@@ -1360,12 +1360,48 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
 
         let eng = unsafe { &mut *engine };
 
-        // Phase 1: Simulate allocator step & pre-quantize all evicted pages non-destructively
+        // Phase 1: Simulate allocator step & commit transactionally
         let mut next_allocator = eng.allocator.clone();
         let Ok(actions) = next_allocator.append_ring_tokens(n_new_tokens) else {
             return MugenStatus::ErrCapacity;
         };
+        let has_explicit_token_texts = !token_utf8_lens.is_null();
+        let (total_evicted, total_shifted) = match commit_ring_actions_transactional(
+            eng,
+            next_allocator,
+            actions,
+            toks,
+            &per_tok_bytes,
+            has_explicit_token_texts,
+        ) {
+            Ok(pair) => pair,
+            Err(st) => return st,
+        };
 
+        if !out_evicted_pages.is_null() {
+            unsafe {
+                ptr::write(out_evicted_pages, total_evicted);
+            }
+        }
+        if !out_shifted_tokens.is_null() {
+            unsafe {
+                ptr::write(out_shifted_tokens, total_shifted);
+            }
+        }
+        MugenStatus::Ok
+    })
+}
+
+fn commit_ring_actions_transactional(
+    eng: &mut MugenEngine,
+    next_allocator: ThreeZoneAllocator,
+    actions: Vec<Zone2StepAction>,
+    toks: &[u32],
+    per_tok_bytes: &[Vec<u8>],
+    has_explicit_token_texts: bool,
+) -> std::result::Result<(u32, u32), MugenStatus> {
+    let n_new_tokens = toks.len() as u32;
+    {
         let page_len = usize::from(eng.config.geometry.page_tokens);
         let per_tok = eng.config.geometry.elements_per_token_per_tensor();
         let quant = eng.config.geometry.quant_type;
@@ -1447,10 +1483,10 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
                                 }
                             }
                             let Ok(kq) = quantize_tensor(&page_k_pre, quant) else {
-                                return MugenStatus::ErrCorrupt;
+                                return Err(MugenStatus::ErrCorrupt);
                             };
                             let Ok(vq) = quantize_tensor(&page_v, quant) else {
-                                return MugenStatus::ErrCorrupt;
+                                return Err(MugenStatus::ErrCorrupt);
                             };
                             (kq, vq)
                         };
@@ -1474,7 +1510,6 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
 
         // Phase 2: Simulate FIFO pops/pushes & UTF-8 carryover, then persist ALL evicted pages
         // in ONE single batch-atomic SSD transaction (`D52-3`)!
-        let has_explicit_token_texts = !token_utf8_lens.is_null();
         let now_ts = SystemClock.now_unix_secs();
         let start_step_tick = eng.step_tick.saturating_add(1);
 
@@ -1486,7 +1521,7 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
         let mut built_actions = Vec::with_capacity(actions.len());
         let mut total_evicted = 0u32;
         let mut total_shifted = 0u32;
-        let (z2_start, _) = next_allocator.zone2_range();
+        let z2_start = next_allocator.active_zone2_start();
 
         struct StagedBatchPage {
             page_id: PageId,
@@ -1730,7 +1765,7 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
                     now_ts,
                 ) {
                     Ok(rep) => Some(rep),
-                    Err(ref e) => return map_core_error_to_status(e),
+                    Err(ref e) => return Err(map_core_error_to_status(e)),
                 }
             } else {
                 None
@@ -1849,18 +1884,8 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
             }
         }
 
-        if !out_evicted_pages.is_null() {
-            unsafe {
-                ptr::write(out_evicted_pages, total_evicted);
-            }
-        }
-        if !out_shifted_tokens.is_null() {
-            unsafe {
-                ptr::write(out_shifted_tokens, total_shifted);
-            }
-        }
-        MugenStatus::Ok
-    })
+        Ok((total_evicted, total_shifted))
+    }
 }
 
 /// Copies out the ordered sequence of `EvictShift` and `WriteSlots` actions emitted by the
@@ -1953,7 +1978,7 @@ pub unsafe extern "C" fn mugen_read_ring_kv(
             StagedTensorPayload::Fp32(fb) => v_buf.copy_from_slice(fb),
         }
 
-        let (z2_start, _) = eng.allocator.zone2_range();
+        let z2_start = eng.allocator.active_zone2_start();
         let phys_slot = z2_start + ring_offset;
         if eng
             .rope_table
@@ -2325,6 +2350,40 @@ unsafe fn prepare_zone1(
         };
 
         let synth_len = packed.synth_tokens.len() as u32;
+        if eng.allocator.elastic_direct_borrow() {
+            let mut dedup_raw = packed.raw_pages.clone();
+            dedup_raw.sort_unstable();
+            dedup_raw.dedup();
+            let raw_toks =
+                (dedup_raw.len() as u32).saturating_mul(u32::from(eng.config.geometry.page_tokens));
+            let needed_z1 = raw_toks.saturating_add(synth_len);
+            if needed_z1 > eng.config.w_swap {
+                return MugenStatus::ErrCapacity;
+            }
+            let max_ring_for_mount = eng
+                .allocator
+                .total_window()
+                .saturating_sub(eng.allocator.anchor_used())
+                .saturating_sub(needed_z1);
+            if eng.allocator.ring_used() > max_ring_for_mount {
+                let mut reclaim_alloc = eng.allocator.clone();
+                let Ok(reclaim_actions) =
+                    reclaim_alloc.reclaim_borrowed_ring_to_capacity(max_ring_for_mount)
+                else {
+                    return MugenStatus::ErrCapacity;
+                };
+                if let Err(st) = commit_ring_actions_transactional(
+                    eng,
+                    reclaim_alloc,
+                    reclaim_actions,
+                    &[],
+                    &[],
+                    false,
+                ) {
+                    return st;
+                }
+            }
+        }
         let Ok(mount_plan) =
             eng.allocator
                 .plan_zone1_mount(&packed.raw_pages, synth_len, eng.step_tick)
@@ -2353,9 +2412,14 @@ unsafe fn prepare_zone1(
             unsafe { ptr::write(applied, 1) };
         }
 
+        let z1_base = if eng.allocator.elastic_direct_borrow() {
+            eng.allocator.anchor_used()
+        } else {
+            eng.config.w_pin
+        };
         let (prefill_slot_start, n_prefill_tokens) = match mount_plan.synth_slot_range {
             Some((s, e)) => (s, e - s),
-            None => (eng.config.w_pin + mount_plan.zone1_used, 0),
+            None => (z1_base + mount_plan.zone1_used, 0),
         };
 
         unsafe {
@@ -2644,6 +2708,90 @@ pub unsafe extern "C" fn mugen_clear_query_key_probe(engine: *mut MugenEngine) -
         }
         let eng = unsafe { &mut *engine };
         eng.active_query_key_sketch = None;
+        MugenStatus::Ok
+    })
+}
+
+/// Enables (`enabled != 0`) or disables (`enabled == 0`) elastic direct-first Zone 2 borrowing
+/// of unused Zone 0 / Zone 1 slots (`#98`–`#100`). When disabling while borrowed slots are in use,
+/// excess ring tokens are reclaimed transactionally down to `w_ring`.
+///
+/// # Safety
+/// `engine` must be a valid non-null `MugenEngine` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn mugen_engine_set_elastic_direct(
+    engine: *mut MugenEngine,
+    enabled: u8,
+) -> MugenStatus {
+    guard_ffi(|| {
+        if engine.is_null() {
+            return MugenStatus::ErrNullPtr;
+        }
+        let eng = unsafe { &mut *engine };
+        let want = enabled != 0;
+        if !want && eng.allocator.ring_used() > eng.config.w_ring {
+            let mut reclaim_alloc = eng.allocator.clone();
+            let Ok(reclaim_actions) =
+                reclaim_alloc.reclaim_borrowed_ring_to_capacity(eng.config.w_ring)
+            else {
+                return MugenStatus::ErrCapacity;
+            };
+            reclaim_alloc.set_elastic_direct_borrow(false);
+            if let Err(st) = commit_ring_actions_transactional(
+                eng,
+                reclaim_alloc,
+                reclaim_actions,
+                &[],
+                &[],
+                false,
+            ) {
+                return st;
+            }
+            return MugenStatus::Ok;
+        }
+        eng.allocator.set_elastic_direct_borrow(want);
+        MugenStatus::Ok
+    })
+}
+
+/// Queries whether elastic direct-first slot borrowing is enabled (`1` or `0`).
+///
+/// # Safety
+/// `engine` and `out_enabled` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn mugen_engine_get_elastic_direct(
+    engine: *const MugenEngine,
+    out_enabled: *mut u8,
+) -> MugenStatus {
+    guard_ffi(|| {
+        if engine.is_null() || out_enabled.is_null() {
+            return MugenStatus::ErrNullPtr;
+        }
+        let eng = unsafe { &*engine };
+        unsafe {
+            ptr::write(out_enabled, u8::from(eng.allocator.elastic_direct_borrow()));
+        }
+        MugenStatus::Ok
+    })
+}
+
+/// Queries the current live Zone 2 `ring_used` token count from the engine allocator.
+///
+/// # Safety
+/// `engine` and `out_ring_used` must be valid non-null pointers.
+#[no_mangle]
+pub unsafe extern "C" fn mugen_engine_ring_used(
+    engine: *const MugenEngine,
+    out_ring_used: *mut u32,
+) -> MugenStatus {
+    guard_ffi(|| {
+        if engine.is_null() || out_ring_used.is_null() {
+            return MugenStatus::ErrNullPtr;
+        }
+        let eng = unsafe { &*engine };
+        unsafe {
+            ptr::write(out_ring_used, eng.allocator.ring_used());
+        }
         MugenStatus::Ok
     })
 }

@@ -300,6 +300,23 @@ mugen_status_t mugen_set_query_key_probe(
 
 mugen_status_t mugen_clear_query_key_probe(mugen_engine_t *engine);
 
+/* Enables (`enabled != 0`) or disables (`enabled == 0`, default) elastic direct-first
+ * borrowing of unused Zone 0 / Zone 1 physical slots by Zone 2 (#98-#100). */
+mugen_status_t mugen_engine_set_elastic_direct(
+    mugen_engine_t *engine,
+    uint8_t         enabled
+);
+
+mugen_status_t mugen_engine_get_elastic_direct(
+    const mugen_engine_t *engine,
+    uint8_t              *out_enabled
+);
+
+mugen_status_t mugen_engine_ring_used(
+    const mugen_engine_t *engine,
+    uint32_t             *out_ring_used
+);
+
 #ifdef __cplusplus
 }
 #endif
