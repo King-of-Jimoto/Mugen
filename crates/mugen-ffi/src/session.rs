@@ -38,6 +38,7 @@ pub struct EvictedPageInput<'a> {
     pub utf8_text: &'a str,
     pub quantized_full_page: Option<&'a [u8]>,
     pub importance_score: f32,
+    pub key_sketch: Option<[u64; 2]>,
 }
 
 /// Result for one committed page in `persist_evicted_batch`.
@@ -380,6 +381,7 @@ impl DiskSessionStore {
                 unix_ts: entry.unix_ts,
                 tokens: rec.tokens.clone(),
                 utf8_text: rec.utf8_text.clone(),
+                key_sketch: manifest.get_key_sketch(entry.page_id),
             });
         }
 
@@ -932,6 +934,7 @@ impl DiskSessionStore {
             utf8_text,
             quantized_full_page,
             importance_score,
+            key_sketch: None,
         }];
         let mut report = self.persist_evicted_batch(&single, None, step_tick, unix_ts)?;
         let out = report.pages.pop().expect("single batch element");
@@ -1090,6 +1093,9 @@ impl DiskSessionStore {
                     }
                 };
 
+                if let Some(sk) = item.key_sketch {
+                    staged_manifest.set_key_sketch(item.page_id, sk);
+                }
                 next_pid = next_pid.max(item.page_id.saturating_add(1));
                 next_lpos = next_lpos.max(
                     item.logical_pos_start
@@ -1992,6 +1998,7 @@ mod tests {
                     utf8_text: "page-zero",
                     quantized_full_page: Some(&q0),
                     importance_score: 1.0,
+                    key_sketch: None,
                 },
                 EvictedPageInput {
                     page_id: 1,
@@ -2000,6 +2007,7 @@ mod tests {
                     utf8_text: "page-one",
                     quantized_full_page: Some(&q1),
                     importance_score: 1.0,
+                    key_sketch: None,
                 },
                 EvictedPageInput {
                     page_id: 2,
@@ -2008,6 +2016,7 @@ mod tests {
                     utf8_text: "page-two",
                     quantized_full_page: Some(&q2),
                     importance_score: 1.0,
+                    key_sketch: None,
                 },
             ];
             let res = store

@@ -23,12 +23,20 @@ pub const PAGE_ENTRY_LEN: usize = 64;
 pub const SIG_FLAG_ROPE_INTERLEAVED: u8 = 0x01;
 const SIG_KNOWN_FLAGS_MASK: u8 = SIG_FLAG_ROPE_INTERLEAVED;
 
-const DIR_MAGIC: [u8; 4] = *b"MIDX";
-const DIR_MAGIC_WITH_QUOTA: [u8; 4] = *b"MIDQ";
-const QUOTA_FOOTER_LEN: usize = 8;
+pub const DIR_MAGIC: [u8; 4] = *b"MIDX";
+pub const DIR_MAGIC_WITH_QUOTA: [u8; 4] = *b"MIDQ";
+pub const DIR_MAGIC_WITH_SKETCHES: [u8; 4] = *b"MIDS";
+pub const DIR_MAGIC_WITH_QUOTA_AND_SKETCHES: [u8; 4] = *b"MID2";
+pub const QUOTA_FOOTER_LEN: usize = 8;
+pub const SKETCH_TRAILER_MAGIC: [u8; 8] = *b"MGKSKCH1";
+pub const SKETCH_TRAILER_HEADER_LEN: usize = 16;
+pub const SKETCH_RECORD_LEN: usize = 24;
 pub const MAX_PAGE_ENTRIES: usize = 4_000_000;
-const MAX_MANIFEST_BYTES: usize =
-    SIGNATURE_LEN + DIR_HEADER_LEN + MAX_PAGE_ENTRIES * PAGE_ENTRY_LEN + QUOTA_FOOTER_LEN;
+const MAX_MANIFEST_BYTES: usize = SIGNATURE_LEN
+    + DIR_HEADER_LEN
+    + MAX_PAGE_ENTRIES * (PAGE_ENTRY_LEN + SKETCH_RECORD_LEN)
+    + QUOTA_FOOTER_LEN
+    + SKETCH_TRAILER_HEADER_LEN;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -436,6 +444,7 @@ pub struct ManifestIndex {
     entries: HashMap<PageId, PageEntry>,
     max_entries_cap: usize,
     persisted_max_warm_bytes: Option<u64>,
+    key_sketches: HashMap<PageId, [u64; 2]>,
 }
 
 impl ManifestIndex {
@@ -446,6 +455,7 @@ impl ManifestIndex {
             entries: HashMap::new(),
             max_entries_cap: MAX_PAGE_ENTRIES,
             persisted_max_warm_bytes: None,
+            key_sketches: HashMap::new(),
         }
     }
 
@@ -456,6 +466,7 @@ impl ManifestIndex {
             entries: HashMap::new(),
             max_entries_cap: max_entries_cap.min(MAX_PAGE_ENTRIES),
             persisted_max_warm_bytes: None,
+            key_sketches: HashMap::new(),
         }
     }
 
@@ -520,6 +531,39 @@ impl ManifestIndex {
         list
     }
 
+    /// Sets or updates a 128-bit Pre-RoPE Key SimHash sketch for `page_id` (`#73`).
+    /// Passing `[0, 0]` removes any existing sketch. Only sketches whose `page_id`
+    /// is present in `self.entries` are retained/persisted.
+    pub fn set_key_sketch(&mut self, page_id: PageId, sketch: [u64; 2]) {
+        if sketch == [0, 0] {
+            self.key_sketches.remove(&page_id);
+        } else if self.entries.contains_key(&page_id) {
+            self.key_sketches.insert(page_id, sketch);
+        }
+    }
+
+    pub fn remove_key_sketch(&mut self, page_id: PageId) {
+        self.key_sketches.remove(&page_id);
+    }
+
+    #[must_use]
+    pub fn get_key_sketch(&self, page_id: PageId) -> Option<[u64; 2]> {
+        self.key_sketches.get(&page_id).copied()
+    }
+
+    #[must_use]
+    pub fn key_sketches(&self) -> &HashMap<PageId, [u64; 2]> {
+        &self.key_sketches
+    }
+
+    #[must_use]
+    pub fn key_sketch_count(&self) -> usize {
+        self.key_sketches
+            .iter()
+            .filter(|(&pid, &sk)| sk != [0, 0] && self.entries.contains_key(&pid))
+            .count()
+    }
+
     /// Checked serializer enforcing `MAX_PAGE_ENTRIES` so any written manifest
     /// is guaranteed to be decodable by `from_bytes` / `read_from_path`.
     pub fn try_to_bytes(&self) -> Result<Vec<u8>> {
@@ -538,16 +582,44 @@ impl ManifestIndex {
             .len()
             .checked_mul(PAGE_ENTRY_LEN)
             .ok_or_else(|| MugenError::OutOfCapacity("manifest table size overflow".into()))?;
-        let extra_len = if self.persisted_max_warm_bytes.is_some() {
-            QUOTA_FOOTER_LEN
+
+        let mut sorted_sketches: Vec<(PageId, [u64; 2])> = self
+            .key_sketches
+            .iter()
+            .filter_map(|(&pid, &sk)| {
+                if sk != [0, 0] && self.entries.contains_key(&pid) {
+                    Some((pid, sk))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        sorted_sketches.sort_unstable_by_key(|&(pid, _)| pid);
+
+        let has_quota = self.persisted_max_warm_bytes.is_some();
+        let has_sketches = !sorted_sketches.is_empty();
+        let extra_len = if has_quota { QUOTA_FOOTER_LEN } else { 0 };
+        let sketch_trailer_len = if has_sketches {
+            sorted_sketches
+                .len()
+                .checked_mul(SKETCH_RECORD_LEN)
+                .and_then(|n| n.checked_add(SKETCH_TRAILER_HEADER_LEN))
+                .ok_or_else(|| MugenError::OutOfCapacity("sketch trailer size overflow".into()))?
         } else {
             0
         };
+
         let total_len = SIGNATURE_LEN
             .checked_add(DIR_HEADER_LEN)
             .and_then(|v| v.checked_add(table_len))
             .and_then(|v| v.checked_add(extra_len))
+            .and_then(|v| v.checked_add(sketch_trailer_len))
             .ok_or_else(|| MugenError::OutOfCapacity("manifest total size overflow".into()))?;
+        if total_len > MAX_MANIFEST_BYTES {
+            return Err(MugenError::OutOfCapacity(
+                "manifest total size exceeds MAX_MANIFEST_BYTES".into(),
+            ));
+        }
 
         let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(&self.sig.encode());
@@ -560,13 +632,26 @@ impl ManifestIndex {
         if let Some(quota) = self.persisted_max_warm_bytes {
             out.extend_from_slice(&quota.to_le_bytes());
         }
+        if has_sketches {
+            let sketch_count_u32 = u32::try_from(sorted_sketches.len())
+                .map_err(|_| MugenError::OutOfCapacity("sketch count exceeds u32".into()))?;
+            out.extend_from_slice(&SKETCH_TRAILER_MAGIC);
+            out.extend_from_slice(&sketch_count_u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            for (pid, [s0, s1]) in sorted_sketches {
+                out.extend_from_slice(&pid.to_le_bytes());
+                out.extend_from_slice(&s0.to_le_bytes());
+                out.extend_from_slice(&s1.to_le_bytes());
+            }
+        }
         let table_crc = crc32c(&out[table_start..]);
 
         let mut dir_hdr = [0u8; DIR_HEADER_LEN];
-        let dir_magic = if self.persisted_max_warm_bytes.is_some() {
-            &DIR_MAGIC_WITH_QUOTA
-        } else {
-            &DIR_MAGIC
+        let dir_magic = match (has_quota, has_sketches) {
+            (false, false) => &DIR_MAGIC,
+            (true, false) => &DIR_MAGIC_WITH_QUOTA,
+            (false, true) => &DIR_MAGIC_WITH_SKETCHES,
+            (true, true) => &DIR_MAGIC_WITH_QUOTA_AND_SKETCHES,
         };
         dir_hdr[0..4].copy_from_slice(dir_magic);
         dir_hdr[4..8].copy_from_slice(&entry_count.to_le_bytes());
@@ -601,10 +686,14 @@ impl ManifestIndex {
 
         let sig = MugenModelSignature::decode(&bytes[0..SIGNATURE_LEN])?;
         let dir_hdr = &bytes[SIGNATURE_LEN..min_len];
-        let has_quota_footer = if dir_hdr[0..4] == DIR_MAGIC {
-            false
+        let (has_quota_footer, has_sketches) = if dir_hdr[0..4] == DIR_MAGIC {
+            (false, false)
         } else if dir_hdr[0..4] == DIR_MAGIC_WITH_QUOTA {
-            true
+            (true, false)
+        } else if dir_hdr[0..4] == DIR_MAGIC_WITH_SKETCHES {
+            (false, true)
+        } else if dir_hdr[0..4] == DIR_MAGIC_WITH_QUOTA_AND_SKETCHES {
+            (true, true)
         } else {
             return Err(MugenError::CorruptHeader(
                 "invalid directory magic in manifest.mgidx".to_string(),
@@ -640,9 +729,54 @@ impl ManifestIndex {
         let table_end = min_len.checked_add(expected_table_len).ok_or_else(|| {
             MugenError::CorruptHeader("manifest total byte length overflow".to_string())
         })?;
-        let expected_total_len = table_end.checked_add(extra_len).ok_or_else(|| {
+        let quota_end = table_end.checked_add(extra_len).ok_or_else(|| {
             MugenError::CorruptHeader("manifest total byte length overflow".to_string())
         })?;
+
+        let (expected_total_len, sketch_count) = if has_sketches {
+            let sketch_hdr_end = quota_end
+                .checked_add(SKETCH_TRAILER_HEADER_LEN)
+                .ok_or_else(|| {
+                    MugenError::CorruptHeader("sketch trailer header overflow".to_string())
+                })?;
+            if bytes.len() < sketch_hdr_end {
+                return Err(MugenError::CorruptRecord(
+                    "truncated sketch trailer header in manifest.mgidx".to_string(),
+                ));
+            }
+            let sh = &bytes[quota_end..sketch_hdr_end];
+            if sh[0..8] != SKETCH_TRAILER_MAGIC {
+                return Err(MugenError::CorruptHeader(
+                    "invalid MGKSKCH1 magic in manifest sketch trailer".to_string(),
+                ));
+            }
+            let count = u32::from_le_bytes([sh[8], sh[9], sh[10], sh[11]]) as usize;
+            let reserved = u32::from_le_bytes([sh[12], sh[13], sh[14], sh[15]]);
+            if reserved != 0 {
+                return Err(MugenError::CorruptHeader(
+                    "non-zero reserved field in manifest sketch trailer".to_string(),
+                ));
+            }
+            if count > entry_count {
+                return Err(MugenError::CorruptHeader(format!(
+                    "manifest sketch count ({count}) exceeds entry count ({entry_count})"
+                )));
+            }
+            let rec_bytes = count.checked_mul(SKETCH_RECORD_LEN).ok_or_else(|| {
+                MugenError::CorruptHeader("sketch record size overflow".to_string())
+            })?;
+            let total = sketch_hdr_end.checked_add(rec_bytes).ok_or_else(|| {
+                MugenError::CorruptHeader("sketch trailer total overflow".to_string())
+            })?;
+            if total > MAX_MANIFEST_BYTES {
+                return Err(MugenError::CorruptHeader(
+                    "manifest sketch trailer exceeds MAX_MANIFEST_BYTES".to_string(),
+                ));
+            }
+            (total, count)
+        } else {
+            (quota_end, 0)
+        };
 
         if bytes.len() != expected_total_len {
             return Err(MugenError::CorruptRecord(format!(
@@ -675,7 +809,7 @@ impl ManifestIndex {
         }
 
         let persisted_max_warm_bytes = if has_quota_footer {
-            let qb = &bytes[table_end..expected_total_len];
+            let qb = &bytes[table_end..quota_end];
             Some(u64::from_le_bytes([
                 qb[0], qb[1], qb[2], qb[3], qb[4], qb[5], qb[6], qb[7],
             ]))
@@ -683,11 +817,45 @@ impl ManifestIndex {
             None
         };
 
+        let mut key_sketches = HashMap::with_capacity(sketch_count);
+        if has_sketches {
+            let rec_start = quota_end + SKETCH_TRAILER_HEADER_LEN;
+            let mut prev_pid: Option<PageId> = None;
+            for i in 0..sketch_count {
+                let off = rec_start + i * SKETCH_RECORD_LEN;
+                let r = &bytes[off..off + SKETCH_RECORD_LEN];
+                let pid = u64::from_le_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]);
+                let s0 = u64::from_le_bytes([r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]]);
+                let s1 =
+                    u64::from_le_bytes([r[16], r[17], r[18], r[19], r[20], r[21], r[22], r[23]]);
+                if let Some(prev) = prev_pid {
+                    if pid <= prev {
+                        return Err(MugenError::CorruptRecord(
+                            "manifest sketch records not strictly sorted by page_id".to_string(),
+                        ));
+                    }
+                }
+                prev_pid = Some(pid);
+                if !entries.contains_key(&pid) {
+                    return Err(MugenError::CorruptRecord(format!(
+                        "orphan key sketch for unknown page_id {pid}"
+                    )));
+                }
+                if [s0, s1] == [0, 0] {
+                    return Err(MugenError::CorruptRecord(
+                        "zero sentinel key sketch record in manifest.mgidx".to_string(),
+                    ));
+                }
+                key_sketches.insert(pid, [s0, s1]);
+            }
+        }
+
         Ok(Self {
             sig,
             entries,
             max_entries_cap: MAX_PAGE_ENTRIES,
             persisted_max_warm_bytes,
+            key_sketches,
         })
     }
 
@@ -984,5 +1152,83 @@ mod tests {
             assert!(ManifestIndex::read_from_path(&sym_p).is_err());
             let _ = fs::remove_dir_all(&tmp_dir);
         }
+    }
+
+    #[test]
+    fn fw15_fw16_key_sketch_manifest_trailer_backward_compat_and_spoof_guards() {
+        let mut idx = ManifestIndex::new(sample_sig());
+        for pid in [1u64, 2u64] {
+            idx.upsert(PageEntry {
+                page_id: pid,
+                logical_pos_start: pid * 64,
+                kvpage_offset: 0,
+                kvpage_len: 0,
+                tok_offset: pid * 32,
+                tok_count: 64,
+                tier: TierState::ColdTok,
+                unix_ts: 1_700_000_000,
+                minhash64: pid,
+                payload_crc32c: 0,
+            });
+        }
+        let v1_bytes = idx.to_bytes();
+        assert_eq!(&v1_bytes[SIGNATURE_LEN..SIGNATURE_LEN + 4], &DIR_MAGIC);
+        assert_eq!(
+            ManifestIndex::from_bytes(&v1_bytes)
+                .unwrap()
+                .key_sketch_count(),
+            0
+        );
+
+        idx.set_key_sketch(1, [0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF]);
+        idx.set_key_sketch(2, [0x1111_2222_3333_4444, 0x5555_6666_7777_8888]);
+        let mids_bytes = idx.to_bytes();
+        assert_eq!(
+            &mids_bytes[SIGNATURE_LEN..SIGNATURE_LEN + 4],
+            &DIR_MAGIC_WITH_SKETCHES
+        );
+        let dec_mids = ManifestIndex::from_bytes(&mids_bytes).unwrap();
+        assert_eq!(dec_mids.key_sketch_count(), 2);
+        assert_eq!(
+            dec_mids.get_key_sketch(1),
+            Some([0xDEAD_BEEF_CAFE_BABE, 0x0123_4567_89AB_CDEF])
+        );
+
+        idx.set_persisted_max_warm_bytes(Some(64 << 20));
+        let mid2_bytes = idx.to_bytes();
+        assert_eq!(
+            &mid2_bytes[SIGNATURE_LEN..SIGNATURE_LEN + 4],
+            &DIR_MAGIC_WITH_QUOTA_AND_SKETCHES
+        );
+        let dec_mid2 = ManifestIndex::from_bytes(&mid2_bytes).unwrap();
+        assert_eq!(dec_mid2.persisted_max_warm_bytes(), Some(64 << 20));
+        assert_eq!(dec_mid2.key_sketch_count(), 2);
+
+        // Clearing sketches downgrades cleanly back to MIDQ / MIDX
+        idx.set_key_sketch(1, [0, 0]);
+        idx.remove_key_sketch(2);
+        idx.set_persisted_max_warm_bytes(None);
+        assert_eq!(idx.to_bytes(), v1_bytes);
+
+        // Spoofed u32::MAX sketch_count with recomputed CRCs fails closed with zero OOM
+        let table_start = SIGNATURE_LEN + DIR_HEADER_LEN;
+        let sh_start = table_start + 2 * PAGE_ENTRY_LEN;
+        let mut spoofed = mids_bytes.clone();
+        spoofed[sh_start + 8..sh_start + 12].copy_from_slice(&u32::MAX.to_le_bytes());
+        let tcrc = crc32c(&spoofed[table_start..]);
+        spoofed[SIGNATURE_LEN + 8..SIGNATURE_LEN + 12].copy_from_slice(&tcrc.to_le_bytes());
+        let dcrc = crc32c(&spoofed[SIGNATURE_LEN..SIGNATURE_LEN + 12]);
+        spoofed[SIGNATURE_LEN + 12..SIGNATURE_LEN + 16].copy_from_slice(&dcrc.to_le_bytes());
+        assert!(ManifestIndex::from_bytes(&spoofed).is_err());
+
+        // Orphan page_id = 999 fails closed
+        let rec0 = sh_start + SKETCH_TRAILER_HEADER_LEN;
+        let mut orphan = mids_bytes;
+        orphan[rec0..rec0 + 8].copy_from_slice(&999u64.to_le_bytes());
+        let tcrc = crc32c(&orphan[table_start..]);
+        orphan[SIGNATURE_LEN + 8..SIGNATURE_LEN + 12].copy_from_slice(&tcrc.to_le_bytes());
+        let dcrc = crc32c(&orphan[SIGNATURE_LEN..SIGNATURE_LEN + 12]);
+        orphan[SIGNATURE_LEN + 12..SIGNATURE_LEN + 16].copy_from_slice(&dcrc.to_le_bytes());
+        assert!(ManifestIndex::from_bytes(&orphan).is_err());
     }
 }

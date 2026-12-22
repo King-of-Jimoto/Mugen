@@ -30,6 +30,7 @@ pub struct RestoredSessionPage {
     pub unix_ts: i64,
     pub tokens: Vec<TokenId>,
     pub utf8_text: String,
+    pub key_sketch: Option<[u64; 2]>,
 }
 
 /// Un-evicted Zone 2 sliding-ring tokens (with exact per-token raw byte pieces and cross-page
