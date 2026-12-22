@@ -7,7 +7,7 @@
 //!    Windows `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK)` operate on `GENERIC_READ` / `O_RDONLY` handles,
 //!    preventing cross-user (`sudo mugen inspect` -> owner `mugen gc`) permission lockouts (`D43`).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 use std::thread;
@@ -181,6 +181,7 @@ fn open_or_create_lock_target(lock_path: &Path) -> Result<File, LockAcquireError
         Ok(file) => {
             #[cfg(unix)]
             {
+                use std::fs;
                 use std::os::unix::fs::PermissionsExt;
                 // Ensure empty sentinel remains readable across admin/service accounts regardless of umask (`D43`)
                 let _ = fs::set_permissions(lock_path, fs::Permissions::from_mode(0o666));
@@ -238,6 +239,7 @@ impl Drop for OsFileLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn os_file_lock_works_on_readonly_sentinel_and_blocks_contenders() {
