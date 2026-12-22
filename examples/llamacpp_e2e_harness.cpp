@@ -1018,6 +1018,68 @@ int main() {
                      "F-W29 recurrent backend rejecting partial kv_seq_rm falls back to full replay");
     }
 
+    // =========================================================================
+    // Phase 6 (Phase 12-1: F-W37 MugenSessionTelemetry JSON & Monotonic Counters):
+    // Verifies last_turn_ttft_ms, prefill_evaluated_tokens, lcp_saved_tokens,
+    // retained_turn_zero_copy_hits, think_repack_checks/applied/suppressed,
+    // evicted_pages_total, kv_seq_rm_calls, peak_rss_bytes, and JSON export!
+    // =========================================================================
+    {
+        mugen_config_c_t tel_cfg = cfg;
+        tel_cfg.w_pin = 32;
+        tel_cfg.w_swap = 64;
+        tel_cfg.w_ring = 64; // W = 160
+        SimulatedLlamaKvBackend tel_backend(256, tel_cfg.n_layer, per_tok_elems);
+        auto tel_cb = tel_backend.make_callbacks(false);
+        tel_cb.mode_b_layout = ModeBLayout::ContiguousReplay;
+        tel_cb.retain_turn_on_replay = true;
+        tel_cb.kv_seq_rm = [base_rm = tel_cb.kv_seq_rm](int32_t seq, int32_t lo, int32_t hi) {
+            return base_rm(seq, lo, hi == -1 ? 256 : hi);
+        };
+        auto tel_ctrl =
+            mugen::llamacpp::MugenLlamaController::create_volatile(tel_cfg, std::move(tel_cb));
+        tel_ctrl.initialize_zone0_prefix(sink_toks, sys_toks, false);
+
+        std::vector<uint32_t> hist(160);
+        for (uint32_t i = 0; i < 160; ++i) {
+            hist[i] = 44000u + i;
+        }
+        (void)tel_ctrl.ingest_streaming_tokens(hist.data(), hist.size(), "", false);
+        (void)tel_ctrl.prepare_turn_and_decode_prompt({44001u, 44002u, 44003u, 44004u});
+        (void)tel_ctrl.step_generated_token(81000u, "<think>", true, true);
+        for (uint32_t i = 1; i <= 80; ++i) {
+            (void)tel_ctrl.step_generated_token(81000u + i, " ", true, false);
+        }
+
+        const auto snap = tel_ctrl.telemetry();
+        require_true(snap.last_turn_ttft_ms >= 0.0, "F-W37 non-negative last_turn_ttft_ms");
+        require_true(snap.prefill_evaluated_tokens > 0, "F-W37 prefill_evaluated_tokens > 0");
+        require_true(snap.lcp_saved_tokens >= 12, "F-W37 lcp_saved_tokens >= Zone 0 prefix");
+        require_true(snap.evicted_pages_total >= 3, "F-W37 evicted_pages_total counted");
+        require_true(snap.retained_turn_zero_copy_hits >= 1, "F-W37 retained_turn_zero_copy_hits >= 1");
+        require_true(snap.think_repack_checks >= 1 &&
+                     (snap.think_repack_applied + snap.think_repack_suppressed == snap.think_repack_checks),
+                     "F-W37 think repack checks partitioned into applied + suppressed");
+        require_true(snap.kv_seq_rm_calls >= 1, "F-W37 kv_seq_rm_calls counted");
+#if defined(__unix__) || defined(__APPLE__)
+        require_true(snap.peak_rss_bytes > 0, "F-W37 peak_rss_bytes > 0 on POSIX");
+#endif
+        const std::string tel_json = snap.to_json();
+        require_true(
+            tel_json.find("\"last_turn_ttft_ms\":") != std::string::npos &&
+            tel_json.find("\"lcp_saved_tokens\":") != std::string::npos &&
+            tel_json.find("\"think_repack_suppressed\":") != std::string::npos &&
+            tel_json.find("\"retained_turn_zero_copy_hits\":") != std::string::npos &&
+            tel_json.find("\"peak_rss_bytes\":") != std::string::npos,
+            "F-W37 telemetry JSON schema contains all required keys");
+
+        tel_ctrl.reset_telemetry();
+        const auto cleared = tel_ctrl.telemetry();
+        require_true(cleared.prefill_evaluated_tokens == 0 && cleared.lcp_saved_tokens == 0 &&
+                     cleared.evicted_pages_total == 0 && cleared.think_repack_checks == 0,
+                     "F-W37 reset_telemetry resets session counters cleanly");
+    }
+
     std::error_code ec;
     fs::remove_all(base_tmp, ec);
     std::printf(

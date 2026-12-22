@@ -7,10 +7,16 @@
 #include "mugen.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/resource.h>
+#endif
 #include <deque>
 #include <functional>
 #include <limits>
@@ -566,6 +572,69 @@ struct StepTokenOutcome {
     uint32_t shifted_tokens = 0;
 };
 
+inline uint64_t sample_process_peak_rss_bytes() noexcept {
+#if defined(__unix__) || defined(__APPLE__)
+    struct rusage ru{};
+    if (::getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0) {
+#if defined(__APPLE__)
+        return static_cast<uint64_t>(ru.ru_maxrss);
+#else
+        return static_cast<uint64_t>(ru.ru_maxrss) * 1024ULL;
+#endif
+    }
+#endif
+    return 0ULL;
+}
+
+/// Structured session telemetry snapshot (`#88`, `F-W37`) exported by `MugenLlamaController::telemetry()`.
+struct MugenSessionTelemetry {
+    double last_turn_ttft_ms = 0.0;
+    uint64_t prefill_evaluated_tokens = 0;
+    uint64_t lcp_saved_tokens = 0;
+    uint64_t zone1_reused_pages = 0;
+    uint64_t zone1_dma_pages = 0;
+    uint64_t retained_turn_zero_copy_hits = 0;
+    uint64_t think_repack_checks = 0;
+    uint64_t think_repack_applied = 0;
+    uint64_t think_repack_suppressed = 0;
+    uint64_t evicted_pages_total = 0;
+    uint64_t kv_seq_rm_calls = 0;
+    uint64_t peak_rss_bytes = 0;
+
+    std::string to_json() const {
+        char buf[640];
+        const double safe_ttft = std::isfinite(last_turn_ttft_ms) ? last_turn_ttft_ms : 0.0;
+        std::snprintf(
+            buf,
+            sizeof(buf),
+            "{\"last_turn_ttft_ms\":%.4f,"
+            "\"prefill_evaluated_tokens\":%llu,"
+            "\"lcp_saved_tokens\":%llu,"
+            "\"zone1_reused_pages\":%llu,"
+            "\"zone1_dma_pages\":%llu,"
+            "\"retained_turn_zero_copy_hits\":%llu,"
+            "\"think_repack_checks\":%llu,"
+            "\"think_repack_applied\":%llu,"
+            "\"think_repack_suppressed\":%llu,"
+            "\"evicted_pages_total\":%llu,"
+            "\"kv_seq_rm_calls\":%llu,"
+            "\"peak_rss_bytes\":%llu}",
+            safe_ttft,
+            static_cast<unsigned long long>(prefill_evaluated_tokens),
+            static_cast<unsigned long long>(lcp_saved_tokens),
+            static_cast<unsigned long long>(zone1_reused_pages),
+            static_cast<unsigned long long>(zone1_dma_pages),
+            static_cast<unsigned long long>(retained_turn_zero_copy_hits),
+            static_cast<unsigned long long>(think_repack_checks),
+            static_cast<unsigned long long>(think_repack_applied),
+            static_cast<unsigned long long>(think_repack_suppressed),
+            static_cast<unsigned long long>(evicted_pages_total),
+            static_cast<unsigned long long>(kv_seq_rm_calls),
+            static_cast<unsigned long long>(peak_rss_bytes));
+        return std::string(buf);
+    }
+};
+
 class MugenLlamaController {
 public:
     static MugenLlamaController create_volatile(
@@ -619,7 +688,8 @@ public:
           turn_(std::move(other.turn_)),
           needs_replay_(other.needs_replay_),
           live_contiguous_mirror_(std::move(other.live_contiguous_mirror_)),
-          lcp_saved_tokens_(other.lcp_saved_tokens_) {
+          lcp_saved_tokens_(other.lcp_saved_tokens_),
+          telemetry_(other.telemetry_) {
         other.engine_ = nullptr;
     }
 
@@ -640,6 +710,7 @@ public:
             needs_replay_ = other.needs_replay_;
             live_contiguous_mirror_ = std::move(other.live_contiguous_mirror_);
             lcp_saved_tokens_ = other.lcp_saved_tokens_;
+            telemetry_ = other.telemetry_;
             other.engine_ = nullptr;
         }
         return *this;
@@ -665,6 +736,18 @@ public:
     }
 
     uint64_t lcp_saved_tokens() const noexcept { return lcp_saved_tokens_; }
+
+    MugenSessionTelemetry telemetry() const noexcept {
+        MugenSessionTelemetry snap = telemetry_;
+        snap.lcp_saved_tokens = lcp_saved_tokens_;
+        snap.peak_rss_bytes = std::max(snap.peak_rss_bytes, sample_process_peak_rss_bytes());
+        return snap;
+    }
+
+    void reset_telemetry() noexcept {
+        telemetry_ = MugenSessionTelemetry{};
+        lcp_saved_tokens_ = 0;
+    }
 
     void flush_session() {
         ensure_open();
@@ -734,7 +817,7 @@ public:
             rebuild_sequence(compute_last_logit);
             return;
         }
-        (void)callbacks_.kv_seq_rm(callbacks_.seq_id, 0, static_cast<int32_t>(cfg_.w_pin));
+        (void)invoke_kv_seq_rm(0, static_cast<int32_t>(cfg_.w_pin));
         decode_contiguous_range(combined.data(), static_cast<uint32_t>(combined.size()), 0, compute_last_logit);
     }
 
@@ -803,6 +886,8 @@ public:
 
 private:
     mugen_turn_plan_t apply_zone1(const mugen_turn_plan_t& plan) {
+        telemetry_.zone1_reused_pages += plan.n_reused_pages;
+        telemetry_.zone1_dma_pages += plan.n_dma_pages;
 
         uint32_t n_mounts = 0;
         check_status(
@@ -865,8 +950,7 @@ private:
             uint32_t cursor = z1_start;
             for (const auto& kv_int : kept_intervals) {
                 if (kv_int.first > cursor) {
-                    if (!callbacks_.kv_seq_rm(
-                            callbacks_.seq_id,
+                    if (!invoke_kv_seq_rm(
                             static_cast<int32_t>(cursor),
                             static_cast<int32_t>(kv_int.first))) {
                         throw std::runtime_error("backend kv_seq_rm failed while clearing Zone 1 gap");
@@ -875,8 +959,7 @@ private:
                 cursor = std::max(cursor, kv_int.second);
             }
             if (cursor < z1_end) {
-                if (!callbacks_.kv_seq_rm(
-                        callbacks_.seq_id,
+                if (!invoke_kv_seq_rm(
                         static_cast<int32_t>(cursor),
                         static_cast<int32_t>(z1_end))) {
                     throw std::runtime_error("backend kv_seq_rm failed while clearing Zone 1 tail");
@@ -1040,6 +1123,7 @@ public:
                         engine_, tokens + cursor, chunk_lens_ptr, chunk_len, chunk_text_ptr, chunk_bytes, &ev, &sh));
                 sum_evicted += ev;
                 sum_shifted += sh;
+                telemetry_.evicted_pages_total += ev;
             };
 
             if (contiguous()) {
@@ -1091,8 +1175,7 @@ public:
                         const uint32_t clear_end = (act.remaining_len > 0)
                             ? (act.remaining_src_start + act.remaining_len)
                             : (act.slot_start + act.shift_left_tokens);
-                        if (!callbacks_.kv_seq_rm(
-                                callbacks_.seq_id,
+                        if (!invoke_kv_seq_rm(
                                 static_cast<int32_t>(act.slot_start),
                                 static_cast<int32_t>(clear_end))) {
                             throw std::runtime_error("backend kv_seq_rm failed during Mode A Zone 2 shift");
@@ -1126,8 +1209,7 @@ public:
                     } else if (callbacks_.kv_seq_shift_unit_gain) {
                         // Unit-gain shift backend: rotates `K` with effective amplitude `1.0` while keeping
                         // every layer's cached `V` tensor untouched (`D53-R4-1`, `D53-R5-1`)!
-                        if (!callbacks_.kv_seq_rm(
-                                callbacks_.seq_id,
+                        if (!invoke_kv_seq_rm(
                                 static_cast<int32_t>(act.slot_start),
                                 static_cast<int32_t>(act.slot_start + act.shift_left_tokens))) {
                             throw std::runtime_error("backend kv_seq_rm failed during unit-gain Zone 2 shift");
@@ -1152,8 +1234,7 @@ public:
                         const uint32_t clear_end = (act.remaining_len > 0)
                             ? (act.remaining_src_start + act.remaining_len)
                             : (act.slot_start + act.shift_left_tokens);
-                        if (!callbacks_.kv_seq_rm(
-                                callbacks_.seq_id,
+                        if (!invoke_kv_seq_rm(
                                 static_cast<int32_t>(act.slot_start),
                                 static_cast<int32_t>(clear_end))) {
                             throw std::runtime_error("backend kv_seq_rm failed during explicit YaRN redecode fallback");
@@ -1176,8 +1257,7 @@ public:
                                 shift_is_final_op);
                         }
                     } else {
-                        if (!callbacks_.kv_seq_rm(
-                                callbacks_.seq_id,
+                        if (!invoke_kv_seq_rm(
                                 static_cast<int32_t>(act.slot_start),
                                 static_cast<int32_t>(act.slot_start + act.shift_left_tokens))) {
                             throw std::runtime_error("backend kv_seq_rm failed during Zone 2 eviction");
@@ -1269,6 +1349,7 @@ public:
             turn_.prompt = prompt_tokens.size();
             turn_.skip = active_ring_tokens_.size();
         }
+        const auto ttft_t0 = std::chrono::steady_clock::now();
         const mugen_turn_plan_t plan =
             repack_zone1(prompt_tokens.data(), static_cast<uint32_t>(prompt_tokens.size()));
         (void)ingest_streaming_tokens_with_pieces(
@@ -1278,6 +1359,11 @@ public:
             prompt_concatenated_pieces.empty() ? nullptr : prompt_concatenated_pieces.data(),
             prompt_concatenated_pieces.size(),
             true);
+        const auto ttft_t1 = std::chrono::steady_clock::now();
+        telemetry_.last_turn_ttft_ms =
+            std::chrono::duration<double, std::milli>(ttft_t1 - ttft_t0).count();
+        telemetry_.peak_rss_bytes =
+            std::max(telemetry_.peak_rss_bytes, sample_process_peak_rss_bytes());
         // Keep one copy of the question plus a rolling tail of generated tokens.
         turn_.query = prompt_tokens;
         recent_query_tail_.clear();
@@ -1319,9 +1405,13 @@ public:
                                                      1, &plan, &applied);
             query.resize(prompt_size);
             check_status("mugen_prepare_zone1", status);
+            ++telemetry_.think_repack_checks;
             if (applied) {
+                ++telemetry_.think_repack_applied;
                 apply_zone1(plan);
                 out.repacked_zone1 = true;
+            } else {
+                ++telemetry_.think_repack_suppressed;
             }
             out.repack_reason = reason;
         }
@@ -1439,8 +1529,7 @@ private:
             if (lcp > 0 && lcp <= live_contiguous_mirror_.size()) {
                 bool partial_ok = true;
                 if (lcp < live_contiguous_mirror_.size()) {
-                    partial_ok = callbacks_.kv_seq_rm(
-                        callbacks_.seq_id,
+                    partial_ok = invoke_kv_seq_rm(
                         static_cast<int32_t>(lcp),
                         -1);
                 }
@@ -1459,7 +1548,7 @@ private:
             }
 
             if (!replayed_delta) {
-                if (!callbacks_.kv_seq_rm(callbacks_.seq_id, 0, -1)) {
+                if (!invoke_kv_seq_rm(0, -1)) {
                     throw std::runtime_error("backend failed to reset sequence");
                 }
                 if (!live.empty()) {
@@ -1488,7 +1577,7 @@ private:
         if (callbacks_.mode_b_layout == ModeBLayout::ContiguousReplay) {
             needs_replay_ = true;
         } else if (!needs_replay_) {
-            if (!callbacks_.kv_seq_rm(callbacks_.seq_id, first, first + count)) {
+            if (!invoke_kv_seq_rm(first, first + count)) {
                 throw std::runtime_error("backend failed to evict contiguous ring");
             }
             if (first + count < end) {
@@ -1514,6 +1603,9 @@ private:
         const size_t skip = std::min(drop, turn_.skip);
         discard_range(start, skip, end);
         turn_.skip -= skip;
+        if (skip < drop) {
+            ++telemetry_.retained_turn_zero_copy_hits;
+        }
         turn_.evicted = turn_.evicted || skip < drop;
         auto& saved = turn_.tokens;
         saved.insert(saved.end(), active_ring_tokens_.begin() + skip, active_ring_tokens_.begin() + drop);
@@ -1573,6 +1665,11 @@ private:
         recent_query_tail_.push_back(tok);
     }
 
+    bool invoke_kv_seq_rm(int32_t p0, int32_t p1) {
+        ++telemetry_.kv_seq_rm_calls;
+        return callbacks_.kv_seq_rm(callbacks_.seq_id, p0, p1);
+    }
+
     void decode_contiguous_range(
         const uint32_t* tokens,
         uint32_t n_tokens,
@@ -1581,6 +1678,7 @@ private:
         if (n_tokens == 0) {
             return;
         }
+        telemetry_.prefill_evaluated_tokens += n_tokens;
         const uint32_t batch_cap = std::max<uint32_t>(1u, callbacks_.max_decode_batch);
         uint32_t done = 0;
         std::vector<int32_t> pos_buf;
@@ -1619,6 +1717,7 @@ private:
     bool needs_replay_ = false;
     std::vector<uint32_t> live_contiguous_mirror_{};
     uint64_t lcp_saved_tokens_ = 0;
+    MugenSessionTelemetry telemetry_{};
 };
 
 }  // namespace llamacpp

@@ -1191,6 +1191,32 @@ impl DiskSessionStore {
         })
     }
 
+    /// Reads quantized Pre-RoPE `K` bytes for `layer_idx` without mutating LRU tier state.
+    pub fn peek_warm_layer_k(&mut self, page_id: PageId, layer_idx: u16) -> Result<Vec<u8>> {
+        if layer_idx >= self.geometry.n_layer {
+            return Err(MugenError::InvalidConfig(format!(
+                "layer_idx ({layer_idx}) >= n_layer ({})",
+                self.geometry.n_layer
+            )));
+        }
+        let Some(entry) = self.manifest.get(page_id).cloned() else {
+            return Err(MugenError::PageNotFound(page_id));
+        };
+        if entry.tier != TierState::WarmKv || entry.kvpage_len as usize != self.quantized_page_bytes
+        {
+            return Err(MugenError::CorruptRecord("not a valid WarmKv page".into()));
+        }
+        let full_page = self.page_file.read_slot(
+            entry.kvpage_offset,
+            entry.kvpage_len as usize,
+            entry.payload_crc32c,
+        )?;
+        let l = usize::from(layer_idx);
+        let k_start = l * (self.layer_tensor_q_bytes * 2);
+        let k_end = k_start + self.layer_tensor_q_bytes;
+        Ok(full_page[k_start..k_end].to_vec())
+    }
+
     pub fn read_warm_layer_kv(
         &mut self,
         page_id: PageId,
@@ -1298,11 +1324,7 @@ pub fn migrate_legacy_quota_journal_locked(_lock: &OsFileLock, session_dir: &Pat
             session_dir.display()
         )));
     }
-    if meta.len()
-        > (mugen_core::manifest::MAX_PAGE_ENTRIES as u64)
-            * (mugen_core::manifest::PAGE_ENTRY_LEN as u64)
-            + 512
-    {
+    if meta.len() > (mugen_core::manifest::MAX_MANIFEST_BYTES as u64) + 4096 {
         return Err(MugenError::CorruptHeader(format!(
             "oversized {} ({} bytes) in {}",
             LEGACY_QUOTA_JOURNAL_FILENAME,

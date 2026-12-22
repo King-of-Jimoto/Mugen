@@ -440,9 +440,7 @@ fn recover_pending_gc_locked(
     if jmeta.file_type().is_symlink() || !jmeta.is_file() {
         return Err("refusing to follow non-regular or symlinked .mugen_gc_journal".to_string());
     }
-    let max_gc_journal_bytes = (mugen_core::manifest::MAX_PAGE_ENTRIES as u64)
-        * (mugen_core::manifest::PAGE_ENTRY_LEN as u64)
-        + 4096;
+    let max_gc_journal_bytes = (mugen_core::manifest::MAX_MANIFEST_BYTES as u64) + 4096;
     if jmeta.len() > max_gc_journal_bytes {
         return Err(format!(
             "oversized .mugen_gc_journal ({} bytes > max {})",

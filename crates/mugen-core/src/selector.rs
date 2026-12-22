@@ -195,17 +195,6 @@ fn insert_bloom(bloom: &mut WideBloom, shingle_hash: u64) {
 }
 
 #[inline]
-fn bloom_contains(bloom: &WideBloom, shingle_hash: u64) -> bool {
-    for seed in [BLOOM_SEED_A, BLOOM_SEED_B] {
-        let hash = splitmix64(shingle_hash ^ seed) as usize;
-        if (bloom[(hash >> 6) % bloom.len()] & (1u64 << (hash & 63))) == 0 {
-            return false;
-        }
-    }
-    true
-}
-
-#[inline]
 fn bloom64_bits(shingle_hash: u64) -> u64 {
     let mut bits = 0u64;
     for seed in [BLOOM_SEED_A, BLOOM_SEED_B] {
@@ -217,12 +206,12 @@ fn bloom64_bits(shingle_hash: u64) -> u64 {
 
 #[inline]
 fn update_minhash_weighted(sketches: &mut [u64; MINHASH_SKETCHES], shingle_hash: u64, weight: f32) {
-    let w = f64::from(weight.max(0.05));
+    let inv_w = 1.0_f32 / weight.max(0.05);
     for (slot, &seed) in sketches.iter_mut().zip(MINHASH_SEEDS.iter()) {
         let permuted = splitmix64(shingle_hash ^ seed);
-        let u = ((permuted >> 11) as f64 + 0.5) / ((1u64 << 53) as f64);
-        let exp_score = -u.ln() / w;
-        let quantized = (exp_score * 1e12).min(u64::MAX as f64) as u64;
+        let u = ((permuted >> 40) as f32 + 0.5) * (1.0_f32 / ((1u32 << 24) as f32));
+        let exp_score = -u.ln() * inv_w;
+        let quantized = (f64::from(exp_score) * 1e12).min(u64::MAX as f64) as u64;
         if quantized < *slot {
             *slot = quantized;
         }
@@ -384,19 +373,27 @@ fn zero_df_table() -> Box<[u16; DF_BUCKETS]> {
 }
 
 #[derive(Clone, Debug)]
+struct PageAux {
+    df_buckets: Box<[u16]>,
+    features: Box<[(u64, f32)]>,
+    numeric_hashes: Box<[u64]>,
+    tokens: Box<[TokenId]>,
+    cold_tokens: Option<Box<[TokenId]>>,
+}
+
+#[derive(Clone, Debug)]
 pub struct BuiltinMinHashSelector {
     config: SelectorConfig,
     descriptors: Vec<PageDescriptor>,
-    wide_filters: HashMap<PageId, WideBloom>,
+    wides: Vec<WideBloom>,
+    key_sketches: Vec<[u64; 2]>,
+    has_any_key_sketch: bool,
+    aux: Vec<PageAux>,
     page_ids: Vec<PageId>,
     index: HashMap<PageId, usize>,
-    cold_tokens: HashMap<PageId, Vec<TokenId>>,
+    orphan_cold_tokens: HashMap<PageId, Vec<TokenId>>,
+    orphan_key_sketches: HashMap<PageId, [u64; 2]>,
     df_counts: Box<[u16; DF_BUCKETS]>,
-    page_df_buckets: HashMap<PageId, Box<[u16]>>,
-    page_features: HashMap<PageId, Box<[(u64, f32)]>>,
-    page_numeric_hashes: HashMap<PageId, Box<[u64]>>,
-    micro_anchors: HashMap<PageId, Box<[TokenId]>>,
-    key_sketches: HashMap<PageId, [u64; 2]>,
 }
 
 impl Default for BuiltinMinHashSelector {
@@ -416,16 +413,15 @@ impl BuiltinMinHashSelector {
         Self {
             config,
             descriptors: Vec::new(),
-            wide_filters: HashMap::new(),
+            wides: Vec::new(),
+            key_sketches: Vec::new(),
+            has_any_key_sketch: false,
+            aux: Vec::new(),
             page_ids: Vec::new(),
             index: HashMap::new(),
-            cold_tokens: HashMap::new(),
+            orphan_cold_tokens: HashMap::new(),
+            orphan_key_sketches: HashMap::new(),
             df_counts: zero_df_table(),
-            page_df_buckets: HashMap::new(),
-            page_features: HashMap::new(),
-            page_numeric_hashes: HashMap::new(),
-            micro_anchors: HashMap::new(),
-            key_sketches: HashMap::new(),
         }
     }
 
@@ -440,20 +436,39 @@ impl BuiltinMinHashSelector {
     }
 
     pub fn attach_cold_tokens(&mut self, page_id: PageId, tokens: Vec<TokenId>) {
-        self.cold_tokens.insert(page_id, tokens);
+        if let Some(&idx) = self.index.get(&page_id) {
+            self.aux[idx].cold_tokens = Some(tokens.into_boxed_slice());
+        } else {
+            self.orphan_cold_tokens.insert(page_id, tokens);
+        }
     }
 
     pub fn attach_key_sketch(&mut self, page_id: PageId, sketch: [u64; 2]) {
-        if sketch == [0, 0] {
-            self.key_sketches.remove(&page_id);
+        if sketch != [0, 0] {
+            self.has_any_key_sketch = true;
+        }
+        if let Some(&idx) = self.index.get(&page_id) {
+            self.key_sketches[idx] = sketch;
+            self.orphan_key_sketches.remove(&page_id);
+        } else if sketch == [0, 0] {
+            self.orphan_key_sketches.remove(&page_id);
         } else {
-            self.key_sketches.insert(page_id, sketch);
+            self.orphan_key_sketches.insert(page_id, sketch);
         }
     }
 
     #[must_use]
     pub fn get_key_sketch(&self, page_id: PageId) -> Option<[u64; 2]> {
-        self.key_sketches.get(&page_id).copied()
+        if let Some(&idx) = self.index.get(&page_id) {
+            let sk = self.key_sketches[idx];
+            if sk == [0, 0] {
+                None
+            } else {
+                Some(sk)
+            }
+        } else {
+            self.orphan_key_sketches.get(&page_id).copied()
+        }
     }
 
     #[inline]
@@ -461,9 +476,14 @@ impl BuiltinMinHashSelector {
         if n_docs < 4 {
             return 1.0;
         }
-        let df = f64::from(self.df_counts[bucket & (DF_BUCKETS - 1)]).min(n_docs as f64);
-        let idf = (1.0 + ((n_docs as f64 - df).max(0.0) + 0.5) / (df + 0.5)).ln() as f32;
-        idf.max(0.05).powf(self.config.idf_gamma)
+        let df = (self.df_counts[bucket & (DF_BUCKETS - 1)] as f32).min(n_docs as f32);
+        let idf = (1.0_f32 + ((n_docs as f32 - df).max(0.0) + 0.5) / (df + 0.5)).ln();
+        let clamped = idf.max(0.05);
+        if (self.config.idf_gamma - 1.0).abs() <= 1e-6 {
+            clamped
+        } else {
+            clamped.powf(self.config.idf_gamma)
+        }
     }
 
     #[inline]
@@ -488,27 +508,58 @@ impl BuiltinMinHashSelector {
 
     #[must_use]
     pub fn extract_micro_anchor(&self, page_id: PageId, max_tokens: usize) -> Option<Vec<TokenId>> {
-        if max_tokens == 0 {
+        let cap = max_tokens.min(self.config.micro_anchor_tokens.max(max_tokens));
+        if max_tokens == 0 || self.config.micro_anchor_tokens == 0 {
             return None;
         }
-        self.micro_anchors
-            .get(&page_id)
-            .map(|toks| toks.iter().copied().take(max_tokens).collect())
+        let &idx = self.index.get(&page_id)?;
+        let tokens = &self.aux[idx].tokens;
+        if tokens.is_empty() {
+            return None;
+        }
+        let anchor_cap = max_tokens.min(self.config.micro_anchor_tokens);
+        let n_docs = self.descriptors.len();
+        let mut unique_toks: Vec<(TokenId, usize, f32)> = Vec::with_capacity(tokens.len());
+        for (pos, &tok) in tokens.iter().enumerate() {
+            if self.config.stop_tokens.contains(&tok) {
+                continue;
+            }
+            if !unique_toks.iter().any(|&(t, _, _)| t == tok) {
+                let h = hash_token(tok);
+                let w = self.idf_weight_of_bucket_with_n(bucket_of_hash(h), n_docs);
+                unique_toks.push((tok, pos, w));
+            }
+        }
+        if unique_toks.is_empty() {
+            return None;
+        }
+        let _ = cap;
+        let first = unique_toks[0];
+        let mut rest = unique_toks[1..].to_vec();
+        rest.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+        let mut chosen = Vec::with_capacity(anchor_cap.min(unique_toks.len()));
+        chosen.push((first.0, first.1));
+        for item in rest.into_iter().take(anchor_cap.saturating_sub(1)) {
+            chosen.push((item.0, item.1));
+        }
+        chosen.sort_unstable_by_key(|&(_, pos)| pos);
+        Some(chosen.into_iter().map(|(t, _)| t).collect())
     }
 
     #[inline]
-    fn compute_page_minhash(
+    fn compute_page_minhash_by_idx(
         &self,
-        page_id: PageId,
+        idx: usize,
         fallback: &[u64; MINHASH_SKETCHES],
     ) -> [u64; MINHASH_SKETCHES] {
         let n_docs = self.descriptors.len();
         if n_docs < 4 {
             return *fallback;
         }
-        let Some(feats) = self.page_features.get(&page_id) else {
+        let feats = &self.aux[idx].features;
+        if feats.is_empty() {
             return *fallback;
-        };
+        }
         let mut sketches = [u64::MAX; MINHASH_SKETCHES];
         for &(h, mult) in &**feats {
             let w = self.idf_weight_of_bucket_with_n(bucket_of_hash(h), n_docs) * mult;
@@ -520,7 +571,7 @@ impl BuiltinMinHashSelector {
     #[inline]
     fn score_lexical_descriptor(
         &self,
-        page_id: PageId,
+        idx: usize,
         desc: &PageDescriptor,
         bloom_overlap: f32,
         query_minhash: &[u64; MINHASH_SKETCHES],
@@ -535,7 +586,7 @@ impl BuiltinMinHashSelector {
 
         let mut mh_matches = 0u32;
         if bloom_overlap > 0.0 {
-            let page_mh = self.compute_page_minhash(page_id, &desc.minhash);
+            let page_mh = self.compute_page_minhash_by_idx(idx, &desc.minhash);
             for (a, b) in page_mh.iter().zip(query_minhash.iter()) {
                 if *a != u64::MAX && a == b {
                     mh_matches += 1;
@@ -598,20 +649,12 @@ impl BuiltinMinHashSelector {
         }
 
         let n_docs = self.descriptors.len();
-        let mut dedup: HashMap<u64, (f32, bool)> = HashMap::with_capacity(raw_feats.len());
         let mut query_numeric = Vec::new();
+        let mut raw_weighted: Vec<(u64, f32)> = Vec::with_capacity(raw_feats.len());
         for f in raw_feats {
             let w = self.query_idf_weight_of_bucket_with_n(bucket_of_hash(f.hash), n_docs)
                 * f.weight_mult;
-            dedup
-                .entry(f.hash)
-                .and_modify(|e| {
-                    if w > e.0 {
-                        e.0 = w;
-                    }
-                    e.1 |= f.is_numeric;
-                })
-                .or_insert((w, f.is_numeric));
+            raw_weighted.push((f.hash, w));
             if f.is_numeric {
                 query_numeric.push(f.hash);
             }
@@ -619,12 +662,12 @@ impl BuiltinMinHashSelector {
         query_numeric.sort_unstable();
         query_numeric.dedup();
 
-        let mut query_features: Vec<(u64, f32)> =
-            dedup.into_iter().map(|(h, (w, _))| (h, w)).collect();
-        query_features.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        raw_weighted.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+        raw_weighted.dedup_by_key(|x| x.0);
+        raw_weighted.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let salient_cap = self.config.salient_query_cap.max(4);
-        let denom: f32 = query_features
+        let denom: f32 = raw_weighted
             .iter()
             .take(salient_cap)
             .map(|&(_, w)| w)
@@ -634,71 +677,122 @@ impl BuiltinMinHashSelector {
             return Vec::new();
         }
 
+        #[derive(Clone, Copy)]
+        struct QueryProbe {
+            hash: u64,
+            weight: f32,
+            w0: u8,
+            m0: u64,
+            w1: u8,
+            m1: u64,
+        }
+
         let mut query_minhash = [u64::MAX; MINHASH_SKETCHES];
-        let mut query_bloom64 = 0u64;
-        for &(h, w) in &query_features {
+        let eval_cap = (salient_cap * 2).max(24);
+        let mut query_wide: WideBloom = [0u64; 32];
+        let mut query_probes: Vec<QueryProbe> =
+            Vec::with_capacity(raw_weighted.len().min(eval_cap));
+        for (idx_f, (h, w)) in raw_weighted.into_iter().enumerate() {
             update_minhash_weighted(&mut query_minhash, h, w);
-            query_bloom64 |= bloom64_bits(h);
+            if idx_f < eval_cap {
+                let ha = splitmix64(h ^ BLOOM_SEED_A) as usize;
+                let hb = splitmix64(h ^ BLOOM_SEED_B) as usize;
+                let w0 = ((ha >> 6) & 31) as u8;
+                let m0 = 1u64 << (ha & 63);
+                let w1 = ((hb >> 6) & 31) as u8;
+                let m1 = 1u64 << (hb & 63);
+                query_wide[w0 as usize] |= m0;
+                query_wide[w1 as usize] |= m1;
+                query_probes.push(QueryProbe {
+                    hash: h,
+                    weight: w,
+                    w0,
+                    m0,
+                    w1,
+                    m1,
+                });
+            }
         }
 
         let alpha = self.config.key_sketch_weight.clamp(0.0, 0.8);
-        let mut scored: Vec<(usize, f32)> = Vec::with_capacity(self.descriptors.len());
+        let inv_denom = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+        let min_matched_w = self.config.min_bloom_overlap * denom;
+        let mut rem_max_w = Vec::with_capacity(query_probes.len());
+        {
+            let mut running_rem = query_probes.iter().map(|qp| qp.weight).sum::<f32>();
+            for qp in &query_probes {
+                rem_max_w.push(running_rem);
+                running_rem = (running_rem - qp.weight).max(0.0);
+            }
+        }
+        let mut scored: Vec<(usize, f32)> = Vec::new();
 
+        let effective_qk = if self.has_any_key_sketch {
+            active_qk
+        } else {
+            None
+        };
         for (idx, desc) in self.descriptors.iter().enumerate() {
-            let page_id = self.page_ids[idx];
-            let overlap = if query_features.is_empty() || denom <= 0.0 {
-                0.0
-            } else if let Some(filter) = self.wide_filters.get(&page_id) {
-                let exact_feats = self.page_features.get(&page_id);
-                let mut matched_w = 0.0_f32;
-                for &(h, w) in &query_features {
-                    if bloom_contains(filter, h)
-                        && exact_feats.map_or(true, |ef| {
-                            ef.binary_search_by_key(&h, |&(fh, _)| fh).is_ok()
-                        })
-                    {
-                        matched_w += w;
-                    }
+            let key_sim = effective_qk.and_then(|qk| {
+                let pk = self.key_sketches[idx];
+                if pk == [0, 0] {
+                    return None;
                 }
-                (matched_w / denom).min(1.0)
-            } else if query_bloom64 == 0 {
+                let d_full = (qk[0] ^ pk[0]).count_ones() + (qk[1] ^ pk[1]).count_ones();
+                let s_full = (std::f32::consts::PI * (d_full as f32) / 128.0)
+                    .cos()
+                    .max(0.0);
+                let s_hi = if qk[0] != 0 && pk[0] != 0 {
+                    (std::f32::consts::PI * ((qk[0] ^ pk[0]).count_ones() as f32) / 64.0)
+                        .cos()
+                        .max(0.0)
+                } else {
+                    0.0
+                };
+                let s_lo = if qk[1] != 0 && pk[1] != 0 {
+                    (std::f32::consts::PI * ((qk[1] ^ pk[1]).count_ones() as f32) / 64.0)
+                        .cos()
+                        .max(0.0)
+                } else {
+                    0.0
+                };
+                Some((0.35 * s_full + 0.65 * s_hi.max(s_lo)).clamp(0.0, 1.0))
+            });
+            let bypass_bloom = key_sim.is_some_and(|ks| ks > KEY_SIM_BYPASS_THRESHOLD);
+
+            let overlap = if query_probes.is_empty() || denom <= 0.0 {
                 0.0
             } else {
-                (desc.bloom64 & query_bloom64).count_ones() as f32
-                    / query_bloom64.count_ones() as f32
+                let wide = &self.wides[idx];
+                let mut any_word = 0u64;
+                for w_i in 0..32 {
+                    any_word |= wide[w_i] & query_wide[w_i];
+                }
+                if any_word == 0 {
+                    0.0
+                } else {
+                    let mut matched_w = 0.0_f32;
+                    let mut feats_ref: Option<&[(u64, f32)]> = None;
+                    for (p_idx, qp) in query_probes.iter().enumerate() {
+                        if !bypass_bloom && matched_w + rem_max_w[p_idx] < min_matched_w {
+                            break;
+                        }
+                        if (wide[qp.w0 as usize] & qp.m0) != 0
+                            && (wide[qp.w1 as usize] & qp.m1) != 0
+                            && feats_ref
+                                .get_or_insert_with(|| &self.aux[idx].features)
+                                .binary_search_by_key(&qp.hash, |&(fh, _)| fh)
+                                .is_ok()
+                        {
+                            matched_w += qp.weight;
+                        }
+                    }
+                    (matched_w * inv_denom).min(1.0)
+                }
             };
 
-            let key_sim = active_qk.and_then(|qk| {
-                self.key_sketches
-                    .get(&page_id)
-                    .copied()
-                    .filter(|&pk| pk != [0, 0])
-                    .map(|pk| {
-                        let d_full = (qk[0] ^ pk[0]).count_ones() + (qk[1] ^ pk[1]).count_ones();
-                        let s_full = (std::f32::consts::PI * (d_full as f32) / 128.0)
-                            .cos()
-                            .max(0.0);
-                        let s_hi = if qk[0] != 0 && pk[0] != 0 {
-                            (std::f32::consts::PI * ((qk[0] ^ pk[0]).count_ones() as f32) / 64.0)
-                                .cos()
-                                .max(0.0)
-                        } else {
-                            0.0
-                        };
-                        let s_lo = if qk[1] != 0 && pk[1] != 0 {
-                            (std::f32::consts::PI * ((qk[1] ^ pk[1]).count_ones() as f32) / 64.0)
-                                .cos()
-                                .max(0.0)
-                        } else {
-                            0.0
-                        };
-                        (0.35 * s_full + 0.65 * s_hi.max(s_lo)).clamp(0.0, 1.0)
-                    })
-            });
-
-            let bypass_bloom = key_sim.is_some_and(|ks| ks > KEY_SIM_BYPASS_THRESHOLD);
             let Some(lex_score) = self.score_lexical_descriptor(
-                page_id,
+                idx,
                 desc,
                 overlap,
                 &query_minhash,
@@ -709,13 +803,13 @@ impl BuiltinMinHashSelector {
             };
 
             let numeric_bonus = if !query_numeric.is_empty() {
-                self.page_numeric_hashes.get(&page_id).map_or(0.0, |pnums| {
-                    if query_numeric.iter().any(|h| pnums.binary_search(h).is_ok()) {
-                        EXACT_NUMERIC_BONUS
-                    } else {
-                        0.0
-                    }
-                })
+                let pnums = &self.aux[idx].numeric_hashes;
+                if !pnums.is_empty() && query_numeric.iter().any(|h| pnums.binary_search(h).is_ok())
+                {
+                    EXACT_NUMERIC_BONUS
+                } else {
+                    0.0
+                }
             } else {
                 0.0
             };
@@ -746,15 +840,21 @@ impl BuiltinMinHashSelector {
 
     pub fn page_candidate(&self, id: PageId, score: f32) -> Option<MountCandidate> {
         let idx = *self.index.get(&id)?;
-        Some(self.to_candidate(id, self.descriptors[idx].tier, score))
+        Some(self.to_candidate(idx, id, self.descriptors[idx].tier, score))
     }
 
     #[inline]
-    fn to_candidate(&self, page_id: PageId, tier: TierState, score: f32) -> MountCandidate {
+    fn to_candidate(
+        &self,
+        idx: usize,
+        page_id: PageId,
+        tier: TierState,
+        score: f32,
+    ) -> MountCandidate {
         if self.config.emit_synth_for_cold && tier == TierState::ColdTok {
-            if let Some(tokens) = self.cold_tokens.get(&page_id) {
+            if let Some(ref tokens) = self.aux[idx].cold_tokens {
                 return MountCandidate::SynthSpan {
-                    tokens: tokens.clone(),
+                    tokens: tokens.to_vec(),
                     score,
                 };
             }
@@ -771,10 +871,11 @@ impl BuiltinMinHashSelector {
         tier: TierState,
         unix_ts: i64,
     ) {
-        if let Some(old_buckets) = self.page_df_buckets.remove(&page_id) {
-            for &b in &*old_buckets {
-                let idx = b as usize;
-                self.df_counts[idx] = self.df_counts[idx].saturating_sub(1);
+        let existing_idx = self.index.get(&page_id).copied();
+        if let Some(idx) = existing_idx {
+            for &b in &*self.aux[idx].df_buckets {
+                let b_idx = b as usize;
+                self.df_counts[b_idx] = self.df_counts[b_idx].saturating_sub(1);
             }
         }
 
@@ -785,43 +886,40 @@ impl BuiltinMinHashSelector {
             self.config.collapse_adjacent_duplicates,
         );
 
-        let mut unique_buckets = Vec::with_capacity(feats.len());
-        let mut unique_feats: HashMap<u64, f32> = HashMap::with_capacity(feats.len());
+        let mut compact_feats: Vec<(u64, f32)> = Vec::with_capacity(feats.len());
         let mut numeric_hashes = Vec::new();
-        let mut wide = [0u64; 32];
-        let mut bloom64 = 0u64;
-        let mut minhash = [u64::MAX; MINHASH_SKETCHES];
-
         for f in &feats {
-            unique_buckets.push(bucket_of_hash(f.hash) as u16);
-            unique_feats
-                .entry(f.hash)
-                .and_modify(|m| {
-                    if f.weight_mult > *m {
-                        *m = f.weight_mult;
-                    }
-                })
-                .or_insert(f.weight_mult);
+            compact_feats.push((f.hash, f.weight_mult));
             if f.is_numeric {
                 numeric_hashes.push(f.hash);
             }
-            insert_bloom(&mut wide, f.hash);
-            bloom64 |= bloom64_bits(f.hash);
-            update_minhash_weighted(&mut minhash, f.hash, f.weight_mult);
+        }
+        compact_feats.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+        compact_feats.dedup_by_key(|x| x.0);
+        numeric_hashes.sort_unstable();
+        numeric_hashes.dedup();
+
+        let mut unique_buckets = Vec::with_capacity(compact_feats.len());
+        let mut wide = [0u64; 32];
+        let mut bloom64 = 0u64;
+        let mut minhash = [u64::MAX; MINHASH_SKETCHES];
+        let need_fallback_mh = self.descriptors.len() < 4;
+
+        for &(h, mult) in &compact_feats {
+            unique_buckets.push(bucket_of_hash(h) as u16);
+            insert_bloom(&mut wide, h);
+            bloom64 |= bloom64_bits(h);
+            if need_fallback_mh {
+                update_minhash_weighted(&mut minhash, h, mult);
+            }
         }
 
         unique_buckets.sort_unstable();
         unique_buckets.dedup();
-        numeric_hashes.sort_unstable();
-        numeric_hashes.dedup();
-
         for &b in &unique_buckets {
-            let idx = b as usize;
-            self.df_counts[idx] = self.df_counts[idx].saturating_add(1);
+            let b_idx = b as usize;
+            self.df_counts[b_idx] = self.df_counts[b_idx].saturating_add(1);
         }
-
-        let mut compact_feats: Vec<(u64, f32)> = unique_feats.into_iter().collect();
-        compact_feats.sort_unstable_by_key(|&(h, _)| h);
 
         let desc = PageDescriptor {
             minhash,
@@ -831,69 +929,51 @@ impl BuiltinMinHashSelector {
             tier,
         };
 
-        if let Some(&idx) = self.index.get(&page_id) {
+        let cold_toks = if tier == TierState::ColdTok {
+            Some(
+                self.orphan_cold_tokens
+                    .remove(&page_id)
+                    .map_or_else(|| tokens.to_vec().into_boxed_slice(), Vec::into_boxed_slice),
+            )
+        } else {
+            self.orphan_cold_tokens.remove(&page_id);
+            None
+        };
+
+        let preserved_sketch = existing_idx
+            .map(|i| self.key_sketches[i])
+            .filter(|&sk| sk != [0, 0])
+            .or_else(|| self.orphan_key_sketches.remove(&page_id))
+            .unwrap_or([0, 0]);
+        if preserved_sketch != [0, 0] {
+            self.has_any_key_sketch = true;
+        }
+
+        let new_aux = PageAux {
+            df_buckets: unique_buckets.into_boxed_slice(),
+            features: compact_feats.into_boxed_slice(),
+            numeric_hashes: if numeric_hashes.is_empty() {
+                Box::default()
+            } else {
+                numeric_hashes.into_boxed_slice()
+            },
+            tokens: tokens.to_vec().into_boxed_slice(),
+            cold_tokens: cold_toks,
+        };
+
+        if let Some(idx) = existing_idx {
             self.descriptors[idx] = desc;
+            self.wides[idx] = wide;
+            self.key_sketches[idx] = preserved_sketch;
+            self.aux[idx] = new_aux;
         } else {
             let idx = self.descriptors.len();
             self.descriptors.push(desc);
+            self.wides.push(wide);
+            self.key_sketches.push(preserved_sketch);
+            self.aux.push(new_aux);
             self.page_ids.push(page_id);
             self.index.insert(page_id, idx);
-        }
-
-        self.wide_filters.insert(page_id, wide);
-        self.page_df_buckets
-            .insert(page_id, unique_buckets.into_boxed_slice());
-        self.page_features
-            .insert(page_id, compact_feats.into_boxed_slice());
-
-        if numeric_hashes.is_empty() {
-            self.page_numeric_hashes.remove(&page_id);
-        } else {
-            self.page_numeric_hashes
-                .insert(page_id, numeric_hashes.into_boxed_slice());
-        }
-
-        // Deterministic micro-anchor preserving first boundary token + highest-IDF tokens in chronological order.
-        let anchor_cap = self.config.micro_anchor_tokens;
-        if anchor_cap > 0 && !tokens.is_empty() {
-            let n_docs = self.descriptors.len();
-            let mut seen = HashSet::new();
-            let mut unique_toks: Vec<(TokenId, usize, f32)> = Vec::new();
-            for (pos, &tok) in tokens.iter().enumerate() {
-                if self.config.stop_tokens.contains(&tok) {
-                    continue;
-                }
-                if seen.insert(tok) {
-                    let h = hash_token(tok);
-                    let w = self.idf_weight_of_bucket_with_n(bucket_of_hash(h), n_docs);
-                    unique_toks.push((tok, pos, w));
-                }
-            }
-            if !unique_toks.is_empty() {
-                let first = unique_toks[0];
-                let mut rest = unique_toks[1..].to_vec();
-                rest.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
-                let mut chosen = Vec::with_capacity(anchor_cap.min(unique_toks.len()));
-                chosen.push((first.0, first.1));
-                for item in rest.into_iter().take(anchor_cap.saturating_sub(1)) {
-                    chosen.push((item.0, item.1));
-                }
-                chosen.sort_unstable_by_key(|&(_, pos)| pos);
-                self.micro_anchors.insert(
-                    page_id,
-                    chosen
-                        .into_iter()
-                        .map(|(t, _)| t)
-                        .collect::<Vec<_>>()
-                        .into_boxed_slice(),
-                );
-            }
-        }
-
-        if tier == TierState::ColdTok {
-            self.cold_tokens.insert(page_id, tokens.to_vec());
-        } else {
-            self.cold_tokens.remove(&page_id);
         }
     }
 }

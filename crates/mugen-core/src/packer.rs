@@ -434,23 +434,34 @@ pub fn pack_hybrid_budget_with_micro_anchors(
         }
     }
 
-    chosen_micro.sort_unstable_by_key(|(pid, _, _)| *pid);
-    for (_, _, toks) in chosen_micro {
-        synth_tokens.extend_from_slice(toks);
-    }
-
-    if remaining >= page_cost && !remaining_raw.is_empty() {
-        let extra_pages = (remaining / page_cost) as usize;
-        let backfilled =
-            select_top_pages_with_supersession(&remaining_raw, extra_pages, supersession_tie_eps);
-        for (pid, s) in backfilled {
-            if remaining >= page_cost {
+    if !remaining_raw.is_empty() {
+        let ordered_rem = select_top_pages_with_supersession(
+            &remaining_raw,
+            remaining_raw.len(),
+            supersession_tie_eps,
+        );
+        for (pid, s) in ordered_rem {
+            let micro_pos = chosen_micro.iter().position(|(mpid, _, _)| *mpid == pid);
+            let refund = micro_pos
+                .and_then(|pos| u32::try_from(chosen_micro[pos].2.len()).ok())
+                .unwrap_or(0);
+            if remaining.saturating_add(refund) >= page_cost {
+                if let Some(pos) = micro_pos {
+                    let removed = chosen_micro.swap_remove(pos);
+                    remaining = remaining.saturating_add(refund);
+                    total_score -= f64::from(removed.1);
+                }
                 raw_pages.push(pid);
                 remaining -= page_cost;
                 total_score += f64::from(s);
             }
         }
         remaining_raw.clear();
+    }
+
+    chosen_micro.sort_unstable_by_key(|(pid, _, _)| *pid);
+    for (_, _, toks) in chosen_micro {
+        synth_tokens.extend_from_slice(toks);
     }
 
     raw_pages.sort_unstable();
@@ -804,5 +815,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(three_slot.raw_pages, vec![10, 500, 900]);
+
+        // Falsification F-W18 Stage-3 backfill: 8 pages under 8-page budget with reserve=64
+        // MUST upgrade backfilled pages to full RawPages and purge their micro-anchors (0 self-dup)!
+        let eight_raw: Vec<MountCandidate> = (1..=8u64)
+            .map(|pid| MountCandidate::RawPage {
+                page_id: pid,
+                score: 1.0 - (pid as f32) * 0.01,
+            })
+            .collect();
+        let eight_micro: Vec<MicroAnchorCandidate<'_>> = anchor_bufs[..8]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| MicroAnchorCandidate {
+                page_id: (i as u64) + 1,
+                tokens: t.as_slice(),
+                score: 1.0 - ((i + 1) as f32) * 0.01,
+            })
+            .collect();
+        let upgraded_plan = pack_hybrid_budget_with_micro_anchors(
+            &eight_raw,
+            &eight_micro,
+            256,
+            32,
+            64,
+            DEFAULT_SUPERSESSION_TIE_EPS,
+        )
+        .unwrap();
+        assert_eq!(upgraded_plan.raw_pages.len(), 8);
+        assert!(upgraded_plan.synth_tokens.is_empty());
     }
 }

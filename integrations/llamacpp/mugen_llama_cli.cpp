@@ -41,6 +41,7 @@ struct CliOptions {
     std::string system_prompt = "You are a helpful, accurate assistant.";
     std::string ingest_file;
     std::string prompt;
+    std::string telemetry_json_path;
     uint32_t w_pin = 256;
     uint32_t w_swap = 5888;
     uint32_t w_ring = 2048;
@@ -165,6 +166,8 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             opt.ingest_file = need_val("--ingest-file");
         } else if (a == "--prompt" || a == "-p") {
             opt.prompt = need_val("--prompt");
+        } else if (a == "--telemetry-json") {
+            opt.telemetry_json_path = need_val("--telemetry-json");
         } else if (a == "--raw-output") {
             // Compatibility alias. All output is now streamed verbatim.
         } else if (a == "--max-tokens" || a == "-n") {
@@ -907,6 +910,18 @@ int main(int argc, char** argv) {
             }
             std::fputc('\n', stdout);
             controller.flush_session();
+        }
+
+        if (!opt.telemetry_json_path.empty()) {
+            std::ofstream tel_out(opt.telemetry_json_path, std::ios::binary | std::ios::trunc);
+            if (!tel_out) {
+                throw std::runtime_error("Failed to open --telemetry-json output file: " + opt.telemetry_json_path);
+            }
+            const std::string tel_json = controller.telemetry().to_json() + "\n";
+            tel_out.write(tel_json.data(), static_cast<std::streamsize>(tel_json.size()));
+            if (!tel_out.good()) {
+                throw std::runtime_error("Failed to write --telemetry-json output file: " + opt.telemetry_json_path);
+            }
         }
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "Error: %s\n", ex.what());
