@@ -59,6 +59,12 @@ pub struct MugenConfig {
     pub max_host_staging_bytes: u64,
     pub shift_policy: ShiftPolicy,
     pub fallback_policy: FallbackPolicy,
+    /// When `true` under `FallbackPolicy::AutoDemoteModeB`, defers the Mode A
+    /// `max_host_staging_bytes >= required_shadow_ring_bytes()` check until the first
+    /// `mugen_tap_pre_rope` call so 262k–524k+ Mode B direct-read windows start up
+    /// without requiring multi-GiB host staging RAM (`#101`, `F-D06`, `F-D07`).
+    /// Defaults to `false` to preserve `Devin D01` eager validation on `MugenConfig`.
+    pub defer_shadow_staging_check: bool,
     pub geometry: ModelGeometry,
 }
 
@@ -81,6 +87,7 @@ impl MugenConfig {
             max_host_staging_bytes: 1 << 30,
             shift_policy: ShiftPolicy::ShadowPreRopeRing,
             fallback_policy: FallbackPolicy::AutoDemoteModeB,
+            defer_shadow_staging_check: false,
             geometry: ModelGeometry {
                 n_layer: 32,
                 n_head_kv: 8,
@@ -199,6 +206,7 @@ impl MugenConfig {
             max_host_staging_bytes: 1 << 30,
             shift_policy: ShiftPolicy::ShadowPreRopeRing,
             fallback_policy: FallbackPolicy::AutoDemoteModeB,
+            defer_shadow_staging_check: false,
             geometry,
         };
         let req_shadow = cfg.required_shadow_ring_bytes()?;
@@ -292,15 +300,32 @@ impl MugenConfig {
             ));
         }
 
-        // Verify host RAM fits the ENTIRE w_ring shadow K_pre buffer (Devin D01).
+        // Always verify u64 shadow calculation does not overflow; enforce eager host-RAM staging
+        // check unless deferred under AutoDemoteModeB for Mode B large-window startup (#101, Devin D01).
         let required_shadow_bytes = self.required_shadow_ring_bytes()?;
-        if self.max_host_staging_bytes < required_shadow_bytes {
+        if (!self.defer_shadow_staging_check
+            || self.fallback_policy == FallbackPolicy::StrictFailClosed)
+            && self.max_host_staging_bytes < required_shadow_bytes
+        {
             return Err(MugenError::InvalidConfig(format!(
                 "max_host_staging_bytes ({}) is smaller than required w_ring shadow K_pre size ({required_shadow_bytes})",
                 self.max_host_staging_bytes
             )));
         }
 
+        Ok(())
+    }
+
+    /// Unconditionally verifies that `max_host_staging_bytes` can hold the full Mode A
+    /// `w_ring` Pre-RoPE shadow buffer (`#101`, `F-D07`).
+    pub fn validate_mode_a_shadow_staging(&self) -> Result<()> {
+        let required_shadow_bytes = self.required_shadow_ring_bytes()?;
+        if self.max_host_staging_bytes < required_shadow_bytes {
+            return Err(MugenError::OutOfCapacity(format!(
+                "Mode A shadow ring requires {required_shadow_bytes} bytes, exceeding max_host_staging_bytes ({})",
+                self.max_host_staging_bytes
+            )));
+        }
         Ok(())
     }
 }
@@ -349,6 +374,30 @@ mod tests {
         cfg.shift_policy = ShiftPolicy::InPlaceInverseRope;
         cfg.max_host_staging_bytes = 0;
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn f_d06_f_d07_deferred_mode_b_524k_startup_and_lazy_mode_a_guard() {
+        let mut cfg = MugenConfig::default_8b_8k();
+        cfg.w_ring = 524_288; // 9.0 GiB shadow ring if Mode A were used
+        cfg.max_host_staging_bytes = 1 << 30; // 1.0 GiB host staging budget
+
+        // Default (defer_shadow_staging_check == false) preserves Devin D01 eager rejection.
+        assert_invalid(&cfg);
+
+        // Deferred AutoDemoteModeB allows 524k Mode B startup cleanly (F-D06).
+        cfg.defer_shadow_staging_check = true;
+        assert!(cfg.validate().is_ok());
+
+        // Entering Mode A (tap_pre_rope) fails closed with OutOfCapacity (F-D07).
+        assert!(matches!(
+            cfg.validate_mode_a_shadow_staging(),
+            Err(MugenError::OutOfCapacity(_))
+        ));
+
+        // StrictFailClosed rejects at startup even if defer_shadow_staging_check is true (F-D07).
+        cfg.fallback_policy = FallbackPolicy::StrictFailClosed;
+        assert_invalid(&cfg);
     }
 
     #[test]

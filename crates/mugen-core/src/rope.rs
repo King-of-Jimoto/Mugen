@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::sync::OnceLock;
+
 use crate::error::{MugenError, Result};
 use crate::types::{PhysicalSlot, RopeStyle};
 
@@ -621,6 +623,281 @@ pub fn eval_yarn_position_in_place(
     Ok(())
 }
 
+/// Maximum precomputed `(cos, sin)` slot rows cached lazily by [`LazyRopeRotator`]
+/// (`16,384` slots = `8 MiB` at `head_dim = 128`, eliminating `268.4 MiB` eager allocation
+/// at `W = 524,288` while keeping Mode A fast-path performance for common slots; `#102`).
+pub const DEFAULT_LAZY_ROPE_TABLE_CAP: u32 = 16_384;
+
+/// Zero-upfront-allocation RoPE rotator (`#102`, `F-D08`, `F-D09`).
+///
+/// Validates all RoPE parameters eagerly at construction with `0` heap bytes allocated.
+/// On the first Mode A rotation call, lazily materializes a bounded [`RopeTable`] up to
+/// `table_cap` (`<= 16,384` positions) via thread-safe [`OnceLock`], and evaluates positions
+/// in `[table_cap, max_window)` on demand using exact `f64::sin_cos` math identical to [`RopeTable`].
+#[derive(Debug, Clone)]
+pub struct LazyRopeRotator {
+    max_window: u32,
+    table_cap: u32,
+    head_dim: u16,
+    half_dim: usize,
+    freq_base: f32,
+    freq_scale: f32,
+    style: RopeStyle,
+    cached_table: OnceLock<RopeTable>,
+}
+
+impl LazyRopeRotator {
+    pub fn new(
+        max_window: u32,
+        head_dim: u16,
+        freq_base: f32,
+        freq_scale: f32,
+        style: RopeStyle,
+    ) -> Result<Self> {
+        Self::with_table_cap(
+            max_window,
+            DEFAULT_LAZY_ROPE_TABLE_CAP,
+            head_dim,
+            freq_base,
+            freq_scale,
+            style,
+        )
+    }
+
+    pub fn with_table_cap(
+        max_window: u32,
+        table_cap: u32,
+        head_dim: u16,
+        freq_base: f32,
+        freq_scale: f32,
+        style: RopeStyle,
+    ) -> Result<Self> {
+        if max_window == 0 {
+            return Err(MugenError::InvalidConfig(
+                "max_window must be greater than 0".into(),
+            ));
+        }
+        if head_dim < 2 || head_dim % 2 != 0 {
+            return Err(MugenError::InvalidDimension(
+                "head_dim must be an even integer >= 2".into(),
+            ));
+        }
+        if !freq_base.is_finite() || freq_base <= 0.0 {
+            return Err(MugenError::InvalidConfig(
+                "freq_base must be finite and positive".into(),
+            ));
+        }
+        if !freq_scale.is_finite() || freq_scale <= 0.0 {
+            return Err(MugenError::InvalidConfig(
+                "freq_scale must be finite and positive".into(),
+            ));
+        }
+
+        let half_dim = usize::from(head_dim / 2);
+        let eff_cap = max_window.min(table_cap);
+        let _ = (eff_cap as usize)
+            .checked_mul(half_dim)
+            .ok_or_else(|| MugenError::OutOfCapacity("RoPE table size overflows usize".into()))?;
+
+        Ok(Self {
+            max_window,
+            table_cap: eff_cap,
+            head_dim,
+            half_dim,
+            freq_base,
+            freq_scale,
+            style,
+            cached_table: OnceLock::new(),
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn max_window(&self) -> u32 {
+        self.max_window
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn table_cap(&self) -> u32 {
+        self.table_cap
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_cache_allocated(&self) -> bool {
+        self.cached_table.get().is_some()
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn cached_bytes(&self) -> usize {
+        match self.cached_table.get() {
+            Some(t) => (t.cos.len() + t.sin.len()) * core::mem::size_of::<f32>(),
+            None => 0,
+        }
+    }
+
+    fn get_or_init_table(&self) -> Result<&RopeTable> {
+        if let Some(t) = self.cached_table.get() {
+            return Ok(t);
+        }
+        let built = RopeTable::new(
+            self.table_cap.max(1),
+            self.head_dim,
+            self.freq_base,
+            self.freq_scale,
+            self.style,
+        )?;
+        let _ = self.cached_table.set(built);
+        self.cached_table
+            .get()
+            .ok_or_else(|| MugenError::InvalidConfig("failed to initialize lazy RoPE cache".into()))
+    }
+
+    fn apply_on_demand_token(&self, k_token: &mut [f32], pos: PhysicalSlot) {
+        let head_dim = usize::from(self.head_dim);
+        let inv_freq_scale = 1.0_f64 / f64::from(self.freq_scale);
+        let base_f64 = f64::from(self.freq_base);
+        let head_dim_f64 = f64::from(self.head_dim);
+        let scaled_pos = f64::from(pos) * inv_freq_scale;
+
+        if self.half_dim <= 256 {
+            let mut cos_stack = [0.0_f32; 256];
+            let mut sin_stack = [0.0_f32; 256];
+            for pair in 0..self.half_dim {
+                let exponent = -(2.0_f64 * pair as f64) / head_dim_f64;
+                let theta = scaled_pos * base_f64.powf(exponent);
+                let (s, c) = theta.sin_cos();
+                cos_stack[pair] = c as f32;
+                sin_stack[pair] = s as f32;
+            }
+            let cos_row = &cos_stack[..self.half_dim];
+            let sin_row = &sin_stack[..self.half_dim];
+            self.apply_row(k_token, head_dim, cos_row, sin_row);
+        } else {
+            let mut cos_vec = vec![0.0_f32; self.half_dim];
+            let mut sin_vec = vec![0.0_f32; self.half_dim];
+            for pair in 0..self.half_dim {
+                let exponent = -(2.0_f64 * pair as f64) / head_dim_f64;
+                let theta = scaled_pos * base_f64.powf(exponent);
+                let (s, c) = theta.sin_cos();
+                cos_vec[pair] = c as f32;
+                sin_vec[pair] = s as f32;
+            }
+            self.apply_row(k_token, head_dim, &cos_vec, &sin_vec);
+        }
+    }
+
+    #[inline]
+    fn apply_row(&self, k_token: &mut [f32], head_dim: usize, cos_row: &[f32], sin_row: &[f32]) {
+        match self.style {
+            RopeStyle::NeoXHalfSplit => {
+                for head in k_token.chunks_exact_mut(head_dim) {
+                    apply_neox_half_split_4x::<false>(head, self.half_dim, cos_row, sin_row);
+                }
+            }
+            RopeStyle::InterleavedPairs => {
+                for head in k_token.chunks_exact_mut(head_dim) {
+                    apply_interleaved_4x::<false>(head, cos_row, sin_row);
+                }
+            }
+        }
+    }
+
+    pub fn apply_in_place(
+        &self,
+        k_token: &mut [f32],
+        n_head_kv: u16,
+        pos: PhysicalSlot,
+    ) -> Result<()> {
+        if n_head_kv == 0 {
+            return Err(MugenError::InvalidDimension(
+                "n_head_kv must be greater than 0".into(),
+            ));
+        }
+        let expected_len = usize::from(n_head_kv)
+            .checked_mul(usize::from(self.head_dim))
+            .ok_or_else(|| {
+                MugenError::OutOfCapacity("token buffer length overflows usize".into())
+            })?;
+        if k_token.len() != expected_len {
+            return Err(MugenError::InvalidDimension(
+                "k_token length does not match n_head_kv * head_dim".into(),
+            ));
+        }
+        if pos >= self.max_window {
+            return Err(MugenError::OutOfCapacity(
+                "position exceeds LazyRopeRotator max_window".into(),
+            ));
+        }
+        if pos < self.table_cap && self.table_cap > 0 {
+            return self
+                .get_or_init_table()?
+                .apply_in_place(k_token, n_head_kv, pos);
+        }
+        self.apply_on_demand_token(k_token, pos);
+        Ok(())
+    }
+
+    pub fn apply_page_in_place(
+        &self,
+        page_k: &mut [f32],
+        page_tokens: u16,
+        n_head_kv: u16,
+        slot_start: PhysicalSlot,
+    ) -> Result<()> {
+        if n_head_kv == 0 {
+            return Err(MugenError::InvalidDimension(
+                "n_head_kv must be greater than 0".into(),
+            ));
+        }
+        let head_dim = usize::from(self.head_dim);
+        let token_stride = usize::from(n_head_kv)
+            .checked_mul(head_dim)
+            .ok_or_else(|| MugenError::OutOfCapacity("token stride overflows usize".into()))?;
+        let expected_len = usize::from(page_tokens)
+            .checked_mul(token_stride)
+            .ok_or_else(|| {
+                MugenError::OutOfCapacity("page buffer length overflows usize".into())
+            })?;
+        if page_k.len() != expected_len {
+            return Err(MugenError::InvalidDimension(
+                "page_k length does not match page_tokens * n_head_kv * head_dim".into(),
+            ));
+        }
+        if page_tokens == 0 {
+            return Ok(());
+        }
+        let slot_end = slot_start
+            .checked_add(u32::from(page_tokens))
+            .ok_or_else(|| MugenError::OutOfCapacity("slot range overflows u32".into()))?;
+        if slot_end > self.max_window {
+            return Err(MugenError::OutOfCapacity(
+                "page slot range exceeds max_window".into(),
+            ));
+        }
+        if slot_end <= self.table_cap && self.table_cap > 0 {
+            return self.get_or_init_table()?.apply_page_in_place(
+                page_k,
+                page_tokens,
+                n_head_kv,
+                slot_start,
+            );
+        }
+        for (i, token) in page_k.chunks_exact_mut(token_stride).enumerate() {
+            let pos = slot_start + i as u32;
+            if pos < self.table_cap && self.table_cap > 0 {
+                self.get_or_init_table()?
+                    .apply_in_place(token, n_head_kv, pos)?;
+            } else {
+                self.apply_on_demand_token(token, pos);
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +927,64 @@ mod tests {
             .zip(b.iter())
             .map(|(&x, &y)| (x - y).abs())
             .fold(0.0_f32, f32::max)
+    }
+
+    #[test]
+    fn f_d08_f_d09_lazy_rope_zero_upfront_alloc_at_524k_and_exact_parity() {
+        for style in [RopeStyle::NeoXHalfSplit, RopeStyle::InterleavedPairs] {
+            let lazy = LazyRopeRotator::new(524_288, 128, 500_000.0, 1.0, style).unwrap();
+            assert!(
+                !lazy.is_cache_allocated(),
+                "F-D08: zero upfront table alloc"
+            );
+            assert_eq!(lazy.cached_bytes(), 0);
+
+            // Compare low (cached < 16384) against eager RopeTable
+            let eager_low = RopeTable::new(16_384, 128, 500_000.0, 1.0, style).unwrap();
+            for pos in [0_u32, 17, 1024, 16_383] {
+                let orig: Vec<f32> = (0..256).map(|i| (i as f32) * 0.031 - 2.0).collect();
+                let mut a = orig.clone();
+                let mut b = orig;
+                lazy.apply_in_place(&mut a, 2, pos).unwrap();
+                eager_low.apply_in_place(&mut b, 2, pos).unwrap();
+                for (x, y) in a.iter().zip(b.iter()) {
+                    assert!((x - y).abs() <= 1e-6, "F-D09 low pos parity mismatch");
+                }
+            }
+            assert!(lazy.cached_bytes() <= 8 * 1024 * 1024);
+
+            // Compare high on-demand positions (>= 16384, up to 524,287) against exact f64 reference
+            let mut high_tok: Vec<f32> = (0..256).map(|i| (i as f32) * 0.019 + 0.5).collect();
+            let mut ref_tok = high_tok.clone();
+            lazy.apply_in_place(&mut high_tok, 2, 524_287).unwrap();
+
+            // Build 1-row shifted reference via smaller LazyRopeRotator / manual f64 math
+            let half_dim = 64usize;
+            let mut cos_r = [0.0_f32; 64];
+            let mut sin_r = [0.0_f32; 64];
+            for p in 0..half_dim {
+                let theta = (524_287.0_f64) * 500_000.0_f64.powf(-(2.0 * p as f64) / 128.0);
+                let (s, c) = theta.sin_cos();
+                cos_r[p] = c as f32;
+                sin_r[p] = s as f32;
+            }
+            for head in ref_tok.chunks_exact_mut(128) {
+                match style {
+                    RopeStyle::NeoXHalfSplit => {
+                        apply_neox_half_split_4x::<false>(head, half_dim, &cos_r, &sin_r);
+                    }
+                    RopeStyle::InterleavedPairs => {
+                        apply_interleaved_4x::<false>(head, &cos_r, &sin_r);
+                    }
+                }
+            }
+            for (x, y) in high_tok.iter().zip(ref_tok.iter()) {
+                assert!(
+                    (x - y).abs() <= 1e-6,
+                    "F-D09 524k on-demand parity mismatch"
+                );
+            }
+        }
     }
 
     #[test]

@@ -640,6 +640,44 @@ int main(void) {
 
     verify_external_plugin_hysteresis_probe_and_sanitization();
 
+    /* Phase 14 (F-D06, F-D07, F-D08, F-D10): C11 w_ring = 524,288 Mode B startup,
+     * lazy Mode A tap rejection, and mugen_config_c_t ABI size invariance (40 bytes). */
+    {
+        mugen_config_c_t cfg_524k;
+        mugen_engine_t *eng_524k = NULL;
+        uint32_t step_toks[4] = {101U, 102U, 103U, 104U};
+        uint32_t ev_524k = 99U;
+        uint32_t sh_524k = 99U;
+        float dummy_kv[1024];
+        size_t i_f;
+
+        require_cond(sizeof(mugen_config_c_t) == 40U, "F-D10 mugen_config_c_t ABI size == 40", NULL);
+        require_status(mugen_default_config(&cfg_524k), "mugen_default_config 524k", NULL);
+        cfg_524k.w_ring = 524288U;
+
+        require_status(mugen_engine_create(&cfg_524k, &eng_524k), "F-D06/F-D08 create 524k Mode B", NULL);
+        require_cond(eng_524k != NULL, "eng_524k non-null", NULL);
+
+        for (i_f = 0U; i_f < 1024U; ++i_f) {
+            dummy_kv[i_f] = 0.25f;
+        }
+        /* F-D07: Mode A tap on 524k ring (requires 9 GiB shadow > 1 GiB limit) fails closed with MUGEN_ERR_CAPACITY */
+        require_cond(
+            mugen_tap_pre_rope(eng_524k, 0U, 0ULL, dummy_kv, dummy_kv, 1024U) == MUGEN_ERR_CAPACITY,
+            "F-D07 lazy Mode A shadow cap guard returns MUGEN_ERR_CAPACITY",
+            eng_524k
+        );
+
+        /* Mode B step_ring continues cleanly without host shadow staging */
+        require_status(
+            mugen_step_ring(eng_524k, step_toks, 4U, &ev_524k, &sh_524k),
+            "F-D10 524k Mode B step_ring",
+            eng_524k
+        );
+        require_cond(ev_524k == 0U && sh_524k == 0U, "F-D10 0 evictions on 524k Mode B step", eng_524k);
+        mugen_engine_destroy(eng_524k);
+    }
+
     printf(
         "llama_cpp_adapter ok: streamed=20480 tokens, max_window=%u, evicted_pages=%u\n",
         final_max_window,
