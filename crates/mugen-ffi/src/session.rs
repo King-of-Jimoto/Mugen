@@ -2220,6 +2220,8 @@ fn ensure_owner_writable_file_perms(src: &Path, dst_tmp: &Path) -> std::io::Resu
         let _ = src;
         let mut perms = fs::metadata(dst_tmp)?.permissions();
         if perms.readonly() {
+            // Non-Unix only: the lint's world-writable concern applies to Unix targets.
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             fs::set_permissions(dst_tmp, perms)?;
         }

@@ -73,6 +73,7 @@ pub struct PageDescriptor {
 
 /// Compact resident per-page SoA footprint in on-disk-backed mode (`#136`, `F-B16`):
 /// `PageDescriptor` (56 B) + `KeySketch` (16 B) + `wal_offset` (8 B) + `wal_frame_len` (4 B) = `84 B` (`<= 96 B`).
+/// Excludes the also-resident `WideBloom` (256 B), page index and anchor postings, so it is not the total RAM per page.
 pub const RESIDENT_SOA_BYTES_PER_PAGE: usize = std::mem::size_of::<PageDescriptor>()
     + std::mem::size_of::<[u64; 2]>()
     + std::mem::size_of::<u64>()

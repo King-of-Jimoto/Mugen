@@ -4,7 +4,7 @@
 
 ## 1. アーキテクチャ特徴と 4 大競合陣営との比較
 
-詳細な実測値・アブレーション・適用境界は [`docs/SOTA_BENCHMARK_REPORT.md`](docs/SOTA_BENCHMARK_REPORT.md) を参照してください。
+詳細な実測値・アブレーション・適用境界は [`docs/SOTA_BENCHMARK_REPORT.md`](docs/SOTA_BENCHMARK_REPORT.md) を参照してください（比較手法のスコアは簡易モデルによる推定値を含み、各実装の実測ではありません）。
 
 | 手法カテゴリ | 物理 KV スロット | クエリシフト可逆性 | 語彙重複ゼロ意味想起 | `<think>` 振動抑制 | プロセス再起動耐性 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -234,7 +234,7 @@ bash scripts/verify_ci_gates.sh
 | **1. `page_tokens` 自動調整 & Manifest v3** | 1M 窓自動サイジング + `MID3` 16Mi ページ上限 + 4Mi スナップショット | **`512 tok/page`** / **`4,194,304 tok`** 上限 | `F-B01`–`F-B05` |
 | **2. `u32` Count-Min Sketch DF** | 2 行 `u32` (256K/512K) + 100k ページ非飽和 & `f64` IDF | **`common_df = 100,000`** (非飽和) / **`rare_idf = 11.107` vs `0.050`** | `F-B06`–`F-B10` |
 | **3. 2 段階階層セレクタ (100 万ページ)** | 64 ページ `MacroBlock` + `K=4` Key Medoid + 有界アンカー転置 | **`p50 = 0.547 ms` / `p99 = 1.307 ms`** (線形 `54.95 ms` 比 **`100.55x`**) / **Recall@1 `100.0%`** | `F-B11`–`F-B15` |
-| **4. 省 RAM オンデマンド WAL + LRU** | `84 B/page` 常駐 SoA + 合体 `TokenWal` 読込 + 16 MiB LRU | **`84 B/page`** (`<= 96 B`) / **10 億トークン外挿 `156.46 MiB`** | `F-B16`–`F-B20` |
+| **4. 省 RAM オンデマンド WAL + LRU** | `84 B/page` 記述子 SoA + 合体 `TokenWal` 読込 + 16 MiB LRU | 記述子 SoA のみ `84 B/page` (`<= 96 B`) / **セレクタ全体の実測は約 `920 B/page`、10 億トークン外挿で約 `1.7 GiB`** | `F-B16`–`F-B20` |
 | **5. `selector.mgidx` コールド再開** | CRC32C 保護バイナリチェックポイント + 末尾 WAL 差分再生 | **`0.401 ms`** vs WAL 再構築 `70.03 ms` (**`174.62x` 高速化**) | `F-B21`–`F-B25` |
 
 ```bash
