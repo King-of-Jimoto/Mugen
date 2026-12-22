@@ -27,7 +27,7 @@ use mugen_core::rollup_cow::{
     is_high_entropy_global_query, RollupEngine, SalientIdfRollupSummarizer,
 };
 use mugen_core::rope::LazyRopeRotator;
-use mugen_core::selector::{BuiltinMinHashSelector, PageSelector};
+use mugen_core::selector::{BuiltinMinHashSelector, PageSelector, SelectorConfig};
 use mugen_core::session::assemble_valid_utf8_with_carry;
 use mugen_core::types::{
     ModelGeometry, MountCandidate, PageId, QuantType, RopeStyle, ShiftPolicy, TierState, TokenId,
@@ -453,11 +453,14 @@ pub unsafe extern "C" fn mugen_engine_create(
         };
 
         let n_layer = usize::from(rust_cfg.geometry.n_layer);
+        let total_window = rust_cfg.total_window();
         let engine = Box::new(MugenEngine {
             config: rust_cfg,
             allocator,
             rope_table,
-            builtin_selector: BuiltinMinHashSelector::new(),
+            builtin_selector: BuiltinMinHashSelector::with_config(
+                SelectorConfig::for_physical_window(total_window),
+            ),
             repack_gate,
             external_vtable: None,
             ring_token_fifo: VecDeque::new(),
@@ -585,7 +588,9 @@ pub unsafe extern "C" fn mugen_engine_open_session(
                 None => (Vec::new(), VecDeque::new(), resume_logical_start),
             };
 
-        let mut builtin_selector = BuiltinMinHashSelector::new();
+        let mut builtin_selector = BuiltinMinHashSelector::with_config(
+            SelectorConfig::for_physical_window(rust_cfg.total_window()),
+        );
         let mut rollup_engine =
             RollupEngine::new(8, SalientIdfRollupSummarizer::default()).expect("fanout 8 valid");
         let mut warm_page_set = HashSet::new();
