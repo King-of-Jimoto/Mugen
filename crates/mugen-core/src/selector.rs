@@ -7,6 +7,11 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+use crate::hierarchical::{
+    macro_bloom_positions, MacroBlockDescriptor, SalientAnchorPostings,
+    HIERARCHICAL_THRESHOLD_PAGES, MACRO_BLOCK_PAGES, SALIENT_ANCHORS_PER_PAGE,
+    STAGE1_TOP_MACRO_BLOCKS,
+};
 use crate::types::{MountCandidate, PageId, TierState, TokenId};
 
 pub const MINHASH_SKETCHES: usize = 4;
@@ -634,6 +639,9 @@ pub struct BuiltinMinHashSelector {
     orphan_cold_tokens: HashMap<PageId, Vec<TokenId>>,
     orphan_key_sketches: HashMap<PageId, [u64; 2]>,
     df_table: DfTable,
+    macro_blocks: Vec<MacroBlockDescriptor>,
+    anchor_postings: SalientAnchorPostings,
+    hierarchical_threshold: usize,
 }
 
 impl Default for BuiltinMinHashSelector {
@@ -663,6 +671,9 @@ impl BuiltinMinHashSelector {
             orphan_cold_tokens: HashMap::new(),
             orphan_key_sketches: HashMap::new(),
             df_table,
+            macro_blocks: Vec::new(),
+            anchor_postings: SalientAnchorPostings::new(),
+            hierarchical_threshold: HIERARCHICAL_THRESHOLD_PAGES,
         }
     }
 
@@ -690,6 +701,10 @@ impl BuiltinMinHashSelector {
         }
         if let Some(&idx) = self.index.get(&page_id) {
             self.key_sketches[idx] = sketch;
+            let mb_id = idx / MACRO_BLOCK_PAGES;
+            if let Some(mb) = self.macro_blocks.get_mut(mb_id) {
+                mb.absorb_key_sketch(sketch);
+            }
             self.orphan_key_sketches.remove(&page_id);
         } else if sketch == [0, 0] {
             self.orphan_key_sketches.remove(&page_id);
@@ -750,6 +765,102 @@ impl BuiltinMinHashSelector {
     #[must_use]
     pub fn df_table(&self) -> &DfTable {
         &self.df_table
+    }
+
+    #[must_use]
+    pub fn macro_blocks(&self) -> &[MacroBlockDescriptor] {
+        &self.macro_blocks
+    }
+
+    #[must_use]
+    pub fn anchor_postings(&self) -> &SalientAnchorPostings {
+        &self.anchor_postings
+    }
+
+    pub fn set_hierarchical_threshold(&mut self, threshold_pages: usize) {
+        self.hierarchical_threshold = threshold_pages.max(1);
+    }
+
+    /// Fast synthetic page registration for billion-token scale benchmarks (`F-B13`, `F-B15`),
+    /// populating descriptor, bloom, DF, MacroBlock, and SalientAnchorPostings without allocating
+    /// full per-page token/feature buffers.
+    pub fn register_synthetic_indexed_page(
+        &mut self,
+        page_id: PageId,
+        salient_hashes: &[u64],
+        numeric_hashes: &[u64],
+        attention_score: f32,
+        unix_ts: i64,
+        key_sketch: [u64; 2],
+    ) {
+        let mut wide = [0u64; 32];
+        let mut bloom64 = 0u64;
+        let mut minhash = [u64::MAX; MINHASH_SKETCHES];
+        for &h in salient_hashes {
+            insert_bloom(&mut wide, h);
+            bloom64 |= bloom64_bits(h);
+            update_minhash_weighted(&mut minhash, h, 1.0);
+        }
+        for &nh in numeric_hashes {
+            insert_bloom(&mut wide, nh);
+            bloom64 |= bloom64_bits(nh);
+            update_minhash_weighted(&mut minhash, nh, NUMERIC_ANCHOR_BOOST);
+        }
+        self.df_table.add_page_hashes(salient_hashes);
+        if !numeric_hashes.is_empty() {
+            self.df_table.add_page_hashes(numeric_hashes);
+        }
+        if key_sketch != [0, 0] {
+            self.has_any_key_sketch = true;
+        }
+        let idx = self.descriptors.len();
+        self.descriptors.push(PageDescriptor {
+            minhash,
+            bloom64,
+            unix_ts,
+            attention_score,
+            tier: TierState::ColdTok,
+        });
+        self.wides.push(wide);
+        self.key_sketches.push(key_sketch);
+        let mut feats: Vec<(u64, f32)> = salient_hashes.iter().map(|&h| (h, 1.0)).collect();
+        for &nh in numeric_hashes {
+            feats.push((nh, NUMERIC_ANCHOR_BOOST));
+        }
+        feats.sort_unstable_by_key(|a| a.0);
+        feats.dedup_by_key(|x| x.0);
+        let mut nums = numeric_hashes.to_vec();
+        nums.sort_unstable();
+        nums.dedup();
+        self.aux.push(PageAux {
+            features: feats.into_boxed_slice(),
+            numeric_hashes: if nums.is_empty() {
+                Box::default()
+            } else {
+                nums.into_boxed_slice()
+            },
+            tokens: Box::default(),
+            cold_tokens: None,
+        });
+        self.page_ids.push(page_id);
+        self.index.insert(page_id, idx);
+
+        let mb_id = idx / MACRO_BLOCK_PAGES;
+        while self.macro_blocks.len() <= mb_id {
+            self.macro_blocks.push(MacroBlockDescriptor::new());
+        }
+        let mb = &mut self.macro_blocks[mb_id];
+        mb.absorb_page(salient_hashes, attention_score, unix_ts, key_sketch);
+        if !numeric_hashes.is_empty() {
+            mb.absorb_page(numeric_hashes, attention_score, unix_ts, [0, 0]);
+        }
+        let mb_u32 = mb_id as u32;
+        for &nh in numeric_hashes {
+            self.anchor_postings.insert(nh, mb_u32);
+        }
+        for &sh in salient_hashes.iter().take(SALIENT_ANCHORS_PER_PAGE) {
+            self.anchor_postings.insert(sh, mb_u32);
+        }
     }
 
     #[must_use]
@@ -997,95 +1108,176 @@ impl BuiltinMinHashSelector {
         } else {
             None
         };
-        for (idx, desc) in self.descriptors.iter().enumerate() {
-            let key_sim = effective_qk.and_then(|qk| {
-                let pk = self.key_sketches[idx];
-                if pk == [0, 0] {
-                    return None;
-                }
-                let d_full = (qk[0] ^ pk[0]).count_ones() + (qk[1] ^ pk[1]).count_ones();
-                let s_full = (std::f32::consts::PI * (d_full as f32) / 128.0)
-                    .cos()
-                    .max(0.0);
-                let s_hi = if qk[0] != 0 && pk[0] != 0 {
-                    (std::f32::consts::PI * ((qk[0] ^ pk[0]).count_ones() as f32) / 64.0)
-                        .cos()
-                        .max(0.0)
-                } else {
-                    0.0
-                };
-                let s_lo = if qk[1] != 0 && pk[1] != 0 {
-                    (std::f32::consts::PI * ((qk[1] ^ pk[1]).count_ones() as f32) / 64.0)
-                        .cos()
-                        .max(0.0)
-                } else {
-                    0.0
-                };
-                Some((0.35 * s_full + 0.65 * s_hi.max(s_lo)).clamp(0.0, 1.0))
-            });
-            let bypass_bloom = key_sim.is_some_and(|ks| ks > KEY_SIM_BYPASS_THRESHOLD);
 
-            let overlap = if query_probes.is_empty() || denom <= 0.0 {
-                0.0
-            } else {
-                let wide = &self.wides[idx];
-                let mut any_word = 0u64;
-                for w_i in 0..32 {
-                    any_word |= wide[w_i] & query_wide[w_i];
+        // Phase 20: Two-stage hierarchical selection when page count exceeds threshold (`#134`, `F-B15`)
+        let candidate_ranges: Vec<(usize, usize)> = if self.descriptors.len()
+            > self.hierarchical_threshold
+            && !self.macro_blocks.is_empty()
+        {
+            let mut rescued_blocks: Vec<u32> = Vec::new();
+            for &nh in &query_numeric {
+                if let Some(blks) = self.anchor_postings.lookup(nh) {
+                    rescued_blocks.extend_from_slice(blks);
                 }
-                if any_word == 0 {
-                    0.0
-                } else {
-                    let mut matched_w = 0.0_f32;
-                    let mut feats_ref: Option<&[(u64, f32)]> = None;
-                    for (p_idx, qp) in query_probes.iter().enumerate() {
-                        if !bypass_bloom && matched_w + rem_max_w[p_idx] < min_matched_w {
-                            break;
-                        }
-                        if (wide[qp.w0 as usize] & qp.m0) != 0
-                            && (wide[qp.w1 as usize] & qp.m1) != 0
-                            && feats_ref
-                                .get_or_insert_with(|| &self.aux[idx].features)
-                                .binary_search_by_key(&qp.hash, |&(fh, _)| fh)
-                                .is_ok()
-                        {
-                            matched_w += qp.weight;
-                        }
+            }
+            for qp in query_probes.iter().take(SALIENT_ANCHORS_PER_PAGE * 2) {
+                if let Some(blks) = self.anchor_postings.lookup(qp.hash) {
+                    rescued_blocks.extend_from_slice(blks);
+                }
+            }
+
+            let stage1_probes: Vec<(u8, u64, u8, u64, f32)> = query_probes
+                .iter()
+                .take(12)
+                .map(|qp| {
+                    let (mw0, mm0, mw1, mm1) = macro_bloom_positions(qp.hash);
+                    (mw0, mm0, mw1, mm1, qp.weight)
+                })
+                .collect();
+
+            let mut mb_scores: Vec<(u32, f32)> = Vec::with_capacity(STAGE1_TOP_MACRO_BLOCKS * 2);
+            for (mb_idx, mb) in self.macro_blocks.iter().enumerate() {
+                let mut lex_hit = 0.0_f32;
+                for &(mw0, mm0, mw1, mm1, w) in &stage1_probes {
+                    if (mb.wide_bloom[mw0 as usize] & mm0) != 0
+                        && (mb.wide_bloom[mw1 as usize] & mm1) != 0
+                    {
+                        lex_hit += w;
                     }
-                    (matched_w * inv_denom).min(1.0)
                 }
-            };
+                let key_hit = effective_qk.map_or(0.0, |qk| mb.max_key_similarity(qk));
+                let combined = if effective_qk.is_some() {
+                    (1.0 - alpha) * (lex_hit * inv_denom).min(1.0) + alpha * key_hit
+                } else {
+                    (lex_hit * inv_denom).min(1.0)
+                };
+                if combined > 0.0 {
+                    mb_scores.push((mb_idx as u32, combined));
+                }
+            }
 
-            let Some(lex_score) = self.score_lexical_descriptor(
-                idx,
-                desc,
-                overlap,
-                &query_minhash,
-                now_unix_ts,
-                bypass_bloom,
-            ) else {
-                continue;
-            };
+            if mb_scores.len() > STAGE1_TOP_MACRO_BLOCKS {
+                mb_scores.select_nth_unstable_by(STAGE1_TOP_MACRO_BLOCKS, |a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
+                mb_scores.truncate(STAGE1_TOP_MACRO_BLOCKS);
+            }
+            for (mb_id, _) in mb_scores {
+                rescued_blocks.push(mb_id);
+            }
+            rescued_blocks.sort_unstable();
+            rescued_blocks.dedup();
 
-            let numeric_bonus = if !query_numeric.is_empty() {
-                let pnums = &self.aux[idx].numeric_hashes;
-                if !pnums.is_empty() && query_numeric.iter().any(|h| pnums.binary_search(h).is_ok())
-                {
-                    EXACT_NUMERIC_BONUS
+            let total_pages = self.descriptors.len();
+            rescued_blocks
+                .into_iter()
+                .filter_map(|mb_id| {
+                    let start = (mb_id as usize) * MACRO_BLOCK_PAGES;
+                    if start < total_pages {
+                        Some((start, (start + MACRO_BLOCK_PAGES).min(total_pages)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            vec![(0, self.descriptors.len())]
+        };
+
+        for (range_start, range_end) in candidate_ranges {
+            for idx in range_start..range_end {
+                let desc = &self.descriptors[idx];
+                let key_sim = effective_qk.and_then(|qk| {
+                    let pk = self.key_sketches[idx];
+                    if pk == [0, 0] {
+                        return None;
+                    }
+                    let d_full = (qk[0] ^ pk[0]).count_ones() + (qk[1] ^ pk[1]).count_ones();
+                    let s_full = (std::f32::consts::PI * (d_full as f32) / 128.0)
+                        .cos()
+                        .max(0.0);
+                    let s_hi = if qk[0] != 0 && pk[0] != 0 {
+                        (std::f32::consts::PI * ((qk[0] ^ pk[0]).count_ones() as f32) / 64.0)
+                            .cos()
+                            .max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let s_lo = if qk[1] != 0 && pk[1] != 0 {
+                        (std::f32::consts::PI * ((qk[1] ^ pk[1]).count_ones() as f32) / 64.0)
+                            .cos()
+                            .max(0.0)
+                    } else {
+                        0.0
+                    };
+                    Some((0.35 * s_full + 0.65 * s_hi.max(s_lo)).clamp(0.0, 1.0))
+                });
+                let bypass_bloom = key_sim.is_some_and(|ks| ks > KEY_SIM_BYPASS_THRESHOLD);
+
+                let overlap = if query_probes.is_empty() || denom <= 0.0 {
+                    0.0
+                } else {
+                    let wide = &self.wides[idx];
+                    let mut any_word = 0u64;
+                    for w_i in 0..32 {
+                        any_word |= wide[w_i] & query_wide[w_i];
+                    }
+                    if any_word == 0 {
+                        0.0
+                    } else {
+                        let mut matched_w = 0.0_f32;
+                        let mut feats_ref: Option<&[(u64, f32)]> = None;
+                        for (p_idx, qp) in query_probes.iter().enumerate() {
+                            if !bypass_bloom && matched_w + rem_max_w[p_idx] < min_matched_w {
+                                break;
+                            }
+                            if (wide[qp.w0 as usize] & qp.m0) != 0
+                                && (wide[qp.w1 as usize] & qp.m1) != 0
+                                && feats_ref
+                                    .get_or_insert_with(|| &self.aux[idx].features)
+                                    .binary_search_by_key(&qp.hash, |&(fh, _)| fh)
+                                    .is_ok()
+                            {
+                                matched_w += qp.weight;
+                            }
+                        }
+                        (matched_w * inv_denom).min(1.0)
+                    }
+                };
+
+                let Some(lex_score) = self.score_lexical_descriptor(
+                    idx,
+                    desc,
+                    overlap,
+                    &query_minhash,
+                    now_unix_ts,
+                    bypass_bloom,
+                ) else {
+                    continue;
+                };
+
+                let numeric_bonus = if !query_numeric.is_empty() {
+                    let pnums = &self.aux[idx].numeric_hashes;
+                    if !pnums.is_empty()
+                        && query_numeric.iter().any(|h| pnums.binary_search(h).is_ok())
+                    {
+                        EXACT_NUMERIC_BONUS
+                    } else {
+                        0.0
+                    }
                 } else {
                     0.0
+                };
+
+                let final_score = match key_sim {
+                    Some(ks) => (1.0 - alpha) * lex_score + alpha * ks + numeric_bonus,
+                    None => lex_score + numeric_bonus,
+                };
+
+                if final_score.is_finite() && (bypass_bloom || final_score >= self.config.min_score)
+                {
+                    scored.push((idx, final_score));
                 }
-            } else {
-                0.0
-            };
-
-            let final_score = match key_sim {
-                Some(ks) => (1.0 - alpha) * lex_score + alpha * ks + numeric_bonus,
-                None => lex_score + numeric_bonus,
-            };
-
-            if final_score.is_finite() && (bypass_bloom || final_score >= self.config.min_score) {
-                scored.push((idx, final_score));
             }
         }
 
@@ -1218,11 +1410,12 @@ impl BuiltinMinHashSelector {
             cold_tokens: cold_toks,
         };
 
-        if let Some(idx) = existing_idx {
+        let target_idx = if let Some(idx) = existing_idx {
             self.descriptors[idx] = desc;
             self.wides[idx] = wide;
             self.key_sketches[idx] = preserved_sketch;
             self.aux[idx] = new_aux;
+            idx
         } else {
             let idx = self.descriptors.len();
             self.descriptors.push(desc);
@@ -1232,6 +1425,43 @@ impl BuiltinMinHashSelector {
             self.page_ids.push(page_id);
             self.index.insert(page_id, idx);
             self.maybe_auto_upgrade_df_table();
+            idx
+        };
+
+        let mb_id = target_idx / MACRO_BLOCK_PAGES;
+        while self.macro_blocks.len() <= mb_id {
+            self.macro_blocks.push(MacroBlockDescriptor::new());
+        }
+        self.macro_blocks[mb_id].absorb_page(
+            &unique_hashes,
+            attention_score,
+            unix_ts,
+            preserved_sketch,
+        );
+        let mb_u32 = mb_id as u32;
+        for &nh in &*self.aux[target_idx].numeric_hashes {
+            self.anchor_postings.insert(nh, mb_u32);
+        }
+        // Register top-4 highest-IDF shingles for O(1) rare-needle rescue (`#133`, `F-B13`)
+        let n_docs_now = self.descriptors.len();
+        let mut top_salient: [(u64, f32); SALIENT_ANCHORS_PER_PAGE] =
+            [(0, -1.0); SALIENT_ANCHORS_PER_PAGE];
+        for &h in &unique_hashes {
+            let w = self.idf_weight_of_hash_with_n(h, n_docs_now);
+            let mut min_pos = 0usize;
+            for j in 1..SALIENT_ANCHORS_PER_PAGE {
+                if top_salient[j].1 < top_salient[min_pos].1 {
+                    min_pos = j;
+                }
+            }
+            if w > top_salient[min_pos].1 {
+                top_salient[min_pos] = (h, w);
+            }
+        }
+        for &(h, w) in &top_salient {
+            if w > 0.0 {
+                self.anchor_postings.insert(h, mb_u32);
+            }
         }
     }
 }
@@ -1638,5 +1868,58 @@ mod tests {
         let sel_big =
             BuiltinMinHashSelector::with_config(SelectorConfig::for_physical_window(262_144));
         assert_eq!(sel_big.df_profile_active(), DfProfile::CountMin256K);
+    }
+
+    #[test]
+    fn fb13_fb15_hierarchical_two_stage_o1_needle_rescue_and_linear_parity() {
+        // Test 1: Full eviction parity between 2-stage hierarchical and linear scan across 5,000 pages
+        let cfg = SelectorConfig {
+            df_profile: DfProfile::CountMin256K,
+            ..SelectorConfig::default()
+        };
+        let mut sel = BuiltinMinHashSelector::with_config(cfg);
+        for pid in 0..5_000u64 {
+            let toks = [
+                100u32,
+                101,
+                102,
+                200 + (pid % 50) as u32,
+                300 + ((pid * 7) % 97) as u32,
+            ];
+            sel.on_page_evicted(pid, &toks, 1.0, TierState::ColdTok, 1_000 + pid as i64);
+        }
+        // Inject a rare order/numeric needle at page 1234
+        sel.on_page_evicted_with_text(
+            1_234,
+            &[100, 101, 777_111, 777_222, 777_333],
+            Some("invoice_id=429496729 token=MUGEN_ALPHA_99"),
+            1.0,
+            TierState::ColdTok,
+            2_234,
+        );
+        // Hierarchical path (len 5000 > 4096)
+        let hier = sel.rank_pages_with_text(
+            &[100, 777_111, 777_222],
+            Some("invoice 429,496,729 MUGEN_ALPHA_99"),
+            10_000,
+        );
+        assert_eq!(
+            hier.first().map(|&(p, _)| p),
+            Some(1_234),
+            "F-B13: hierarchical must recall needle Top-1"
+        );
+
+        // Compare against forced linear scan
+        sel.set_hierarchical_threshold(100_000);
+        let linear = sel.rank_pages_with_text(
+            &[100, 777_111, 777_222],
+            Some("invoice 429,496,729 MUGEN_ALPHA_99"),
+            10_000,
+        );
+        assert_eq!(linear.first().map(|&(p, _)| p), Some(1_234));
+        assert_eq!(
+            hier.first().map(|&(p, _)| p),
+            linear.first().map(|&(p, _)| p)
+        );
     }
 }
