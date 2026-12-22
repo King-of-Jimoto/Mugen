@@ -4,6 +4,8 @@
 
 use mugen_core::config::MugenConfig;
 use mugen_core::manifest::{ManifestIndex, MugenModelSignature, PageEntry, SIGNATURE_LEN};
+use mugen_core::selector::{BuiltinMinHashSelector, DfProfile, SelectorConfig};
+use mugen_core::selector_checkpoint::SelectorCheckpoint;
 use mugen_core::session::{
     decode_direct_kv_meta_bytes, encode_direct_kv_meta_bytes, DirectKvSnapshotMeta,
     DIRECT_KV_META_VERSION,
@@ -208,5 +210,49 @@ fn fuzz_5000_random_and_mutated_binary_inputs_zero_panics() {
             let store_mut = PageBlockBuffer::from_bytes(p_mut, 4096).unwrap();
             assert!(store_mut.read_slot(slot_off, 256, slot_crc).is_err());
         }
+    }
+
+    // 5. Phase 22 (#140, F-B22): selector.mgidx prefix truncation + 5,000 random bit-flips
+    let mut fuzz_sel = BuiltinMinHashSelector::with_config(SelectorConfig {
+        df_profile: DfProfile::Compact16K,
+        ..SelectorConfig::default()
+    });
+    fuzz_sel.set_on_disk_backed(true);
+    for pid in 0..8u64 {
+        fuzz_sel.on_page_evicted_with_text(
+            pid,
+            &[10 + pid as u32, 20, 30, 40],
+            Some("fuzz anchor 987654"),
+            0.5,
+            TierState::ColdTok,
+            1700 + pid as i64,
+        );
+        fuzz_sel.attach_key_sketch(pid, [pid, pid ^ 0xFF]);
+        fuzz_sel.set_wal_location(pid, pid * 128, 96);
+    }
+    let valid_ckpt = SelectorCheckpoint::from_selector(&fuzz_sel, sig, 1024)
+        .to_bytes()
+        .expect("valid checkpoint encodes");
+    for cut in [
+        0usize,
+        1,
+        7,
+        8,
+        64,
+        104,
+        valid_ckpt.len() / 2,
+        valid_ckpt.len() - 1,
+    ] {
+        assert!(SelectorCheckpoint::from_bytes(&valid_ckpt[..cut], Some(&sig)).is_err());
+    }
+    for _ in 0..5_000 {
+        let mut mutated = valid_ckpt.clone();
+        let flips = 1 + (rng.next_u64() as usize % 4);
+        for _ in 0..flips {
+            let idx = rng.next_u64() as usize % mutated.len();
+            let bit = 1u8 << (rng.next_u64() as u8 & 7);
+            mutated[idx] ^= bit;
+        }
+        let _ = SelectorCheckpoint::from_bytes(&mutated, Some(&sig));
     }
 }

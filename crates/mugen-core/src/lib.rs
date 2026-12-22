@@ -14,6 +14,7 @@ pub mod quant;
 pub mod rollup_cow;
 pub mod rope;
 pub mod selector;
+pub mod selector_checkpoint;
 pub mod session;
 pub mod shift;
 pub mod storage;

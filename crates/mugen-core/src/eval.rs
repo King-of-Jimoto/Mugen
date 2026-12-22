@@ -1809,6 +1809,293 @@ pub fn run_direct_read_suite(
     })
 }
 
+/// Deterministic quantitative report for the v0.4 Billion-Token suite (`#142`, `F-B24`).
+#[derive(Debug, Clone)]
+pub struct BillionScaleReport {
+    pub pages_indexed: usize,
+    pub page_tokens_1m_window: u16,
+    pub max_direct_kv_mirror_tokens: u32,
+    pub df_pages_simulated: u32,
+    pub df_common_bucket_count: u32,
+    pub df_non_saturated: bool,
+    pub df_rare_idf_weight: f32,
+    pub df_common_idf_weight: f32,
+    pub hierarchical_p50_ms: f64,
+    pub hierarchical_p99_ms: f64,
+    pub linear_p50_ms: f64,
+    pub hierarchical_speedup: f64,
+    pub hierarchical_recall_at_1_pct: f64,
+    pub resident_soa_bytes_per_page: usize,
+    pub extrapolated_1b_tokens_mib: f64,
+    pub checkpoint_pages_measured: usize,
+    pub checkpoint_load_ms: f64,
+    pub wal_rebuild_ms: f64,
+    pub checkpoint_resume_speedup: f64,
+}
+
+impl BillionScaleReport {
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        format!(
+            concat!(
+                "{{\"suite\":\"billion\",",
+                "\"pages_indexed\":{},",
+                "\"page_tokens_1m_window\":{},",
+                "\"max_direct_kv_mirror_tokens\":{},",
+                "\"df_pages_simulated\":{},",
+                "\"df_common_bucket_count\":{},",
+                "\"df_non_saturated\":{},",
+                "\"df_rare_idf_weight\":{:.6},",
+                "\"df_common_idf_weight\":{:.6},",
+                "\"hierarchical_p50_ms\":{:.4},",
+                "\"hierarchical_p99_ms\":{:.4},",
+                "\"linear_p50_ms\":{:.4},",
+                "\"hierarchical_speedup\":{:.3},",
+                "\"hierarchical_recall_at_1_pct\":{:.2},",
+                "\"resident_soa_bytes_per_page\":{},",
+                "\"extrapolated_1b_tokens_mib\":{:.2},",
+                "\"checkpoint_pages_measured\":{},",
+                "\"checkpoint_load_ms\":{:.4},",
+                "\"wal_rebuild_ms\":{:.4},",
+                "\"checkpoint_resume_speedup\":{:.3}}}"
+            ),
+            self.pages_indexed,
+            self.page_tokens_1m_window,
+            self.max_direct_kv_mirror_tokens,
+            self.df_pages_simulated,
+            self.df_common_bucket_count,
+            self.df_non_saturated,
+            self.df_rare_idf_weight,
+            self.df_common_idf_weight,
+            self.hierarchical_p50_ms,
+            self.hierarchical_p99_ms,
+            self.linear_p50_ms,
+            self.hierarchical_speedup,
+            self.hierarchical_recall_at_1_pct,
+            self.resident_soa_bytes_per_page,
+            self.extrapolated_1b_tokens_mib,
+            self.checkpoint_pages_measured,
+            self.checkpoint_load_ms,
+            self.wal_rebuild_ms,
+            self.checkpoint_resume_speedup,
+        )
+    }
+
+    #[must_use]
+    pub fn to_human_summary(&self) -> String {
+        format!(
+            concat!(
+                "Mugen Billion-Token Suite (v0.4)\n",
+                "  1. Page Auto-Sizing (1M window): {} tokens/page (4Mi snapshot cap: {} tokens)\n",
+                "  2. u32 Count-Min DF ({} pages): common_df={} (non_saturated={}), rare_idf={:.3} vs common_idf={:.3}\n",
+                "  3. 2-Stage Hierarchical ({} pages): p50={:.3} ms, p99={:.3} ms vs linear p50={:.3} ms ({:.2}x speedup), Recall@1={:.1}%\n",
+                "  4. Resident SoA RAM: {} B/page -> 1B tokens @ 512 tok/page = {:.2} MiB\n",
+                "  5. selector.mgidx Cold Resume ({} pages): load={:.3} ms vs WAL rebuild={:.3} ms ({:.2}x speedup)\n"
+            ),
+            self.page_tokens_1m_window,
+            self.max_direct_kv_mirror_tokens,
+            self.df_pages_simulated,
+            self.df_common_bucket_count,
+            self.df_non_saturated,
+            self.df_rare_idf_weight,
+            self.df_common_idf_weight,
+            self.pages_indexed,
+            self.hierarchical_p50_ms,
+            self.hierarchical_p99_ms,
+            self.linear_p50_ms,
+            self.hierarchical_speedup,
+            self.hierarchical_recall_at_1_pct,
+            self.resident_soa_bytes_per_page,
+            self.extrapolated_1b_tokens_mib,
+            self.checkpoint_pages_measured,
+            self.checkpoint_load_ms,
+            self.wal_rebuild_ms,
+            self.checkpoint_resume_speedup,
+        )
+    }
+}
+
+/// Runs the deterministic v0.4 Billion-Token verification suite (`#142`, `F-B24`).
+pub fn run_billion_scale_suite(cfg: &MugenConfig, pages: usize) -> Result<BillionScaleReport> {
+    use crate::manifest::MugenModelSignature;
+    use crate::selector::{
+        idf_weight_from_df_and_n, BuiltinMinHashSelector, DfProfile, DfTable, PageSelector,
+        SelectorConfig, RESIDENT_SOA_BYTES_PER_PAGE,
+    };
+    use crate::selector_checkpoint::SelectorCheckpoint;
+    use crate::session::MAX_DIRECT_KV_MIRROR_TOKENS;
+    use crate::types::{MountCandidate, TierState};
+    use std::time::Instant;
+
+    let pages_indexed = pages.max(4_096);
+
+    // Axis 1: Auto page_tokens sizing & 4Mi snapshot cap
+    let page_tokens_1m_window = MugenConfig::recommend_page_tokens_for_window(1_048_576);
+    let max_direct_kv_mirror_tokens = MAX_DIRECT_KV_MIRROR_TOKENS as u32;
+
+    // Axis 2: u32 Count-Min DF non-saturation over 100,000 pages
+    let df_pages_simulated = 100_000u32;
+    let mut df_table = DfTable::from_profile(DfProfile::CountMin256K);
+    let common_hash = 0x1111_2222_3333_4444u64;
+    let rare_hash = 0xDEAD_BEEF_CAFE_BABEu64;
+    for _ in 0..df_pages_simulated {
+        df_table.add_page_hashes(&[common_hash]);
+    }
+    df_table.add_page_hashes(&[rare_hash]);
+    let df_common_bucket_count = df_table.estimate(common_hash);
+    let df_rare_bucket_count = df_table.estimate(rare_hash);
+    let df_non_saturated = df_common_bucket_count >= df_pages_simulated
+        && df_common_bucket_count > u32::from(u16::MAX);
+    let df_common_idf_weight =
+        idf_weight_from_df_and_n(df_common_bucket_count, u64::from(df_pages_simulated), 1.0);
+    let df_rare_idf_weight =
+        idf_weight_from_df_and_n(df_rare_bucket_count, u64::from(df_pages_simulated), 1.0);
+
+    // Axis 3: 2-stage hierarchical vs linear scan on `pages_indexed` pages
+    let scfg = SelectorConfig {
+        df_profile: DfProfile::CountMin256K,
+        ..SelectorConfig::default()
+    };
+    let mut sel = BuiltinMinHashSelector::with_config(scfg);
+    sel.set_on_disk_backed(true);
+    let needle_pid = (pages_indexed / 3) as u64;
+    let needle_tokens = [999_001u32, 999_002, 999_003, 999_004];
+    for pid in 0..(pages_indexed as u64) {
+        if pid == needle_pid {
+            sel.on_page_evicted_with_text(
+                pid,
+                &needle_tokens,
+                Some("billion needle code 88442211"),
+                1.0,
+                TierState::ColdTok,
+                1700 + pid as i64,
+            );
+        } else {
+            let h0 = pid.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x55AA_33CC;
+            let h1 = h0.rotate_left(17) ^ 0x1234_5678;
+            sel.register_synthetic_indexed_page(
+                pid,
+                &[h0, h1],
+                &[],
+                0.25,
+                1700 + pid as i64,
+                [h0, h1],
+            );
+        }
+    }
+
+    // Measure 2-stage hierarchical search latency (25 queries)
+    let mut hier_times_ms = Vec::with_capacity(25);
+    let mut recall_hits = 0usize;
+    for _ in 0..25 {
+        let t0 = Instant::now();
+        let cands = sel.select(&needle_tokens, 8, 2000 + pages_indexed as i64);
+        let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        hier_times_ms.push(dt_ms);
+        if matches!(
+            cands.first(),
+            Some(MountCandidate::RawPage { page_id, .. }) if *page_id == needle_pid
+        ) {
+            recall_hits += 1;
+        }
+    }
+    hier_times_ms.sort_by(|a, b| a.total_cmp(b));
+    let hierarchical_p50_ms = hier_times_ms[hier_times_ms.len() / 2];
+    let hierarchical_p99_ms = hier_times_ms[(hier_times_ms.len() * 99) / 100];
+    let hierarchical_recall_at_1_pct = (recall_hits as f64 / 25.0) * 100.0;
+
+    // Measure linear scan baseline (5 queries with threshold disabled)
+    sel.set_hierarchical_threshold(usize::MAX);
+    let mut lin_times_ms = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let _ = sel.select(&needle_tokens, 8, 2000 + pages_indexed as i64);
+        lin_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    lin_times_ms.sort_by(|a, b| a.total_cmp(b));
+    let linear_p50_ms = lin_times_ms[lin_times_ms.len() / 2];
+    let hierarchical_speedup = if hierarchical_p50_ms > 0.0 {
+        linear_p50_ms / hierarchical_p50_ms
+    } else {
+        1.0
+    };
+
+    // Axis 4: Resident SoA RAM footprint & 1B-token extrapolation
+    let resident_soa_bytes_per_page = RESIDENT_SOA_BYTES_PER_PAGE;
+    let pages_for_1b = 1_000_000_000.0_f64 / f64::from(page_tokens_1m_window);
+    let extrapolated_1b_tokens_mib =
+        (pages_for_1b * (resident_soa_bytes_per_page as f64)) / (1024.0 * 1024.0);
+
+    // Axis 5: selector.mgidx cold load vs full WAL text/token re-indexing speedup
+    let checkpoint_pages_measured = 3_072usize;
+    let sig = MugenModelSignature::from_geometry(&cfg.geometry, [0x5A; 16], 0xB111_0004);
+    let page_tok_len = usize::from(page_tokens_1m_window);
+    let mut page_corpus: Vec<(Vec<u32>, String)> = Vec::with_capacity(checkpoint_pages_measured);
+    for pid in 0..checkpoint_pages_measured {
+        let mut toks = Vec::with_capacity(page_tok_len);
+        for k in 0..(page_tok_len as u32) {
+            toks.push(1000 + ((pid as u32 * 31 + k * 7) % 4096));
+        }
+        let txt = format!(
+            "document section {pid} invoice reference {} alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega record {}",
+            100_000 + pid,
+            200_000 + pid
+        );
+        page_corpus.push((toks, txt));
+    }
+
+    let t_rebuild = Instant::now();
+    let mut rebuilt = BuiltinMinHashSelector::with_config(SelectorConfig::default());
+    rebuilt.set_on_disk_backed(true);
+    for (pid, (toks, txt)) in page_corpus.iter().enumerate() {
+        rebuilt.on_page_evicted_with_text(
+            pid as u64,
+            toks,
+            Some(txt.as_str()),
+            0.5,
+            TierState::ColdTok,
+            1700 + pid as i64,
+        );
+        rebuilt.set_wal_location(pid as u64, (pid as u64) * 512, 384);
+    }
+    let wal_rebuild_ms = t_rebuild.elapsed().as_secs_f64() * 1000.0;
+
+    let ckpt_bytes =
+        SelectorCheckpoint::from_selector(&rebuilt, sig, (checkpoint_pages_measured as u64) * 512)
+            .to_bytes()?;
+    let t_load = Instant::now();
+    let loaded_ckpt = SelectorCheckpoint::from_bytes(&ckpt_bytes, Some(&sig))?;
+    let _restored = loaded_ckpt.into_selector(SelectorConfig::default())?;
+    let checkpoint_load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let checkpoint_resume_speedup = if checkpoint_load_ms > 0.0 {
+        wal_rebuild_ms / checkpoint_load_ms
+    } else {
+        1.0
+    };
+
+    Ok(BillionScaleReport {
+        pages_indexed,
+        page_tokens_1m_window,
+        max_direct_kv_mirror_tokens,
+        df_pages_simulated,
+        df_common_bucket_count,
+        df_non_saturated,
+        df_rare_idf_weight,
+        df_common_idf_weight,
+        hierarchical_p50_ms,
+        hierarchical_p99_ms,
+        linear_p50_ms,
+        hierarchical_speedup,
+        hierarchical_recall_at_1_pct,
+        resident_soa_bytes_per_page,
+        extrapolated_1b_tokens_mib,
+        checkpoint_pages_measured,
+        checkpoint_load_ms,
+        wal_rebuild_ms,
+        checkpoint_resume_speedup,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1928,5 +2215,33 @@ mod tests {
         let j = rep.to_json();
         assert!(j.contains("\"suite\":\"direct\""));
         assert!(j.contains("\"coalesced_spans_issued\":1"));
+    }
+
+    #[test]
+    fn fb24_billion_scale_suite_invariants_and_json_schema() {
+        let cfg = MugenConfig::default_8b_8k();
+        let report = run_billion_scale_suite(&cfg, 8_192).unwrap();
+        assert_eq!(report.page_tokens_1m_window, 512);
+        assert_eq!(report.max_direct_kv_mirror_tokens, 4_194_304);
+        assert!(
+            report.df_non_saturated,
+            "F-B24: DF must not saturate at 100k pages"
+        );
+        assert!(report.df_rare_idf_weight > report.df_common_idf_weight * 5.0);
+        assert!(
+            (report.hierarchical_recall_at_1_pct - 100.0).abs() < 1e-6,
+            "F-B24: hierarchical Recall@1 must be 100%"
+        );
+        assert!(report.resident_soa_bytes_per_page <= 96);
+        assert!(report.extrapolated_1b_tokens_mib < 200.0);
+        assert!(
+            report.checkpoint_resume_speedup > 5.0,
+            "F-B24: selector.mgidx load speedup ({:.2}x) must exceed 5x",
+            report.checkpoint_resume_speedup
+        );
+        let j = report.to_json();
+        assert!(j.contains("\"suite\":\"billion\""));
+        assert!(j.contains("\"df_non_saturated\":true"));
+        assert!(j.contains("\"resident_soa_bytes_per_page\":84"));
     }
 }
