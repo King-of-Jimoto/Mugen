@@ -66,6 +66,19 @@
 | **ゼロ再計算 SSD Direct-KV コールド再開** (`#107`–`#109`) | `ring_tail.mgring` のトークン再 Prefill が必要 | **Zone 0 + Zone 2 計 `148` トークンを `prefill_evaluated_tokens = 0` で即時 KV 復元（破損時は自動 `.mgring` フォールバック）** | **再 Prefill `0` トークン** (`F-D16`–`F-D20`) |
 | **単一シーク合体 SSD Warm KV 読み出し** (`#110`–`#112`, 16 ページ × 32 層) | `512` 回個別 `seek + read + CRC32C`（`16,055 us`） | **`1` 合体 I/O スパン読み出し + ページ単位 1 回 CRC32C（`915 us`）** | **`17.55x` 高速化（`512 -> 1` I/O）** (`F-D21`–`F-D25`) |
 
+
+### 2.6 v0.4 Billion-Token 拡張定量結果（Phase 18〜22: `F-B01`〜`F-B25`）
+
+`./target/release/mugen bench --suite billion --pages 1000000` および `--pages 16384 --json` による実測結果です。
+
+| 検証項目 | 従来ベースライン (v0.3 / 線形走査) | v0.4 Billion-Token 実測値 | 達成ゲート |
+| :--- | :--- | :--- | :--- |
+| **1M 物理窓 `page_tokens` 自動調整 & 4Mi スナップショット** (`#124`–`#126`) | 固定 `64 tok/page` / 1Mi 上限 | **`512 tok/page`** / **`MID3` 16Mi ページ上限** / **`4,194,304 tok`** 上限 | `F-B01`–`F-B05` |
+| **`u32` Count-Min Sketch DF (100k ページ)** (`#128`–`#130`) | `u16` (65,535 で飽和) | **`common_df = 100,000` 非飽和** / **`rare_idf = 11.107` vs `0.050`** | `F-B06`–`F-B10` |
+| **2 段階階層セレクタ (1,000,000 ページ / ~5.12 億トークン)** (`#132`–`#134`) | 線形走査 `p50 = 54.954 ms` | **`p50 = 0.547 ms` / `p99 = 1.307 ms` (`100.55x` 高速化) / Recall@1 `100.0%`** | `F-B11`–`F-B15` |
+| **常駐 SoA RAM & 10 億トークン外挿** (`#136`–`#138`) | トークン全量 RAM 保持 (~2.5 GiB+) | **`84 B/page` 常駐 SoA → 10 億トークン @ 512 tok/page = `156.46 MiB`** | `F-B16`–`F-B20` |
+| **`selector.mgidx` コールド再開 (512 ページ @ 512 tok/page)** (`#140`–`#142`) | WAL 全文再解析 `70.026 ms` | **一括チェックポイント読込 `0.401 ms` (`174.62x` 高速化)** + 末尾差分 WAL 再生 | `F-B21`–`F-B25` |
+
 ## 3. スコープと適用境界（Mugen の守備範囲と非対象領域）
 
 1. **単一ノード / エッジ〜ワークステーション Virtual KV OS**:
@@ -84,6 +97,7 @@ bash scripts/verify_ci_gates.sh
 ./target/release/mugen bench --suite sota --tokens 65536
 ./target/release/mugen bench --suite sota --tokens 262144 --json
 ./target/release/mugen bench --suite direct --tokens 262144 --json
+./target/release/mugen bench --suite billion --pages 1000000
 
 # 3. Markdown 比較表の出力と F-W31..F-W36 スキーマ検証
 python3 examples/sota_bench_runner.py --mugen-bin ./target/release/mugen --tokens 262144

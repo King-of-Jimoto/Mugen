@@ -114,3 +114,31 @@ print(
     f"524k_startup={lz['startup_524k_us']}us, q4_1gib_slots={kvq['q4_0_slots']}, coalesced_speedup={cio['speedup']:.2f}x"
 )
 PY
+
+# Verify Billion-Token Suite v0.4 quantitative regression gate (F-B24, F-B25)
+BILLION_JSON_OUT="${TMP_ADAPTER_DIR}/billion_gate_16k.json"
+"${TARGET_DIR}/release/mugen" bench --suite billion --pages 16384 --json > "${BILLION_JSON_OUT}"
+
+python3 - "${BILLION_JSON_OUT}" << 'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    b = json.load(fh)
+
+assert b["suite"] == "billion", "F-B24 suite tag mismatch"
+assert int(b["page_tokens_1m_window"]) == 512, "F-B01/F-B24 1M window auto page_tokens must be 512"
+assert int(b["max_direct_kv_mirror_tokens"]) == 4_194_304, "F-B05/F-B24 4Mi snapshot cap mismatch"
+assert bool(b["df_non_saturated"]) is True, "F-B06/F-B24 Count-Min DF saturated at 100k pages"
+assert float(b["df_rare_idf_weight"]) > float(b["df_common_idf_weight"]) * 5.0, "F-B09/F-B24 rare IDF degraded"
+assert float(b["hierarchical_recall_at_1_pct"]) == 100.0, "F-B13/F-B24 hierarchical Recall@1 < 100%"
+assert int(b["resident_soa_bytes_per_page"]) <= 96, "F-B16/F-B24 resident SoA > 96 B/page"
+assert float(b["extrapolated_1b_tokens_mib"]) < 200.0, "F-B17/F-B24 1B-token extrapolated RAM >= 200 MiB"
+assert float(b["checkpoint_resume_speedup"]) > 5.0, "F-B23/F-B24 selector.mgidx cold-load speedup <= 5x"
+print(
+    f"F-B24/F-B25 Billion-Token gate ok: page_tokens_1m={b['page_tokens_1m_window']}, "
+    f"soa={b['resident_soa_bytes_per_page']}B/page (1B={b['extrapolated_1b_tokens_mib']:.1f}MiB), "
+    f"hier_p50={b['hierarchical_p50_ms']:.3f}ms ({b['hierarchical_speedup']:.1f}x vs linear), "
+    f"recall@1={b['hierarchical_recall_at_1_pct']:.1f}%, ckpt_speedup={b['checkpoint_resume_speedup']:.1f}x"
+)
+PY

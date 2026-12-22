@@ -229,6 +229,8 @@ pub struct MugenEngine {
     warm_page_set: HashSet<PageId>,
     warm_kv_bytes: u64,
     page_tokens_store: HashMap<PageId, Box<[TokenId]>>,
+    selector_checkpoint_used: bool,
+    selector_checkpoint_delta_pages: usize,
     disk_session: Option<DiskSessionStore>,
     preloaded_mounted_warm_pages: HashMap<PageId, Box<[u8]>>,
     ring_tail_dirty: bool,
@@ -292,6 +294,14 @@ impl MugenEngine {
             .collect()
     }
 
+    #[must_use]
+    pub fn selector_checkpoint_telemetry(&self) -> (bool, usize) {
+        (
+            self.selector_checkpoint_used,
+            self.selector_checkpoint_delta_pages,
+        )
+    }
+
     fn flush_disk_session_internal(&mut self) -> std::result::Result<(), MugenError> {
         if self.disk_session.is_none() {
             return Ok(());
@@ -309,6 +319,7 @@ impl MugenEngine {
                 self.ring_tail_dirty = false;
             }
             ds.flush()?;
+            ds.write_selector_checkpoint(&self.builtin_selector)?;
         }
         Ok(())
     }
@@ -478,6 +489,8 @@ pub unsafe extern "C" fn mugen_engine_create(
             warm_page_set: HashSet::new(),
             warm_kv_bytes: 0,
             page_tokens_store: HashMap::new(),
+            selector_checkpoint_used: false,
+            selector_checkpoint_delta_pages: 0,
             disk_session: None,
             preloaded_mounted_warm_pages: HashMap::new(),
             ring_tail_dirty: false,
@@ -588,10 +601,21 @@ pub unsafe extern "C" fn mugen_engine_open_session(
                 None => (Vec::new(), VecDeque::new(), resume_logical_start),
             };
 
-        let mut builtin_selector = BuiltinMinHashSelector::with_config(
-            SelectorConfig::for_physical_window(rust_cfg.total_window()),
-        );
-        builtin_selector.set_on_disk_backed(true);
+        let sel_cfg = SelectorConfig::for_physical_window(rust_cfg.total_window());
+        let (mut builtin_selector, ckpt_wal_offset_opt) =
+            match store.try_load_selector_checkpoint(sel_cfg.clone()) {
+                Some((mut sel, off)) => {
+                    sel.set_on_disk_backed(true);
+                    (sel, Some(off))
+                }
+                None => {
+                    let mut sel = BuiltinMinHashSelector::with_config(sel_cfg);
+                    sel.set_on_disk_backed(true);
+                    (sel, None)
+                }
+            };
+        let selector_checkpoint_used = ckpt_wal_offset_opt.is_some();
+        let mut selector_checkpoint_delta_pages = 0usize;
         let mut rollup_engine =
             RollupEngine::new(8, SalientIdfRollupSummarizer::default()).expect("fanout 8 valid");
         let mut warm_page_set = HashSet::new();
@@ -613,27 +637,36 @@ pub unsafe extern "C" fn mugen_engine_open_session(
                 warm_page_set.insert(rp.page_id);
                 any_warm = true;
             }
-            let text_opt = if rp.utf8_text.is_empty() {
-                None
-            } else {
-                Some(rp.utf8_text.as_str())
-            };
-            builtin_selector.on_page_evicted_with_text(
-                rp.page_id, &rp.tokens, text_opt, 1.0, rp.tier, rp.unix_ts,
-            );
-            if let Some((off, flen)) = store.wal_location_of(rp.page_id) {
-                builtin_selector.set_wal_location(rp.page_id, off, flen);
+            if rp.key_sketch.is_some() && rp.tier == TierState::WarmKv {
+                warm_sketch_pids.push(rp.page_id);
             }
-            if let Some(sk) = rp.key_sketch {
-                builtin_selector.attach_key_sketch(rp.page_id, sk);
-                if rp.tier == TierState::WarmKv {
-                    warm_sketch_pids.push(rp.page_id);
+            let wal_loc = store.wal_location_of(rp.page_id);
+            let needs_selector_replay = match ckpt_wal_offset_opt {
+                Some(ckpt_off) => wal_loc.map(|(off, _)| off >= ckpt_off).unwrap_or(true),
+                None => true,
+            };
+            if needs_selector_replay {
+                if selector_checkpoint_used {
+                    selector_checkpoint_delta_pages += 1;
                 }
+                let text_opt = if rp.utf8_text.is_empty() {
+                    None
+                } else {
+                    Some(rp.utf8_text.as_str())
+                };
+                builtin_selector.on_page_evicted_with_text(
+                    rp.page_id, &rp.tokens, text_opt, 1.0, rp.tier, rp.unix_ts,
+                );
+                if let Some((off, flen)) = wal_loc {
+                    builtin_selector.set_wal_location(rp.page_id, off, flen);
+                }
+                if let Some(sk) = rp.key_sketch {
+                    builtin_selector.attach_key_sketch(rp.page_id, sk);
+                }
+            } else {
+                builtin_selector.update_tier(rp.page_id, rp.tier);
             }
             rollup_engine.ingest_evicted_page(rp.page_id, rp.tokens.clone());
-            if rp.tier == TierState::ColdTok {
-                builtin_selector.attach_cold_tokens(rp.page_id, rp.tokens.clone());
-            }
         }
 
         let mut restored_key_center = RunningKeyCenter::new();
@@ -709,6 +742,8 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             warm_page_set,
             warm_kv_bytes: 0,
             page_tokens_store,
+            selector_checkpoint_used,
+            selector_checkpoint_delta_pages,
             disk_session: Some(store),
             preloaded_mounted_warm_pages: HashMap::new(),
             ring_tail_dirty: false,
@@ -4765,6 +4800,181 @@ mod tests {
             mugen_engine_destroy(mem_eng);
             mugen_engine_destroy(ssd_eng);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fb23_selector_checkpoint_delta_wal_replay_and_corrupt_fallback() {
+        let dir = std::env::temp_dir().join(format!("mugen_fb23_resume_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut cfg = std::mem::MaybeUninit::<MugenConfigC>::zeroed();
+        let mut cfg = unsafe {
+            assert_eq!(mugen_default_config(cfg.as_mut_ptr()), MugenStatus::Ok);
+            cfg.assume_init()
+        };
+        cfg.w_pin = 64;
+        cfg.w_swap = 256;
+        cfg.w_ring = 128;
+        cfg.page_tokens = 32;
+        cfg.evict_batch_pages = 1;
+
+        let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+        let weights = [0x44u8; 16];
+        let ckpt_path = dir.join("selector.mgidx");
+
+        let make_page_tokens = |page: u32| -> Vec<u32> {
+            (0..32u32)
+                .map(|k| {
+                    if page == 2 && k < 4 {
+                        88_000 + k
+                    } else if page == 10 && k < 4 {
+                        77_000 + k
+                    } else {
+                        200 + (k % 8) + page * 10
+                    }
+                })
+                .collect()
+        };
+
+        unsafe {
+            // 1. Open session, evict 8 pages, flush -> creates selector.mgidx at page 8
+            let mut eng1: *mut MugenEngine = ptr::null_mut();
+            assert_eq!(
+                mugen_engine_open_session(
+                    &cfg,
+                    c_dir.as_ptr(),
+                    weights.as_ptr(),
+                    0x7777,
+                    &mut eng1
+                ),
+                MugenStatus::Ok
+            );
+            assert_eq!(
+                mugen_engine_set_memory_limits(eng1, 0, 1 << 30),
+                MugenStatus::Ok
+            );
+            for page in 0..10u32 {
+                let toks = make_page_tokens(page);
+                let mut ev = 0u32;
+                assert_eq!(
+                    mugen_step_ring(eng1, toks.as_ptr(), 32, &mut ev, ptr::null_mut()),
+                    MugenStatus::Ok
+                );
+            }
+            assert_eq!(mugen_engine_flush_session(eng1), MugenStatus::Ok);
+            assert!(ckpt_path.exists(), "F-B23: flush must write selector.mgidx");
+            let saved_earlier_ckpt = std::fs::read(&ckpt_path).unwrap();
+
+            // Evict 4 more pages after checkpoint
+            for page in 10..14u32 {
+                let toks = make_page_tokens(page);
+                let mut ev = 0u32;
+                assert_eq!(
+                    mugen_step_ring(eng1, toks.as_ptr(), 32, &mut ev, ptr::null_mut()),
+                    MugenStatus::Ok
+                );
+            }
+            mugen_engine_destroy(eng1);
+
+            // Simulate crash after WAL append by restoring the earlier selector.mgidx
+            std::fs::write(&ckpt_path, &saved_earlier_ckpt).unwrap();
+
+            // 2. Reopen via selector.mgidx + delta WAL replay
+            let mut eng_ckpt: *mut MugenEngine = ptr::null_mut();
+            assert_eq!(
+                mugen_engine_open_session(
+                    &cfg,
+                    c_dir.as_ptr(),
+                    weights.as_ptr(),
+                    0x7777,
+                    &mut eng_ckpt
+                ),
+                MugenStatus::Ok
+            );
+            assert!(
+                (*eng_ckpt).selector_checkpoint_used,
+                "F-B23: valid selector.mgidx must be used on cold resume"
+            );
+            assert_eq!(
+                (*eng_ckpt).selector_checkpoint_delta_pages,
+                4,
+                "F-B23: exactly 4 trailing WAL pages must be delta-replayed"
+            );
+
+            let q_old = [88_000u32, 88_001, 88_002, 88_003];
+            let q_new = [77_000u32, 77_001, 77_002, 77_003];
+            let cands_ckpt_old = (*eng_ckpt).builtin_selector.select(&q_old, 8, 2000);
+            let cands_ckpt_new = (*eng_ckpt).builtin_selector.select(&q_new, 8, 2000);
+            mugen_engine_destroy(eng_ckpt);
+
+            // 3. Corrupt selector.mgidx by flipping 1 bit -> must fall back cleanly to full WAL rebuild
+            let mut bad = std::fs::read(&ckpt_path).unwrap();
+            let mid = bad.len() / 2;
+            bad[mid] ^= 0x01;
+            std::fs::write(&ckpt_path, &bad).unwrap();
+
+            let mut eng_fb: *mut MugenEngine = ptr::null_mut();
+            assert_eq!(
+                mugen_engine_open_session(
+                    &cfg,
+                    c_dir.as_ptr(),
+                    weights.as_ptr(),
+                    0x7777,
+                    &mut eng_fb
+                ),
+                MugenStatus::Ok
+            );
+            assert!(
+                !(*eng_fb).selector_checkpoint_used,
+                "F-B23: 1-bit corrupt selector.mgidx must fall back to full WAL rebuild"
+            );
+            let cands_fb_old = (*eng_fb).builtin_selector.select(&q_old, 8, 2000);
+            let cands_fb_new = (*eng_fb).builtin_selector.select(&q_new, 8, 2000);
+            mugen_engine_destroy(eng_fb);
+
+            assert_eq!(cands_ckpt_old.len(), cands_fb_old.len());
+            assert_eq!(cands_ckpt_new.len(), cands_fb_new.len());
+            assert!(!cands_ckpt_old.is_empty());
+            assert!(!cands_ckpt_new.is_empty());
+            for (a, b) in cands_ckpt_old.iter().zip(cands_fb_old.iter()) {
+                match (a, b) {
+                    (
+                        MountCandidate::RawPage {
+                            page_id: pa,
+                            score: sa,
+                        },
+                        MountCandidate::RawPage {
+                            page_id: pb,
+                            score: sb,
+                        },
+                    ) => {
+                        assert_eq!(pa, pb);
+                        assert_eq!(sa.to_bits(), sb.to_bits());
+                    }
+                    _ => panic!("expected RawPage"),
+                }
+            }
+            for (a, b) in cands_ckpt_new.iter().zip(cands_fb_new.iter()) {
+                match (a, b) {
+                    (
+                        MountCandidate::RawPage {
+                            page_id: pa,
+                            score: sa,
+                        },
+                        MountCandidate::RawPage {
+                            page_id: pb,
+                            score: sb,
+                        },
+                    ) => {
+                        assert_eq!(pa, pb);
+                        assert_eq!(sa.to_bits(), sb.to_bits());
+                    }
+                    _ => panic!("expected RawPage"),
+                }
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

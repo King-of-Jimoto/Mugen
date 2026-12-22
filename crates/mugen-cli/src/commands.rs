@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use mugen_core::config::MugenConfig;
 use mugen_core::eval::{
-    evaluate_attention_kl, run_direct_read_suite, run_needle_benchmark, run_sota_suite,
+    evaluate_attention_kl, run_billion_scale_suite, run_direct_read_suite, run_needle_benchmark,
+    run_sota_suite,
 };
 use mugen_core::manifest::{
     crc32c, open_unique_sibling_temp_inheriting_perms, read_bounded_manifest_bytes,
@@ -1226,6 +1227,7 @@ fn run_gc(tail: &[String]) -> Result<String, String> {
 fn run_bench(tail: &[String]) -> Result<String, String> {
     let mut json = false;
     let mut explicit_tokens: Option<u64> = None;
+    let mut explicit_pages: Option<usize> = None;
     let mut suite = "needle";
 
     let mut i = 0usize;
@@ -1243,13 +1245,22 @@ fn run_bench(tail: &[String]) -> Result<String, String> {
                 .map_err(|e| format!("invalid --tokens value '{v}': {e}"))?;
             explicit_tokens = Some(parsed);
             i += 2;
+        } else if arg == "--pages" {
+            let v = tail
+                .get(i + 1)
+                .ok_or_else(|| "missing value for --pages".to_string())?;
+            let parsed = v
+                .parse::<usize>()
+                .map_err(|e| format!("invalid --pages value '{v}': {e}"))?;
+            explicit_pages = Some(parsed);
+            i += 2;
         } else if arg == "--suite" {
             let v = tail
                 .get(i + 1)
                 .ok_or_else(|| "missing value for --suite".to_string())?;
-            if v != "needle" && v != "sota" && v != "direct" {
+            if v != "needle" && v != "sota" && v != "direct" && v != "billion" {
                 return Err(format!(
-                    "unsupported --suite '{v}' (expected 'needle', 'sota', or 'direct')"
+                    "unsupported --suite '{v}' (expected 'needle', 'sota', 'direct', or 'billion')"
                 ));
             }
             suite = v.as_str();
@@ -1260,6 +1271,15 @@ fn run_bench(tail: &[String]) -> Result<String, String> {
     }
 
     let cfg = MugenConfig::default_8b_8k();
+    if suite == "billion" {
+        let pages = explicit_pages.unwrap_or(16_384);
+        let billion = run_billion_scale_suite(&cfg, pages).map_err(|e| e.to_string())?;
+        return if json {
+            Ok(billion.to_json())
+        } else {
+            Ok(billion.to_human_summary())
+        };
+    }
     if suite == "direct" {
         let tokens = explicit_tokens.unwrap_or(65_536);
         let direct = run_direct_read_suite(&cfg, tokens).map_err(|e| e.to_string())?;
@@ -1937,6 +1957,20 @@ mod tests {
         ])
         .unwrap();
         assert!(direct_human.contains("Mugen Direct-Read Suite (v0.3)"));
+
+        let billion_json = run_cli(&[
+            "mugen".into(),
+            "bench".into(),
+            "--suite".into(),
+            "billion".into(),
+            "--pages".into(),
+            "8192".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(billion_json.contains("\"suite\":\"billion\""));
+        assert!(billion_json.contains("\"page_tokens_1m_window\":512"));
+        assert!(billion_json.contains("\"df_non_saturated\":true"));
 
         assert!(run_cli(&[
             "mugen".into(),

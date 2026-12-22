@@ -17,6 +17,8 @@ use mugen_core::manifest::{
     CompatibilityVerdict, ManifestIndex, MugenModelSignature, PageEntry,
 };
 use mugen_core::selector::minhash64;
+use mugen_core::selector::{BuiltinMinHashSelector, SelectorConfig};
+use mugen_core::selector_checkpoint::{SelectorCheckpoint, SELECTOR_CHECKPOINT_FILENAME};
 use mugen_core::session::{
     assemble_valid_utf8_with_carry, encode_ring_tail_bytes, read_ring_tail_file,
     read_session_config_file, RestoredRingTail, RestoredSessionPage,
@@ -750,6 +752,41 @@ impl DiskSessionStore {
     #[must_use]
     pub fn wal_write_cursor(&self) -> u64 {
         self.wal_write_cursor
+    }
+
+    #[must_use]
+    pub fn selector_checkpoint_path(&self) -> PathBuf {
+        self.session_dir.join(SELECTOR_CHECKPOINT_FILENAME)
+    }
+
+    /// Atomically persists `selector.mgidx` at the current WAL write cursor (`#141`).
+    pub fn write_selector_checkpoint(&self, selector: &BuiltinMinHashSelector) -> Result<()> {
+        let ckpt = SelectorCheckpoint::from_selector(
+            selector,
+            *self.manifest.signature(),
+            self.wal_write_cursor,
+        );
+        ckpt.write_atomic(&self.selector_checkpoint_path())
+    }
+
+    /// Attempts to load and validate `selector.mgidx` for fast cold resume (`#141`).
+    /// Returns `None` on missing, corrupt, signature-mismatched, or WAL-truncated checkpoints
+    /// so `open_session` can safely fall back to full WAL rebuild.
+    pub fn try_load_selector_checkpoint(
+        &self,
+        config: SelectorConfig,
+    ) -> Option<(BuiltinMinHashSelector, u64)> {
+        let path = self.selector_checkpoint_path();
+        let ckpt =
+            SelectorCheckpoint::read_from_path(&path, Some(self.manifest.signature())).ok()?;
+        let wal_off = ckpt.checkpoint_wal_offset;
+        if wal_off > self.wal_write_cursor
+            || ckpt.checkpoint_page_count > self.restored_pages.len() as u64
+        {
+            return None;
+        }
+        let sel = ckpt.into_selector(config).ok()?;
+        Some((sel, wal_off))
     }
 
     #[must_use]

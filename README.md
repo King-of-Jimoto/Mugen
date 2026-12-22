@@ -224,3 +224,21 @@ mugen_engine_destroy(eng);
 ```bash
 bash scripts/verify_ci_gates.sh
 ```
+
+## 8. v0.4 Billion-Token 拡張実測（`mugen bench --suite billion`）
+
+1M ネイティブ物理ウィンドウ LLM 上で 1 億〜10 億トークン規模をサブミリ秒検索・省 RAM・サブ秒コールド再開で運用するための v0.4 拡張（Phase 18〜22: `#124`〜`#144` / `F-B01`〜`F-B25`）の実測結果です。
+
+| 軸 | 内容 | 実測値 (`--release`) | ゲート |
+| :--- | :--- | :--- | :--- |
+| **1. `page_tokens` 自動調整 & Manifest v3** | 1M 窓自動サイジング + `MID3` 16Mi ページ上限 + 4Mi スナップショット | **`512 tok/page`** / **`4,194,304 tok`** 上限 | `F-B01`–`F-B05` |
+| **2. `u32` Count-Min Sketch DF** | 2 行 `u32` (256K/512K) + 100k ページ非飽和 & `f64` IDF | **`common_df = 100,000`** (非飽和) / **`rare_idf = 11.107` vs `0.050`** | `F-B06`–`F-B10` |
+| **3. 2 段階階層セレクタ (100 万ページ)** | 64 ページ `MacroBlock` + `K=4` Key Medoid + 有界アンカー転置 | **`p50 = 0.547 ms` / `p99 = 1.307 ms`** (線形 `54.95 ms` 比 **`100.55x`**) / **Recall@1 `100.0%`** | `F-B11`–`F-B15` |
+| **4. 省 RAM オンデマンド WAL + LRU** | `84 B/page` 常駐 SoA + 合体 `TokenWal` 読込 + 16 MiB LRU | **`84 B/page`** (`<= 96 B`) / **10 億トークン外挿 `156.46 MiB`** | `F-B16`–`F-B20` |
+| **5. `selector.mgidx` コールド再開** | CRC32C 保護バイナリチェックポイント + 末尾 WAL 差分再生 | **`0.401 ms`** vs WAL 再構築 `70.03 ms` (**`174.62x` 高速化**) | `F-B21`–`F-B25` |
+
+```bash
+# v0.4 Billion-Token 定量スイート（16k CI ゲート / 100万ページ検証）
+./target/release/mugen bench --suite billion --pages 16384 --json
+./target/release/mugen bench --suite billion --pages 1000000
+```

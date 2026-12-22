@@ -654,6 +654,23 @@ pub struct BuiltinMinHashSelector {
     on_disk_backed: bool,
 }
 
+/// Snapshot of all durable `BuiltinMinHashSelector` state for `selector.mgidx` checkpoints (`#140`).
+#[derive(Clone, Debug)]
+pub struct SelectorCheckpointSnapshot {
+    pub descriptors: Vec<PageDescriptor>,
+    pub wides: Vec<[u64; 32]>,
+    pub key_sketches: Vec<[u64; 2]>,
+    pub has_any_key_sketch: bool,
+    pub page_ids: Vec<PageId>,
+    pub df_table: DfTable,
+    pub macro_blocks: Vec<MacroBlockDescriptor>,
+    pub anchor_postings: SalientAnchorPostings,
+    pub hierarchical_threshold: usize,
+    pub wal_offsets: Vec<u64>,
+    pub wal_frame_lens: Vec<u32>,
+    pub on_disk_backed: bool,
+}
+
 impl Default for BuiltinMinHashSelector {
     fn default() -> Self {
         Self::with_config(SelectorConfig::default())
@@ -698,6 +715,79 @@ impl BuiltinMinHashSelector {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.descriptors.is_empty()
+    }
+
+    /// Exports the compact durable selector state for `selector.mgidx` serialization (`#140`).
+    #[must_use]
+    pub fn export_checkpoint_snapshot(&self) -> SelectorCheckpointSnapshot {
+        SelectorCheckpointSnapshot {
+            descriptors: self.descriptors.clone(),
+            wides: self.wides.clone(),
+            key_sketches: self.key_sketches.clone(),
+            has_any_key_sketch: self.has_any_key_sketch,
+            page_ids: self.page_ids.clone(),
+            df_table: self.df_table.clone(),
+            macro_blocks: self.macro_blocks.clone(),
+            anchor_postings: self.anchor_postings.clone(),
+            hierarchical_threshold: self.hierarchical_threshold,
+            wal_offsets: self.wal_offsets.clone(),
+            wal_frame_lens: self.wal_frame_lens.clone(),
+            on_disk_backed: self.on_disk_backed,
+        }
+    }
+
+    /// Reconstructs a `BuiltinMinHashSelector` directly from a verified `SelectorCheckpointSnapshot`.
+    pub fn from_checkpoint_snapshot(
+        config: SelectorConfig,
+        snap: SelectorCheckpointSnapshot,
+    ) -> crate::error::Result<Self> {
+        let n = snap.page_ids.len();
+        if n != snap.descriptors.len()
+            || n != snap.wides.len()
+            || n != snap.key_sketches.len()
+            || n != snap.wal_offsets.len()
+            || n != snap.wal_frame_lens.len()
+        {
+            return Err(crate::error::MugenError::CorruptRecord(
+                "selector checkpoint SoA length mismatch".into(),
+            ));
+        }
+        let mut index = HashMap::with_capacity(n);
+        for (i, &pid) in snap.page_ids.iter().enumerate() {
+            if index.insert(pid, i).is_some() {
+                return Err(crate::error::MugenError::CorruptRecord(format!(
+                    "duplicate page_id {pid} in selector checkpoint"
+                )));
+            }
+        }
+        let aux = vec![
+            PageAux {
+                features: Box::new([]),
+                numeric_hashes: Box::new([]),
+                tokens: Box::new([]),
+                cold_tokens: None,
+            };
+            n
+        ];
+        Ok(Self {
+            config,
+            descriptors: snap.descriptors,
+            wides: snap.wides,
+            key_sketches: snap.key_sketches,
+            has_any_key_sketch: snap.has_any_key_sketch,
+            aux,
+            page_ids: snap.page_ids,
+            index,
+            orphan_cold_tokens: HashMap::new(),
+            orphan_key_sketches: HashMap::new(),
+            df_table: snap.df_table,
+            macro_blocks: snap.macro_blocks,
+            anchor_postings: snap.anchor_postings,
+            hierarchical_threshold: snap.hierarchical_threshold,
+            wal_offsets: snap.wal_offsets,
+            wal_frame_lens: snap.wal_frame_lens,
+            on_disk_backed: snap.on_disk_backed,
+        })
     }
 
     pub fn attach_cold_tokens(&mut self, page_id: PageId, tokens: Vec<TokenId>) {

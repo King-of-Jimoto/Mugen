@@ -300,6 +300,36 @@ impl SalientAnchorPostings {
         self.saturated_keys
     }
 
+    /// Exports all posting entries sorted by `anchor_hash` ascending for deterministic serialization.
+    #[must_use]
+    pub fn export_sorted_entries(&self) -> Vec<(u64, AnchorPostingEntry)> {
+        let mut out: Vec<(u64, AnchorPostingEntry)> =
+            self.entries.iter().map(|(&k, v)| (k, v.clone())).collect();
+        out.sort_unstable_by_key(|(k, _)| *k);
+        out
+    }
+
+    /// Rebuilds `SalientAnchorPostings` from validated checkpoint entries.
+    #[must_use]
+    pub fn from_entries(
+        max_posting_len: usize,
+        raw_entries: Vec<(u64, AnchorPostingEntry)>,
+    ) -> Self {
+        let mut entries = HashMap::with_capacity(raw_entries.len());
+        let mut saturated_keys = 0usize;
+        for (k, v) in raw_entries {
+            if matches!(v, AnchorPostingEntry::Saturated) {
+                saturated_keys += 1;
+            }
+            entries.insert(k, v);
+        }
+        Self {
+            entries,
+            max_posting_len: max_posting_len.max(1),
+            saturated_keys,
+        }
+    }
+
     #[must_use]
     pub fn total_posting_elements(&self) -> usize {
         self.entries
