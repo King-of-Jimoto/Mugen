@@ -30,6 +30,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -48,10 +49,13 @@ struct CliOptions {
     uint16_t page_tokens = 64;
     uint8_t quant_type = MUGEN_QUANT_Q8_0;  // 0=FP16, 1=BF16, 2=Q8_0, 3=Q4_0 (`D53-R2-1`)
     uint16_t head_dim_override = 0;
-    float rope_freq_base = 10000.0f;
-    float rope_freq_scale = 1.0f;
-    bool rope_freq_base_set = false;
-    bool rope_freq_scale_set = false;
+    mugen::llamacpp::LlamaKvCacheType cache_type_k = mugen::llamacpp::LlamaKvCacheType::F16;
+    mugen::llamacpp::LlamaKvCacheType cache_type_v = mugen::llamacpp::LlamaKvCacheType::F16;
+    mugen::llamacpp::LlamaFlashAttnMode flash_attn_mode = mugen::llamacpp::LlamaFlashAttnMode::Auto;
+    mugen::llamacpp::DirectRopeYarnConfig rope_yarn{};
+    bool kv_budget_mib_set = false;
+    uint32_t kv_budget_mib = 0;
+    bool direct_first = false;
     bool allow_yarn_redecode_fallback = false;
     bool elastic_direct_borrow = true;
     int32_t n_gpu_layers = 99;
@@ -78,8 +82,20 @@ void print_usage(const char* prog) {
         "  --page-tokens <N>      Tokens per KV page, power-of-two >= 32 (default: 64)\n"
         "  --quant <type>         Warm KV quantization: fp16, bf16, q8_0, q4_0 (default: q8_0)\n"
         "  --head-dim <N>         Override per-head K/V dimension (auto-detected by default)\n"
+        "  --cache-type-k <type>  llama.cpp K cache type: f16, bf16, q8_0, q4_0 (default: f16)\n"
+        "  --cache-type-v <type>  llama.cpp V cache type: f16, bf16, q8_0, q4_0 (default: f16)\n"
+        "  --flash-attn <mode>    Flash Attention mode: auto, on, off (default: auto)\n"
         "  --rope-freq-base <F>   Override RoPE theta base on both llama.cpp and Mugen\n"
         "  --rope-freq-scale <F>  Override RoPE frequency scale on both llama.cpp and Mugen\n"
+        "  --rope-scaling <mode>  RoPE scaling: unspecified, none, linear, yarn\n"
+        "  --yarn-factor <F>      YaRN context extension factor (> 0, auto-sets freq_scale = 1/F)\n"
+        "  --yarn-orig-ctx <N>    YaRN original pre-training context size\n"
+        "  --yarn-ext-factor <F>  YaRN extrapolation mix factor (>= 0)\n"
+        "  --yarn-attn-factor <F> YaRN attention magnitude scaling factor (> 0)\n"
+        "  --yarn-beta-fast <F>   YaRN high-frequency boundary beta_fast (default: 32.0)\n"
+        "  --yarn-beta-slow <F>   YaRN low-frequency boundary beta_slow (default: 1.0)\n"
+        "  --kv-budget-mib <MiB>  Auto-size physical window W from target KV VRAM budget in MiB\n"
+        "  --direct-first         Maximize direct-read ring capacity inside --kv-budget-mib\n"
         "  --ngl <N>              GPU offloaded layers (default: 99)\n"
         "  --temp <F>             Sampling temperature, <= 0 for greedy (default: 0.0)\n",
         prog);
@@ -209,20 +225,96 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             if (!parse_u16_checked("--head-dim", need_val("--head-dim"), opt.head_dim_override)) {
                 return false;
             }
+        } else if (a == "--cache-type-k" || a == "-ctk") {
+            const char* raw = need_val("--cache-type-k");
+            if (!mugen::llamacpp::parse_llama_kv_cache_type(raw, opt.cache_type_k)) {
+                std::fprintf(stderr, "Unsupported --cache-type-k: %s (expected f16, bf16, q8_0, q4_0)\n", raw);
+                return false;
+            }
+        } else if (a == "--cache-type-v" || a == "-ctv") {
+            const char* raw = need_val("--cache-type-v");
+            if (!mugen::llamacpp::parse_llama_kv_cache_type(raw, opt.cache_type_v)) {
+                std::fprintf(stderr, "Unsupported --cache-type-v: %s (expected f16, bf16, q8_0, q4_0)\n", raw);
+                return false;
+            }
+        } else if (a == "--flash-attn" || a == "-fa") {
+            const char* raw = need_val("--flash-attn");
+            if (!mugen::llamacpp::parse_llama_flash_attn_mode(raw, opt.flash_attn_mode)) {
+                std::fprintf(stderr, "Unsupported --flash-attn: %s (expected auto, on, off)\n", raw);
+                return false;
+            }
         } else if (a == "--rope-freq-base") {
-            if (!parse_f32_checked("--rope-freq-base", need_val("--rope-freq-base"), opt.rope_freq_base) ||
-                opt.rope_freq_base <= 0.0f) {
+            if (!parse_f32_checked("--rope-freq-base", need_val("--rope-freq-base"), opt.rope_yarn.freq_base) ||
+                opt.rope_yarn.freq_base <= 0.0f) {
                 std::fprintf(stderr, "Invalid --rope-freq-base (must be finite and > 0)\n");
                 return false;
             }
-            opt.rope_freq_base_set = true;
+            opt.rope_yarn.freq_base_set = true;
         } else if (a == "--rope-freq-scale") {
-            if (!parse_f32_checked("--rope-freq-scale", need_val("--rope-freq-scale"), opt.rope_freq_scale) ||
-                opt.rope_freq_scale <= 0.0f) {
+            if (!parse_f32_checked("--rope-freq-scale", need_val("--rope-freq-scale"), opt.rope_yarn.freq_scale) ||
+                opt.rope_yarn.freq_scale <= 0.0f) {
                 std::fprintf(stderr, "Invalid --rope-freq-scale (must be finite and > 0)\n");
                 return false;
             }
-            opt.rope_freq_scale_set = true;
+            opt.rope_yarn.freq_scale_set = true;
+        } else if (a == "--rope-scaling") {
+            const char* raw = need_val("--rope-scaling");
+            if (!mugen::llamacpp::parse_llama_rope_scaling_mode(raw, opt.rope_yarn.scaling_mode)) {
+                std::fprintf(stderr, "Unsupported --rope-scaling: %s (expected unspecified, none, linear, yarn)\n", raw);
+                return false;
+            }
+        } else if (a == "--yarn-factor") {
+            if (!parse_f32_checked("--yarn-factor", need_val("--yarn-factor"), opt.rope_yarn.yarn_factor) ||
+                opt.rope_yarn.yarn_factor <= 0.0f) {
+                std::fprintf(stderr, "Invalid --yarn-factor (must be finite and > 0)\n");
+                return false;
+            }
+            opt.rope_yarn.yarn_factor_set = true;
+        } else if (a == "--yarn-orig-ctx") {
+            if (!parse_u32_checked("--yarn-orig-ctx", need_val("--yarn-orig-ctx"), opt.rope_yarn.yarn_orig_ctx) ||
+                opt.rope_yarn.yarn_orig_ctx == 0u) {
+                std::fprintf(stderr, "Invalid --yarn-orig-ctx (must be > 0)\n");
+                return false;
+            }
+            opt.rope_yarn.yarn_orig_ctx_set = true;
+        } else if (a == "--yarn-ext-factor") {
+            if (!parse_f32_checked("--yarn-ext-factor", need_val("--yarn-ext-factor"), opt.rope_yarn.yarn_ext_factor) ||
+                opt.rope_yarn.yarn_ext_factor < 0.0f) {
+                std::fprintf(stderr, "Invalid --yarn-ext-factor (must be finite and >= 0)\n");
+                return false;
+            }
+            opt.rope_yarn.yarn_ext_factor_set = true;
+        } else if (a == "--yarn-attn-factor") {
+            if (!parse_f32_checked("--yarn-attn-factor", need_val("--yarn-attn-factor"), opt.rope_yarn.yarn_attn_factor) ||
+                opt.rope_yarn.yarn_attn_factor <= 0.0f) {
+                std::fprintf(stderr, "Invalid --yarn-attn-factor (must be finite and > 0)\n");
+                return false;
+            }
+            opt.rope_yarn.yarn_attn_factor_set = true;
+        } else if (a == "--yarn-beta-fast") {
+            if (!parse_f32_checked("--yarn-beta-fast", need_val("--yarn-beta-fast"), opt.rope_yarn.yarn_beta_fast) ||
+                opt.rope_yarn.yarn_beta_fast <= 0.0f) {
+                std::fprintf(stderr, "Invalid --yarn-beta-fast (must be finite and > 0)\n");
+                return false;
+            }
+            opt.rope_yarn.yarn_beta_fast_set = true;
+        } else if (a == "--yarn-beta-slow") {
+            if (!parse_f32_checked("--yarn-beta-slow", need_val("--yarn-beta-slow"), opt.rope_yarn.yarn_beta_slow) ||
+                opt.rope_yarn.yarn_beta_slow <= 0.0f) {
+                std::fprintf(stderr, "Invalid --yarn-beta-slow (must be finite and > 0)\n");
+                return false;
+            }
+            opt.rope_yarn.yarn_beta_slow_set = true;
+        } else if (a == "--kv-budget-mib") {
+            if (!parse_u32_checked("--kv-budget-mib", need_val("--kv-budget-mib"), opt.kv_budget_mib) ||
+                opt.kv_budget_mib == 0u) {
+                std::fprintf(stderr, "Invalid --kv-budget-mib (must be > 0)\n");
+                return false;
+            }
+            opt.kv_budget_mib_set = true;
+        } else if (a == "--direct-first") {
+            opt.direct_first = true;
+            opt.elastic_direct_borrow = true;
         } else if (a == "--allow-yarn-redecode-fallback") {
             opt.allow_yarn_redecode_fallback = true;
         } else if (a == "--no-elastic-direct") {
@@ -244,7 +336,64 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         std::fprintf(stderr, "Error: --model <model.gguf> is required.\n");
         return false;
     }
+    std::string fa_err;
+    if (!mugen::llamacpp::validate_kv_cache_flash_attn_compat(
+            opt.cache_type_k, opt.cache_type_v, opt.flash_attn_mode, &fa_err)) {
+        std::fprintf(stderr, "Error: %s\n", fa_err.c_str());
+        return false;
+    }
     return true;
+}
+
+template <typename T, typename = void>
+struct HasFlashAttnTypeField : std::false_type {};
+
+template <typename T>
+struct HasFlashAttnTypeField<T, std::void_t<decltype(std::declval<T&>().flash_attn_type)>>
+    : std::true_type {};
+
+template <typename ParamsT>
+void apply_flash_attn_compat(ParamsT& cparams, mugen::llamacpp::LlamaFlashAttnMode eff_mode) noexcept {
+    if constexpr (HasFlashAttnTypeField<ParamsT>::value) {
+        using FaEnum = std::decay_t<decltype(cparams.flash_attn_type)>;
+        if (eff_mode == mugen::llamacpp::LlamaFlashAttnMode::On) {
+            cparams.flash_attn_type = static_cast<FaEnum>(1);
+        } else if (eff_mode == mugen::llamacpp::LlamaFlashAttnMode::Off) {
+            cparams.flash_attn_type = static_cast<FaEnum>(0);
+        } else {
+            cparams.flash_attn_type = static_cast<FaEnum>(-1);
+        }
+    } else {
+        cparams.flash_attn = (eff_mode != mugen::llamacpp::LlamaFlashAttnMode::Off);
+    }
+}
+
+ggml_type to_ggml_kv_cache_type(mugen::llamacpp::LlamaKvCacheType t) noexcept {
+    switch (t) {
+        case mugen::llamacpp::LlamaKvCacheType::F16:
+            return GGML_TYPE_F16;
+        case mugen::llamacpp::LlamaKvCacheType::BF16:
+            return GGML_TYPE_BF16;
+        case mugen::llamacpp::LlamaKvCacheType::Q8_0:
+            return GGML_TYPE_Q8_0;
+        case mugen::llamacpp::LlamaKvCacheType::Q4_0:
+            return GGML_TYPE_Q4_0;
+    }
+    return GGML_TYPE_F16;
+}
+
+llama_rope_scaling_type to_llama_rope_scaling_type(mugen::llamacpp::LlamaRopeScalingMode m) noexcept {
+    switch (m) {
+        case mugen::llamacpp::LlamaRopeScalingMode::Unspecified:
+            return LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED;
+        case mugen::llamacpp::LlamaRopeScalingMode::None:
+            return LLAMA_ROPE_SCALING_TYPE_NONE;
+        case mugen::llamacpp::LlamaRopeScalingMode::Linear:
+            return LLAMA_ROPE_SCALING_TYPE_LINEAR;
+        case mugen::llamacpp::LlamaRopeScalingMode::Yarn:
+            return LLAMA_ROPE_SCALING_TYPE_YARN;
+    }
+    return LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED;
 }
 
 uint64_t fnv1a64_update(uint64_t h, const void* data, size_t len) noexcept {
@@ -645,14 +794,14 @@ int main(int argc, char** argv) {
                         model, scale_type_key.c_str(), scale_type_buf, sizeof(scale_type_buf)) > 0) {
                     model_rope_scaling_meta = scale_type_buf;
                 }
-                if (!opt.rope_freq_base_set) {
+                if (!opt.rope_yarn.freq_base_set) {
                     const std::string key = arch + ".rope.freq_base";
                     char val_buf[64] = {0};
                     if (llama_model_meta_val_str(model, key.c_str(), val_buf, sizeof(val_buf)) > 0) {
                         try {
                             const float meta_base = std::stof(val_buf);
                             if (std::isfinite(meta_base) && meta_base > 0.0f) {
-                                opt.rope_freq_base = meta_base;
+                                opt.rope_yarn.freq_base = meta_base;
                             }
                         } catch (...) {
                         }
@@ -660,15 +809,36 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (!opt.rope_freq_scale_set) {
+
+        const uint32_t model_ctx_train =
+            static_cast<uint32_t>(std::max<int32_t>(0, llama_model_n_ctx_train(model)));
+        std::string rope_err;
+        if (!mugen::llamacpp::resolve_and_validate_rope_yarn_config(
+                opt.rope_yarn, model_ctx_train, model_rope_scaling_meta, &rope_err)) {
+            throw std::runtime_error(rope_err);
+        }
+        if (!opt.rope_yarn.freq_scale_set) {
             const float train_scale = llama_model_rope_freq_scale_train(model);
             if (std::isfinite(train_scale) && train_scale > 0.0f) {
-                opt.rope_freq_scale = train_scale;
+                opt.rope_yarn.freq_scale = train_scale;
             }
         }
 
-        mcfg.rope_freq_base = opt.rope_freq_base;
-        mcfg.rope_freq_scale = opt.rope_freq_scale;
+        mcfg.rope_freq_base = opt.rope_yarn.freq_base;
+        mcfg.rope_freq_scale = opt.rope_yarn.freq_scale;
+
+        if (opt.kv_budget_mib_set) {
+            const uint64_t budget_bytes =
+                static_cast<uint64_t>(opt.kv_budget_mib) * 1024ULL * 1024ULL;
+            mcfg = mugen::llamacpp::recommend_config_for_llamacpp_kv_budget(
+                mcfg,
+                budget_bytes,
+                opt.cache_type_k,
+                opt.cache_type_v,
+                opt.direct_first,
+                opt.w_pin);
+            mcfg.evict_batch_pages = 1;
+        }
 
         const uint32_t physical_window = mcfg.w_pin + mcfg.w_swap + mcfg.w_ring;
 
@@ -676,18 +846,35 @@ int main(int argc, char** argv) {
         cparams.n_ctx = physical_window;
         cparams.n_batch = opt.n_batch;
         cparams.n_ubatch = opt.n_batch;
-        // Devin D53-6, D53-R2-3 & D53-R3-1: Forward RoPE overrides while preserving the GGUF model's native
-        // scaling algorithm (such as YaRN!), promoting `rope_scaling_type` to `LINEAR` ONLY when an unscaled
-        // (`none` / unspecified) GGUF model is given a non-unit `--rope-freq-scale != 1.0f`!
-        if (opt.rope_freq_base_set) {
-            cparams.rope_freq_base = opt.rope_freq_base;
+        cparams.type_k = to_ggml_kv_cache_type(opt.cache_type_k);
+        cparams.type_v = to_ggml_kv_cache_type(opt.cache_type_v);
+        const auto eff_fa = mugen::llamacpp::effective_flash_attn_mode(
+            opt.cache_type_k, opt.cache_type_v, opt.flash_attn_mode);
+        apply_flash_attn_compat(cparams, eff_fa);
+
+        if (opt.rope_yarn.scaling_mode != mugen::llamacpp::LlamaRopeScalingMode::Unspecified) {
+            cparams.rope_scaling_type = to_llama_rope_scaling_type(opt.rope_yarn.scaling_mode);
         }
-        if (opt.rope_freq_scale_set) {
-            cparams.rope_freq_scale = opt.rope_freq_scale;
-            if (mugen::llamacpp::should_force_linear_rope_scaling(
-                    model_rope_scaling_meta, opt.rope_freq_scale_set, opt.rope_freq_scale)) {
-                cparams.rope_scaling_type = LLAMA_ROPE_SCALING_TYPE_LINEAR;
-            }
+        if (opt.rope_yarn.freq_base_set) {
+            cparams.rope_freq_base = opt.rope_yarn.freq_base;
+        }
+        if (opt.rope_yarn.freq_scale_set) {
+            cparams.rope_freq_scale = opt.rope_yarn.freq_scale;
+        }
+        if (opt.rope_yarn.yarn_ext_factor_set) {
+            cparams.yarn_ext_factor = opt.rope_yarn.yarn_ext_factor;
+        }
+        if (opt.rope_yarn.yarn_attn_factor_set) {
+            cparams.yarn_attn_factor = opt.rope_yarn.yarn_attn_factor;
+        }
+        if (opt.rope_yarn.yarn_beta_fast_set) {
+            cparams.yarn_beta_fast = opt.rope_yarn.yarn_beta_fast;
+        }
+        if (opt.rope_yarn.yarn_beta_slow_set) {
+            cparams.yarn_beta_slow = opt.rope_yarn.yarn_beta_slow;
+        }
+        if (opt.rope_yarn.yarn_orig_ctx_set) {
+            cparams.yarn_orig_ctx = static_cast<int32_t>(opt.rope_yarn.yarn_orig_ctx);
         }
         ctx = llama_init_from_model(model, cparams);
         if (ctx == nullptr) {

@@ -7,6 +7,7 @@
 #include "mugen.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -509,6 +510,335 @@ inline mugen_config_c_t recommend_config_for_kv_budget(
     out.w_swap = swap_p * pt;
     out.w_ring = ring_p * pt;
     out.sink_tokens = std::min<uint32_t>((base_geom.sink_tokens > 0u) ? base_geom.sink_tokens : 16u, out.w_pin);
+    out.evict_batch_pages = std::min<uint32_t>(std::max<uint32_t>(1u, ring_p / 8u), 8u);
+    return out;
+}
+
+// ============================================================================
+// Phase 15 (#104, #105, #106; F-D11..F-D15):
+// llama.cpp KV Cache Quantization, Flash Attention, RoPE/YaRN Direct Scaling,
+// and Asymmetric K/V VRAM Budget Direct-First Window Sizing
+// ============================================================================
+
+enum class LlamaKvCacheType : uint8_t {
+    F16 = 0,
+    BF16 = 1,
+    Q8_0 = 2,
+    Q4_0 = 3,
+};
+
+enum class LlamaFlashAttnMode : uint8_t {
+    Auto = 0,
+    On = 1,
+    Off = 2,
+};
+
+inline std::string ascii_lower_trimmed(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (char ch : raw) {
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
+            out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+        }
+    }
+    return out;
+}
+
+inline const char* llama_kv_cache_type_name(LlamaKvCacheType t) noexcept {
+    switch (t) {
+        case LlamaKvCacheType::F16:
+            return "f16";
+        case LlamaKvCacheType::BF16:
+            return "bf16";
+        case LlamaKvCacheType::Q8_0:
+            return "q8_0";
+        case LlamaKvCacheType::Q4_0:
+            return "q4_0";
+    }
+    return "f16";
+}
+
+inline bool is_quantized_kv_cache_type(LlamaKvCacheType t) noexcept {
+    return t == LlamaKvCacheType::Q8_0 || t == LlamaKvCacheType::Q4_0;
+}
+
+inline bool parse_llama_kv_cache_type(const std::string& raw, LlamaKvCacheType& out) noexcept {
+    const std::string s = ascii_lower_trimmed(raw);
+    if (s == "f16" || s == "fp16") {
+        out = LlamaKvCacheType::F16;
+        return true;
+    }
+    if (s == "bf16") {
+        out = LlamaKvCacheType::BF16;
+        return true;
+    }
+    if (s == "q8_0" || s == "q8") {
+        out = LlamaKvCacheType::Q8_0;
+        return true;
+    }
+    if (s == "q4_0" || s == "q4") {
+        out = LlamaKvCacheType::Q4_0;
+        return true;
+    }
+    return false;
+}
+
+inline bool parse_llama_flash_attn_mode(const std::string& raw, LlamaFlashAttnMode& out) noexcept {
+    const std::string s = ascii_lower_trimmed(raw);
+    if (s == "auto") {
+        out = LlamaFlashAttnMode::Auto;
+        return true;
+    }
+    if (s == "on" || s == "true" || s == "1" || s == "enabled") {
+        out = LlamaFlashAttnMode::On;
+        return true;
+    }
+    if (s == "off" || s == "false" || s == "0" || s == "disabled") {
+        out = LlamaFlashAttnMode::Off;
+        return true;
+    }
+    return false;
+}
+
+inline LlamaFlashAttnMode effective_flash_attn_mode(
+    LlamaKvCacheType type_k,
+    LlamaKvCacheType type_v,
+    LlamaFlashAttnMode fa_mode) noexcept {
+    (void)type_k;
+    if (fa_mode == LlamaFlashAttnMode::Auto && is_quantized_kv_cache_type(type_v)) {
+        return LlamaFlashAttnMode::On;
+    }
+    return fa_mode;
+}
+
+inline bool validate_kv_cache_flash_attn_compat(
+    LlamaKvCacheType type_k,
+    LlamaKvCacheType type_v,
+    LlamaFlashAttnMode fa_mode,
+    std::string* out_err = nullptr) {
+    (void)type_k;
+    if (is_quantized_kv_cache_type(type_v) && fa_mode == LlamaFlashAttnMode::Off) {
+        if (out_err != nullptr) {
+            *out_err = std::string("quantized V cache (") + llama_kv_cache_type_name(type_v) +
+                       ") requires Flash Attention (--flash-attn auto|on); --flash-attn off is unsupported";
+        }
+        return false;
+    }
+    return true;
+}
+
+/// Exact ggml KV cache bytes per token per layer for a single tensor (K or V):
+///   F16 / BF16 : 64 B per 32-element block
+///   Q8_0       : 34 B per 32-element block (2B fp16 scale + 32B int8 quants)
+///   Q4_0       : 18 B per 32-element block (2B fp16 scale + 16B nibbles)
+inline uint64_t kv_cache_bytes_per_token_per_layer_single_tensor(
+    LlamaKvCacheType t,
+    uint16_t n_head_kv,
+    uint16_t head_dim) noexcept {
+    const uint64_t elems = static_cast<uint64_t>(n_head_kv) * static_cast<uint64_t>(head_dim);
+    if (elems == 0ULL) {
+        return 0ULL;
+    }
+    const uint64_t groups = (elems + 31ULL) / 32ULL;
+    uint64_t block_bytes = 64ULL;
+    switch (t) {
+        case LlamaKvCacheType::F16:
+        case LlamaKvCacheType::BF16:
+            block_bytes = 64ULL;
+            break;
+        case LlamaKvCacheType::Q8_0:
+            block_bytes = 34ULL;
+            break;
+        case LlamaKvCacheType::Q4_0:
+            block_bytes = 18ULL;
+            break;
+    }
+    return groups * block_bytes;
+}
+
+enum class LlamaRopeScalingMode : int8_t {
+    Unspecified = -1,
+    None = 0,
+    Linear = 1,
+    Yarn = 2,
+};
+
+struct DirectRopeYarnConfig {
+    LlamaRopeScalingMode scaling_mode = LlamaRopeScalingMode::Unspecified;
+    bool freq_base_set = false;
+    float freq_base = 10000.0f;
+    bool freq_scale_set = false;
+    float freq_scale = 1.0f;
+    bool yarn_factor_set = false;
+    float yarn_factor = 1.0f;
+    bool yarn_orig_ctx_set = false;
+    uint32_t yarn_orig_ctx = 0;
+    bool yarn_ext_factor_set = false;
+    float yarn_ext_factor = -1.0f;
+    bool yarn_attn_factor_set = false;
+    float yarn_attn_factor = 1.0f;
+    bool yarn_beta_fast_set = false;
+    float yarn_beta_fast = 32.0f;
+    bool yarn_beta_slow_set = false;
+    float yarn_beta_slow = 1.0f;
+};
+
+inline bool parse_llama_rope_scaling_mode(
+    const std::string& raw,
+    LlamaRopeScalingMode& out) noexcept {
+    const std::string s = ascii_lower_trimmed(raw);
+    if (s == "unspecified" || s == "auto") {
+        out = LlamaRopeScalingMode::Unspecified;
+        return true;
+    }
+    if (s == "none") {
+        out = LlamaRopeScalingMode::None;
+        return true;
+    }
+    if (s == "linear") {
+        out = LlamaRopeScalingMode::Linear;
+        return true;
+    }
+    if (s == "yarn") {
+        out = LlamaRopeScalingMode::Yarn;
+        return true;
+    }
+    return false;
+}
+
+inline bool resolve_and_validate_rope_yarn_config(
+    DirectRopeYarnConfig& cfg,
+    uint32_t model_n_ctx_train,
+    const std::string& model_rope_scaling_meta,
+    std::string* out_err = nullptr) {
+    auto fail = [&](const char* msg) -> bool {
+        if (out_err != nullptr) {
+            *out_err = msg;
+        }
+        return false;
+    };
+
+    if (cfg.freq_base_set && (!std::isfinite(cfg.freq_base) || cfg.freq_base <= 0.0f)) {
+        return fail("rope_freq_base must be finite and > 0");
+    }
+    if (cfg.freq_scale_set && (!std::isfinite(cfg.freq_scale) || cfg.freq_scale <= 0.0f)) {
+        return fail("rope_freq_scale must be finite and > 0");
+    }
+    if (cfg.yarn_factor_set && (!std::isfinite(cfg.yarn_factor) || cfg.yarn_factor <= 0.0f)) {
+        return fail("yarn_factor must be finite and > 0");
+    }
+    if (cfg.yarn_attn_factor_set &&
+        (!std::isfinite(cfg.yarn_attn_factor) || cfg.yarn_attn_factor <= 0.0f)) {
+        return fail("yarn_attn_factor must be finite and > 0");
+    }
+    if (!std::isfinite(cfg.yarn_beta_fast) || cfg.yarn_beta_fast <= 0.0f ||
+        !std::isfinite(cfg.yarn_beta_slow) || cfg.yarn_beta_slow <= 0.0f ||
+        cfg.yarn_beta_fast <= cfg.yarn_beta_slow) {
+        return fail("yarn_beta_fast and yarn_beta_slow must be finite, > 0, and beta_fast > beta_slow");
+    }
+    if (cfg.yarn_ext_factor_set &&
+        (!std::isfinite(cfg.yarn_ext_factor) || cfg.yarn_ext_factor < 0.0f)) {
+        return fail("explicit yarn_ext_factor must be finite and >= 0");
+    }
+    if (cfg.yarn_orig_ctx_set && cfg.yarn_orig_ctx == 0u) {
+        return fail("explicit yarn_orig_ctx must be > 0");
+    }
+
+    if (cfg.yarn_factor_set && cfg.freq_scale_set) {
+        if (std::fabs(cfg.freq_scale * cfg.yarn_factor - 1.0f) > 1e-3f) {
+            return fail("contradictory --rope-freq-scale and --yarn-factor (product must equal 1.0)");
+        }
+    } else if (cfg.yarn_factor_set && !cfg.freq_scale_set) {
+        cfg.freq_scale = 1.0f / cfg.yarn_factor;
+        cfg.freq_scale_set = true;
+    }
+
+    if (cfg.scaling_mode == LlamaRopeScalingMode::Unspecified) {
+        if (cfg.yarn_factor_set || cfg.yarn_ext_factor_set || cfg.yarn_attn_factor_set ||
+            cfg.yarn_orig_ctx_set || cfg.yarn_beta_fast_set || cfg.yarn_beta_slow_set) {
+            cfg.scaling_mode = LlamaRopeScalingMode::Yarn;
+        } else if (should_force_linear_rope_scaling(
+                       model_rope_scaling_meta, cfg.freq_scale_set, cfg.freq_scale)) {
+            cfg.scaling_mode = LlamaRopeScalingMode::Linear;
+        }
+    }
+
+    if (cfg.scaling_mode == LlamaRopeScalingMode::Yarn &&
+        !cfg.yarn_orig_ctx_set &&
+        model_n_ctx_train > 0u) {
+        cfg.yarn_orig_ctx = model_n_ctx_train;
+        cfg.yarn_orig_ctx_set = true;
+    }
+    return true;
+}
+
+/// Computes a validated 3-zone `mugen_config_c_t` sized to fit `target_kv_vram_bytes`
+/// accounting for asymmetric `llama.cpp` K/V cache quantization (`type_k`, `type_v`)
+/// and optional `--direct-first` Zone 2 maximization (`#106`, `F-D15`).
+inline mugen_config_c_t recommend_config_for_llamacpp_kv_budget(
+    const mugen_config_c_t& base_geom,
+    uint64_t target_kv_vram_bytes,
+    LlamaKvCacheType type_k,
+    LlamaKvCacheType type_v,
+    bool direct_first,
+    uint32_t min_pin_tokens = 256u) {
+    if (base_geom.n_layer == 0u || base_geom.n_head_kv == 0u ||
+        base_geom.head_dim < 32u || (base_geom.head_dim % 32u) != 0u ||
+        base_geom.page_tokens < 32u ||
+        (base_geom.page_tokens & (base_geom.page_tokens - 1u)) != 0u) {
+        throw MugenException(
+            "invalid geometry for recommend_config_for_llamacpp_kv_budget",
+            MUGEN_ERR_INVALID_CONFIG);
+    }
+
+    const uint32_t pt = base_geom.page_tokens;
+    const uint64_t k_b =
+        kv_cache_bytes_per_token_per_layer_single_tensor(type_k, base_geom.n_head_kv, base_geom.head_dim);
+    const uint64_t v_b =
+        kv_cache_bytes_per_token_per_layer_single_tensor(type_v, base_geom.n_head_kv, base_geom.head_dim);
+    const uint64_t per_tok_layer = k_b + v_b;
+    if (per_tok_layer == 0ULL ||
+        static_cast<uint64_t>(base_geom.n_layer) >
+            std::numeric_limits<uint64_t>::max() / per_tok_layer) {
+        throw MugenException("KV cache layer byte product overflow", MUGEN_ERR_INVALID_CONFIG);
+    }
+    const uint64_t per_tok_bytes = per_tok_layer * static_cast<uint64_t>(base_geom.n_layer);
+    if (static_cast<uint64_t>(pt) > std::numeric_limits<uint64_t>::max() / per_tok_bytes) {
+        throw MugenException("KV cache page byte product overflow", MUGEN_ERR_INVALID_CONFIG);
+    }
+    const uint64_t page_kv_bytes = per_tok_bytes * static_cast<uint64_t>(pt);
+    const uint64_t total_pages_64 = target_kv_vram_bytes / page_kv_bytes;
+    if (total_pages_64 < 4ULL) {
+        throw MugenException(
+            "target_kv_vram_bytes fits fewer than 4 KV pages",
+            MUGEN_ERR_INVALID_CONFIG);
+    }
+
+    const uint32_t max_p = (UINT32_MAX / pt) - 1u;
+    const uint32_t total_pages = static_cast<uint32_t>(std::min<uint64_t>(total_pages_64, max_p));
+    const uint32_t min_pin_p = (std::max<uint32_t>(min_pin_tokens, pt) + pt - 1u) / pt;
+
+    uint32_t pin_p = 1u;
+    uint32_t swap_p = 1u;
+    uint32_t ring_p = 2u;
+    if (direct_first) {
+        pin_p = std::min<uint32_t>(min_pin_p, total_pages - 2u);
+        const uint32_t rem_p = total_pages - pin_p;
+        swap_p = std::min<uint32_t>(std::max<uint32_t>(1u, rem_p / 16u), rem_p - 1u);
+        ring_p = rem_p - swap_p;
+    } else {
+        pin_p = std::min<uint32_t>(std::max<uint32_t>(total_pages / 8u, min_pin_p), total_pages - 2u);
+        const uint32_t rem_p = total_pages - pin_p;
+        swap_p = std::min<uint32_t>(std::max<uint32_t>(1u, rem_p / 4u), rem_p - 1u);
+        ring_p = rem_p - swap_p;
+    }
+
+    mugen_config_c_t out = base_geom;
+    out.w_pin = pin_p * pt;
+    out.w_swap = swap_p * pt;
+    out.w_ring = ring_p * pt;
+    out.sink_tokens =
+        std::min<uint32_t>((base_geom.sink_tokens > 0u) ? base_geom.sink_tokens : 16u, out.w_pin);
     out.evict_batch_pages = std::min<uint32_t>(std::max<uint32_t>(1u, ring_p / 8u), 8u);
     return out;
 }
