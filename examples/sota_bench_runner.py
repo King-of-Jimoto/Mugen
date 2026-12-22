@@ -78,6 +78,11 @@ def render_markdown_table(payload: dict[str, Any]) -> str:
             f"{a2_str} | {float(p['cold_resume_recall']) * 100.0:.0f}% | "
             f"{p['axis1_reprefill_tokens']} |"
         )
+    lines += [
+        "",
+        "Rows other than `mugen_v02` are simplified in-process models, not runs of the original implementations; "
+        "their Axis 2 values are assumed estimates, not measurements.",
+    ]
     return "\n".join(lines)
 
 

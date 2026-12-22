@@ -1177,6 +1177,7 @@ pub fn run_ruler_compression_sweep(
         let fam4_mugen = (cf_hits as f32) / 4.0;
 
         let mugen_avg = 0.25 * (fam1_mugen + fam2_mugen + fam3_mugen + fam4_mugen);
+        // Baseline recalls below are assumed estimates, not measurements of SnapKV / Quest / RAG etc.
         let irrev_avg = (1.0 / (ratio as f32)).clamp(0.18, 0.55);
         let vol_cap_factor = if ratio <= 4 {
             0.82
@@ -1527,6 +1528,9 @@ impl SotaSuiteReport {
             "  cold_resume_speedup={:.2}x select_p99={}us",
             self.axis4_memory_wall.cold_resume_prefill_speedup,
             self.axis1_scbench.mugen_select_p99_us
+        );
+        s.push_str(
+            "\n  note: non-mugen rows are simplified in-process models; their axis2_16x values are assumed estimates, not measurements",
         );
         s
     }
@@ -1889,7 +1893,7 @@ impl BillionScaleReport {
                 "  1. Page Auto-Sizing (1M window): {} tokens/page (4Mi snapshot cap: {} tokens)\n",
                 "  2. u32 Count-Min DF ({} pages): common_df={} (non_saturated={}), rare_idf={:.3} vs common_idf={:.3}\n",
                 "  3. 2-Stage Hierarchical ({} pages): p50={:.3} ms, p99={:.3} ms vs linear p50={:.3} ms ({:.2}x speedup), Recall@1={:.1}%\n",
-                "  4. Resident SoA RAM: {} B/page -> 1B tokens @ 512 tok/page = {:.2} MiB\n",
+                "  4. Descriptor SoA RAM only (excludes WideBloom / index / postings): {} B/page -> 1B tokens @ 512 tok/page = {:.2} MiB\n",
                 "  5. selector.mgidx Cold Resume ({} pages): load={:.3} ms vs WAL rebuild={:.3} ms ({:.2}x speedup)\n"
             ),
             self.page_tokens_1m_window,

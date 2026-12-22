@@ -400,8 +400,8 @@ mod tests {
 
         // Union MinHash preserves exact minimum across all 64 pages
         let needle_mh = MacroBlockDescriptor::compute_query_minhash(&[splitmix64(999_999)]);
-        for lane in 0..MACRO_MINHASH_LANES {
-            assert!(mb.minhash[lane] <= needle_mh[lane]);
+        for (block_min, needle_min) in mb.minhash.iter().zip(needle_mh.iter()) {
+            assert!(block_min <= needle_min);
         }
     }
 
