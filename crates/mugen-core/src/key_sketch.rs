@@ -278,9 +278,6 @@ pub fn compute_dual_pooled_page_sketch(
     }
 
     let mut mean_acc = vec![0.0f64; dim];
-    let mut max_dev_vec = vec![0.0f32; dim];
-    let mut max_abs_dev = vec![-1.0f32; dim];
-
     for tok in token_keys {
         if tok.len() != dim {
             return None;
@@ -289,11 +286,27 @@ pub fn compute_dual_pooled_page_sketch(
             if !x.is_finite() {
                 return None;
             }
-            let mu = mean_center.and_then(|m| m.get(d)).copied().unwrap_or(0.0);
-            if !mu.is_finite() {
-                return None;
-            }
             mean_acc[d] += f64::from(x);
+        }
+    }
+    if let Some(mc) = mean_center {
+        if mc.iter().take(dim).any(|v| !v.is_finite()) {
+            return None;
+        }
+    }
+
+    let inv_t = 1.0 / (token_keys.len() as f64);
+    let mean_vec: Vec<f32> = mean_acc.into_iter().map(|s| (s * inv_t) as f32).collect();
+    let use_self_center = mean_center.is_none() && token_keys.len() >= 2;
+
+    let mut max_dev_vec = vec![0.0f32; dim];
+    let mut max_abs_dev = vec![-1.0f32; dim];
+    for tok in token_keys {
+        for (d, &x) in tok.iter().enumerate() {
+            let mu = mean_center
+                .and_then(|m| m.get(d))
+                .copied()
+                .unwrap_or(if use_self_center { mean_vec[d] } else { 0.0 });
             let dev = x - mu;
             let abs_dev = dev.abs();
             if abs_dev > max_abs_dev[d] {
@@ -302,9 +315,6 @@ pub fn compute_dual_pooled_page_sketch(
             }
         }
     }
-
-    let inv_t = 1.0 / (token_keys.len() as f64);
-    let mean_vec: Vec<f32> = mean_acc.into_iter().map(|s| (s * inv_t) as f32).collect();
 
     let hi_64 = project_vector_64(&mean_vec, mean_center, SEED_MEAN);
     let lo_64 = project_vector_64(&max_dev_vec, None, SEED_MAX_DEV);

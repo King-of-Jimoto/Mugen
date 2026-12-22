@@ -585,6 +585,7 @@ pub unsafe extern "C" fn mugen_engine_open_session(
         let mut rollup_engine =
             RollupEngine::new(8, SalientIdfRollupSummarizer::default()).expect("fanout 8 valid");
         let mut warm_page_set = HashSet::new();
+        let mut warm_sketch_pids: Vec<PageId> = Vec::new();
         let mut page_tokens_store: HashMap<PageId, Box<[TokenId]>> = HashMap::new();
         let mut any_warm = false;
 
@@ -613,10 +614,57 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             );
             if let Some(sk) = rp.key_sketch {
                 builtin_selector.attach_key_sketch(rp.page_id, sk);
+                if rp.tier == TierState::WarmKv {
+                    warm_sketch_pids.push(rp.page_id);
+                }
             }
             rollup_engine.ingest_evicted_page(rp.page_id, rp.tokens.clone());
             if rp.tier == TierState::ColdTok {
                 builtin_selector.attach_cold_tokens(rp.page_id, rp.tokens.clone());
+            }
+        }
+
+        let mut restored_key_center = RunningKeyCenter::new();
+        {
+            let per_tok = rust_cfg.geometry.elements_per_token_per_tensor();
+            let page_toks = usize::from(rust_cfg.geometry.page_tokens);
+            let page_elems = per_tok * page_toks;
+            let band = select_retrieval_layers(rust_cfg.geometry.n_layer);
+            if !warm_sketch_pids.is_empty() && !band.is_empty() && page_elems > 0 {
+                let sample_n = warm_sketch_pids.len().min(16);
+                let stride = (warm_sketch_pids.len() / sample_n).max(1);
+                let mut dq_buf = vec![0.0_f32; page_elems];
+                for s_i in 0..sample_n {
+                    let pid = warm_sketch_pids[(s_i * stride).min(warm_sketch_pids.len() - 1)];
+                    let mut pooled = vec![0.0_f32; page_elems];
+                    let mut hit_layers = 0u32;
+                    for &sl in &band {
+                        if let Ok(k_q) = store.peek_warm_layer_k(pid, sl) {
+                            if dequantize_tensor(
+                                &k_q,
+                                page_elems,
+                                rust_cfg.geometry.quant_type,
+                                &mut dq_buf,
+                            )
+                            .is_ok()
+                            {
+                                for (dst, &src) in pooled.iter_mut().zip(dq_buf.iter()) {
+                                    *dst += src;
+                                }
+                                hit_layers += 1;
+                            }
+                        }
+                    }
+                    if hit_layers > 0 {
+                        let inv = 1.0 / (hit_layers as f32);
+                        for x in &mut pooled {
+                            *x *= inv;
+                        }
+                        for tok_vec in pooled.chunks_exact(per_tok) {
+                            restored_key_center.observe(tok_vec);
+                        }
+                    }
+                }
             }
         }
 
@@ -652,7 +700,7 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             selected_plugin_signature: Vec::new(),
             rollup_engine,
             vocab_piece_cache,
-            key_center: RunningKeyCenter::new(),
+            key_center: restored_key_center,
             active_query_key_sketch: None,
             tapped_tensors: 0,
             step_tick: initial_tick,
@@ -1639,7 +1687,7 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
                             }
                             piece
                         };
-                        if !final_piece.is_empty() {
+                        if !final_piece.is_empty() && eng.vocab_piece_cache.len() < 262_144 {
                             eng.vocab_piece_cache
                                 .entry(t)
                                 .or_insert_with(|| final_piece.clone().into_boxed_slice());
@@ -2163,7 +2211,8 @@ unsafe fn prepare_zone1(
                 now_ts,
             );
             let limit = (eng.config.swap_capacity_pages() as usize).min(16);
-            let has_overflow_scatter = ranked.len() > limit && limit >= 4;
+            let has_overflow_scatter =
+                ranked.len() > limit && limit >= 4 && ranked[limit].1 >= 0.12;
             let full_page_cap = if has_overflow_scatter {
                 limit - 1
             } else {
@@ -2232,6 +2281,9 @@ unsafe fn prepare_zone1(
                     }
                 }
                 for &(pid, score) in &ranked {
+                    if anchor_storage.len() >= 16 || score < 0.12 {
+                        break;
+                    }
                     if !selected_set.contains(&pid) {
                         if let Some(toks) = eng.builtin_selector.extract_micro_anchor(pid, 8) {
                             if !toks.is_empty() {
@@ -2249,16 +2301,20 @@ unsafe fn prepare_zone1(
                     score: *s,
                 })
                 .collect();
+            let page_tok_u32 = u32::from(eng.config.geometry.page_tokens);
             let reserve = if micro_refs.is_empty() {
                 0
             } else {
-                u32::from(eng.config.geometry.page_tokens)
+                page_tok_u32
             };
+            let effective_swap_budget = (limit as u32)
+                .saturating_mul(page_tok_u32)
+                .min(eng.config.w_swap);
 
             let Ok(p) = pack_hybrid_budget_with_micro_anchors(
                 &base_candidates,
                 &micro_refs,
-                eng.config.w_swap,
+                effective_swap_budget,
                 eng.config.geometry.page_tokens,
                 reserve,
                 DEFAULT_SUPERSESSION_TIE_EPS,
@@ -3814,14 +3870,15 @@ mod tests {
         );
 
         let per_tok = 32usize;
+        // Strong +10.0 anisotropic channel bias across all vectors (F-W09 + cold reopen F-W16)
         let needle_vec: Vec<f32> = (0..per_tok)
-            .map(|d| if d % 2 == 0 { 4.5 } else { -4.5 })
+            .map(|d| 10.0 + if d % 2 == 0 { 2.5 } else { -2.5 })
             .collect();
         let bg_vec_a: Vec<f32> = (0..per_tok)
-            .map(|d| if d < 16 { 1.0 } else { -1.0 })
+            .map(|d| 10.0 + if d < 16 { 1.0 } else { -1.0 })
             .collect();
         let bg_vec_b: Vec<f32> = (0..per_tok)
-            .map(|d| if d % 4 < 2 { 0.8 } else { -0.8 })
+            .map(|d| 10.0 + if d % 4 < 2 { 0.8 } else { -0.8 })
             .collect();
         let dummy_v = vec![0.25_f32; per_tok];
 

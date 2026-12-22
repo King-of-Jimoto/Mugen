@@ -31,12 +31,8 @@ pub const QUOTA_FOOTER_LEN: usize = 8;
 pub const SKETCH_TRAILER_MAGIC: [u8; 8] = *b"MGKSKCH1";
 pub const SKETCH_TRAILER_HEADER_LEN: usize = 16;
 pub const SKETCH_RECORD_LEN: usize = 24;
-pub const MAX_PAGE_ENTRIES: usize = 4_000_000;
-const MAX_MANIFEST_BYTES: usize = SIGNATURE_LEN
-    + DIR_HEADER_LEN
-    + MAX_PAGE_ENTRIES * (PAGE_ENTRY_LEN + SKETCH_RECORD_LEN)
-    + QUOTA_FOOTER_LEN
-    + SKETCH_TRAILER_HEADER_LEN;
+pub const MAX_PAGE_ENTRIES: usize = 2_900_000;
+pub const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
