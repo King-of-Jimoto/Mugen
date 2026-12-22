@@ -1934,6 +1934,7 @@ mod tests {
             max_host_staging_bytes: 16 << 20,
             shift_policy: ShiftPolicy::ShadowPreRopeRing,
             fallback_policy: FallbackPolicy::AutoDemoteModeB,
+            defer_shadow_staging_check: false,
             geometry: ModelGeometry {
                 n_layer: 2,
                 n_head_kv: 2,

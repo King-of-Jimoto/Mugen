@@ -26,7 +26,7 @@ use mugen_core::quant::{dequantize_tensor, quantize_tensor};
 use mugen_core::rollup_cow::{
     is_high_entropy_global_query, RollupEngine, SalientIdfRollupSummarizer,
 };
-use mugen_core::rope::RopeTable;
+use mugen_core::rope::LazyRopeRotator;
 use mugen_core::selector::{BuiltinMinHashSelector, PageSelector};
 use mugen_core::session::assemble_valid_utf8_with_carry;
 use mugen_core::types::{
@@ -210,7 +210,7 @@ impl StoredLayerPageKv {
 pub struct MugenEngine {
     config: MugenConfig,
     allocator: ThreeZoneAllocator,
-    rope_table: RopeTable,
+    rope_table: LazyRopeRotator,
     builtin_selector: BuiltinMinHashSelector,
     repack_gate: StreamRepackGate,
     external_vtable: Option<MugenSelectorVTable>,
@@ -355,6 +355,7 @@ fn build_rust_config(raw: MugenConfigC) -> Option<MugenConfig> {
         max_host_staging_bytes: 1 << 30,
         shift_policy: ShiftPolicy::ShadowPreRopeRing,
         fallback_policy: FallbackPolicy::AutoDemoteModeB,
+        defer_shadow_staging_check: true,
         geometry: ModelGeometry {
             n_layer: raw.n_layer,
             n_head_kv: raw.n_head_kv,
@@ -436,7 +437,7 @@ pub unsafe extern "C" fn mugen_engine_create(
         let Ok(allocator) = ThreeZoneAllocator::new(&rust_cfg) else {
             return MugenStatus::ErrInvalidConfig;
         };
-        let Ok(rope_table) = RopeTable::new(
+        let Ok(rope_table) = LazyRopeRotator::new(
             allocator.total_window(),
             rust_cfg.geometry.head_dim,
             rust_cfg.geometry.rope_freq_base,
@@ -537,7 +538,7 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             Ok(a) => a,
             Err(_) => return MugenStatus::ErrInvalidConfig,
         };
-        let Ok(rope_table) = RopeTable::new(
+        let Ok(rope_table) = LazyRopeRotator::new(
             allocator.total_window(),
             rust_cfg.geometry.head_dim,
             rust_cfg.geometry.rope_freq_base,
@@ -967,6 +968,16 @@ pub unsafe extern "C" fn mugen_engine_set_memory_limits(
         if eng.staged_kv_bytes > max_host_staging_bytes {
             return MugenStatus::ErrCapacity;
         }
+        let any_tapped = eng.tapped_tensors > 0
+            || !eng.staged_ring_kv.is_empty()
+            || eng.tapped_layers.iter().any(|&b| b);
+        if any_tapped {
+            if let Ok(req_shadow) = eng.config.required_shadow_ring_bytes() {
+                if max_host_staging_bytes < req_shadow {
+                    return MugenStatus::ErrCapacity;
+                }
+            }
+        }
 
         if let Some(ref mut ds) = eng.disk_session {
             let demoted = match ds.set_max_warm_bytes(max_warm_bytes) {
@@ -1134,6 +1145,9 @@ pub unsafe extern "C" fn mugen_tap_pre_rope(
         let ring_start = eng.allocator.ring_logical_start();
         if logical_pos < ring_start {
             return MugenStatus::ErrInvalidConfig;
+        }
+        if eng.config.validate_mode_a_shadow_staging().is_err() {
+            return MugenStatus::ErrCapacity;
         }
 
         let batch_tokens = n_floats / per_tok;
@@ -2799,6 +2813,81 @@ pub unsafe extern "C" fn mugen_engine_ring_used(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mugen_core::rope::RopeTable;
+
+    #[test]
+    fn f_d06_to_f_d10_ffi_524k_lazy_session_roundtrip_and_tap_guard() {
+        unsafe {
+            assert_eq!(core::mem::size_of::<MugenConfigC>(), 40);
+            let mut cfg_uninit = std::mem::MaybeUninit::<MugenConfigC>::uninit();
+            assert_eq!(
+                mugen_default_config(cfg_uninit.as_mut_ptr()),
+                MugenStatus::Ok
+            );
+            let mut cfg = cfg_uninit.assume_init();
+            cfg.w_ring = 524_288;
+
+            let dir = std::env::temp_dir().join(format!("mugen_524k_sess_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let c_dir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+            let weights = [0x42_u8; 16];
+
+            let t0 = std::time::Instant::now();
+            let mut eng: *mut MugenEngine = ptr::null_mut();
+            assert_eq!(
+                mugen_engine_open_session(&cfg, c_dir.as_ptr(), weights.as_ptr(), 777, &mut eng),
+                MugenStatus::Ok
+            );
+            assert!(
+                t0.elapsed().as_millis() < 100,
+                "F-D08 fast 524k lazy startup"
+            );
+            assert!(!(*eng).rope_table.is_cache_allocated());
+
+            let dummy = vec![0.125_f32; 1024];
+            assert_eq!(
+                mugen_tap_pre_rope(eng, 0, 0, dummy.as_ptr(), dummy.as_ptr(), dummy.len()),
+                MugenStatus::ErrCapacity
+            );
+
+            let toks = [301_u32, 302, 303, 304, 305];
+            let mut ev = 0_u32;
+            let mut sh = 0_u32;
+            assert_eq!(
+                mugen_step_ring(eng, toks.as_ptr(), 5, &mut ev, &mut sh),
+                MugenStatus::Ok
+            );
+            assert_eq!(ev, 0);
+            assert_eq!(mugen_engine_flush_session(eng), MugenStatus::Ok);
+            mugen_engine_destroy(eng);
+
+            let mut eng2: *mut MugenEngine = ptr::null_mut();
+            assert_eq!(
+                mugen_engine_open_session(&cfg, c_dir.as_ptr(), weights.as_ptr(), 777, &mut eng2),
+                MugenStatus::Ok
+            );
+            let mut lstart = 0_u64;
+            let mut count = 0_u32;
+            let mut ulen = 0_usize;
+            assert_eq!(
+                mugen_take_restored_ring_tail(
+                    eng2,
+                    &mut lstart,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    &mut count,
+                    ptr::null_mut(),
+                    0,
+                    &mut ulen,
+                ),
+                MugenStatus::Ok
+            );
+            assert_eq!(count, 5);
+            mugen_engine_destroy(eng2);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
     use mugen_core::quant::cosine_similarity;
     use std::ffi::CString;
     use std::mem::MaybeUninit;
