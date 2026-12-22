@@ -69,6 +69,7 @@ fn fuzz_5000_random_and_mutated_binary_inputs_zero_panics() {
     valid_v2_idx.set_key_sketch(1, [0xA5A5_5A5A_DEAD_BEEF, 0x0123_4567_89AB_CDEF]);
     valid_v2_idx.set_key_sketch(2, [0xFEDC_BA98_7654_3210, 0xCAFE_BABE_1337_C0DE]);
     let valid_v2_manifest_bytes = valid_v2_idx.to_bytes();
+    let valid_v3_manifest_bytes = valid_v2_idx.try_to_bytes_v3().unwrap();
 
     let mut valid_page_store = PageBlockBuffer::new(sig, 4096).unwrap();
     let (slot_off, slot_crc) = valid_page_store.write_slot(0, &[0x5A; 256]).unwrap();
@@ -125,6 +126,9 @@ fn fuzz_5000_random_and_mutated_binary_inputs_zero_panics() {
     for cut in 0..valid_v2_manifest_bytes.len() {
         assert!(ManifestIndex::from_bytes(&valid_v2_manifest_bytes[..cut]).is_err());
     }
+    for cut in 0..valid_v3_manifest_bytes.len() {
+        assert!(ManifestIndex::from_bytes(&valid_v3_manifest_bytes[..cut]).is_err());
+    }
     for cut in 0..valid_dkv_bytes.len() {
         assert!(decode_direct_kv_meta_bytes(&valid_dkv_bytes[..cut]).is_err());
     }
@@ -174,6 +178,14 @@ fn fuzz_5000_random_and_mutated_binary_inputs_zero_panics() {
         assert!(
             ManifestIndex::from_bytes(&v2_mut).is_err(),
             "iter {iter}: v2 bit flip at {v2_bit} must be caught by CRC/validation"
+        );
+
+        let mut v3_mut = valid_v3_manifest_bytes.clone();
+        let v3_bit = (rng.next_u64() as usize) % (v3_mut.len() * 8);
+        v3_mut[v3_bit / 8] ^= 1u8 << (v3_bit % 8);
+        assert!(
+            ManifestIndex::from_bytes(&v3_mut).is_err(),
+            "iter {iter}: v3 bit flip at {v3_bit} must be caught by CRC/validation"
         );
 
         let mut dkv_mut = valid_dkv_bytes.clone();

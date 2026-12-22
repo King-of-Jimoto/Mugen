@@ -47,6 +47,7 @@ struct CliOptions {
     uint32_t w_swap = 5888;
     uint32_t w_ring = 2048;
     uint16_t page_tokens = 64;
+    bool page_tokens_auto = false;
     uint8_t quant_type = MUGEN_QUANT_Q8_0;  // 0=FP16, 1=BF16, 2=Q8_0, 3=Q4_0 (`D53-R2-1`)
     uint16_t head_dim_override = 0;
     mugen::llamacpp::LlamaKvCacheType cache_type_k = mugen::llamacpp::LlamaKvCacheType::F16;
@@ -80,7 +81,7 @@ void print_usage(const char* prog) {
         "  --w-pin <N>            Zone 0 pinned capacity (default: 256)\n"
         "  --w-swap <N>           Zone 1 swappable page mount capacity (default: 5888)\n"
         "  --w-ring <N>           Zone 2 sliding ring capacity (default: 2048)\n"
-        "  --page-tokens <N>      Tokens per KV page, power-of-two >= 32 (default: 64)\n"
+        "  --page-tokens <N|auto> Tokens per KV page, power-of-two >= 32 or 'auto' (default: 64)\n"
         "  --quant <type>         Warm KV quantization: fp16, bf16, q8_0, q4_0 (default: q8_0)\n"
         "  --head-dim <N>         Override per-head K/V dimension (auto-detected by default)\n"
         "  --cache-type-k <type>  llama.cpp K cache type: f16, bf16, q8_0, q4_0 (default: f16)\n"
@@ -205,8 +206,13 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
                 return false;
             }
         } else if (a == "--page-tokens") {
-            if (!parse_u16_checked("--page-tokens", need_val("--page-tokens"), opt.page_tokens)) {
+            const char* raw_pt = need_val("--page-tokens");
+            if (std::strcmp(raw_pt, "auto") == 0) {
+                opt.page_tokens_auto = true;
+            } else if (!parse_u16_checked("--page-tokens", raw_pt, opt.page_tokens)) {
                 return false;
+            } else {
+                opt.page_tokens_auto = false;
             }
         } else if (a == "--quant") {
             const std::string qv = need_val("--quant");
@@ -840,7 +846,29 @@ int main(int argc, char** argv) {
                 opt.cache_type_v,
                 opt.direct_first,
                 opt.w_pin);
+            if (opt.page_tokens_auto) {
+                const uint32_t est_w = mcfg.w_pin + mcfg.w_swap + mcfg.w_ring;
+                mcfg.page_tokens = mugen::llamacpp::recommend_page_tokens_for_window(est_w);
+                mcfg = mugen::llamacpp::recommend_config_for_llamacpp_kv_budget(
+                    mcfg,
+                    budget_bytes,
+                    opt.cache_type_k,
+                    opt.cache_type_v,
+                    opt.direct_first,
+                    opt.w_pin);
+            }
             mcfg.evict_batch_pages = 1;
+        } else if (opt.page_tokens_auto) {
+            const uint32_t est_w = mcfg.w_pin + mcfg.w_swap + mcfg.w_ring;
+            const uint16_t auto_pt = mugen::llamacpp::recommend_page_tokens_for_window(est_w);
+            mcfg.page_tokens = auto_pt;
+            auto align_down = [auto_pt](uint32_t v) -> uint32_t {
+                const uint32_t pt = static_cast<uint32_t>(auto_pt);
+                return std::max<uint32_t>(pt, (v / pt) * pt);
+            };
+            mcfg.w_pin = align_down(mcfg.w_pin);
+            mcfg.w_swap = align_down(mcfg.w_swap);
+            mcfg.w_ring = align_down(mcfg.w_ring);
         }
 
         const uint32_t physical_window = mcfg.w_pin + mcfg.w_swap + mcfg.w_ring;

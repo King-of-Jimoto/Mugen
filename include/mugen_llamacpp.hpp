@@ -855,8 +855,21 @@ inline mugen_config_c_t recommend_config_for_llamacpp_kv_budget(
 inline constexpr size_t kDirectKvMetaHeaderBytes = 124u;
 inline constexpr size_t kDirectKvMetaTrailerBytes = 4u;
 inline constexpr uint32_t kDirectKvMetaVersion = 1u;
-inline constexpr uint64_t kMaxDirectKvMetaBytes = 16ULL * 1024ULL * 1024ULL;
-inline constexpr size_t kMaxDirectKvMirrorTokens = 1048576u;
+inline constexpr uint64_t kMaxDirectKvMetaBytes = 32ULL * 1024ULL * 1024ULL;
+inline constexpr size_t kMaxDirectKvMirrorTokens = 4194304u;
+
+/// Recommends a power-of-two `page_tokens` in `[64, 4096]` proportional to `total_window` (`#124`, `F-B01`).
+inline uint16_t recommend_page_tokens_for_window(uint32_t total_window) noexcept {
+    const uint32_t raw = total_window / 2048u;
+    if (raw <= 64u) {
+        return 64u;
+    }
+    uint32_t pow2 = 64u;
+    while (pow2 < 4096u && (pow2 << 1u) <= raw) {
+        pow2 <<= 1u;
+    }
+    return static_cast<uint16_t>(pow2);
+}
 
 /// Castagnoli CRC32C (polynomial `0x82F63B78`), bit-identical to `mugen_core::manifest::crc32c`.
 inline uint32_t crc32c_update_castagnoli(uint32_t crc, const uint8_t* data, size_t len) noexcept {
@@ -1243,6 +1256,7 @@ struct MugenSessionTelemetry {
     uint64_t kv_seq_rm_calls = 0;
     uint64_t direct_kv_restored_tokens = 0;
     uint64_t peak_rss_bytes = 0;
+    uint16_t resolved_page_tokens = 0;
 
     std::string to_json() const {
         char buf[768];
@@ -1262,7 +1276,8 @@ struct MugenSessionTelemetry {
             "\"evicted_pages_total\":%llu,"
             "\"kv_seq_rm_calls\":%llu,"
             "\"direct_kv_restored_tokens\":%llu,"
-            "\"peak_rss_bytes\":%llu}",
+            "\"peak_rss_bytes\":%llu,"
+            "\"page_tokens\":%u}",
             safe_ttft,
             static_cast<unsigned long long>(prefill_evaluated_tokens),
             static_cast<unsigned long long>(lcp_saved_tokens),
@@ -1275,7 +1290,8 @@ struct MugenSessionTelemetry {
             static_cast<unsigned long long>(evicted_pages_total),
             static_cast<unsigned long long>(kv_seq_rm_calls),
             static_cast<unsigned long long>(direct_kv_restored_tokens),
-            static_cast<unsigned long long>(peak_rss_bytes));
+            static_cast<unsigned long long>(peak_rss_bytes),
+            static_cast<unsigned>(resolved_page_tokens));
         return std::string(buf);
     }
 };
@@ -1394,6 +1410,7 @@ public:
 
     MugenSessionTelemetry telemetry() const noexcept {
         MugenSessionTelemetry snap = telemetry_;
+        snap.resolved_page_tokens = cfg_.page_tokens;
         snap.lcp_saved_tokens = lcp_saved_tokens_;
         snap.peak_rss_bytes = std::max(snap.peak_rss_bytes, sample_process_peak_rss_bytes());
         return snap;

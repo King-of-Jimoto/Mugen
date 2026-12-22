@@ -27,12 +27,20 @@ pub const DIR_MAGIC: [u8; 4] = *b"MIDX";
 pub const DIR_MAGIC_WITH_QUOTA: [u8; 4] = *b"MIDQ";
 pub const DIR_MAGIC_WITH_SKETCHES: [u8; 4] = *b"MIDS";
 pub const DIR_MAGIC_WITH_QUOTA_AND_SKETCHES: [u8; 4] = *b"MID2";
+/// Manifest v3 segmented directory magic (`#125`, `F-B03`, `F-B04`) supporting up to `16,777,216` pages.
+pub const DIR_MAGIC_V3: [u8; 4] = *b"MID3";
+pub const DIR_V3_HEADER_LEN: usize = 24;
+pub const DIR_V3_FLAG_QUOTA: u32 = 1 << 0;
+pub const DIR_V3_FLAG_SKETCHES: u32 = 1 << 1;
+const DIR_V3_KNOWN_FLAGS_MASK: u32 = DIR_V3_FLAG_QUOTA | DIR_V3_FLAG_SKETCHES;
+pub const MANIFEST_V3_SEGMENT_ENTRIES: usize = 65_536;
+pub const MANIFEST_V2_MAX_ENTRIES: usize = 2_900_000;
 pub const QUOTA_FOOTER_LEN: usize = 8;
 pub const SKETCH_TRAILER_MAGIC: [u8; 8] = *b"MGKSKCH1";
 pub const SKETCH_TRAILER_HEADER_LEN: usize = 16;
 pub const SKETCH_RECORD_LEN: usize = 24;
-pub const MAX_PAGE_ENTRIES: usize = 2_900_000;
-pub const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_PAGE_ENTRIES: usize = 16_777_216;
+pub const MAX_MANIFEST_BYTES: usize = 1536 * 1024 * 1024;
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -562,6 +570,403 @@ impl ManifestIndex {
 
     /// Checked serializer enforcing `MAX_PAGE_ENTRIES` so any written manifest
     /// is guaranteed to be decodable by `from_bytes` / `read_from_path`.
+    /// Serializes using Manifest v3 (`MID3`) segmented format (`#125`, `F-B03`), supporting up to
+    /// `MAX_PAGE_ENTRIES = 16,777,216` pages with per-segment CRC32C trailers for streaming verification.
+    pub fn try_to_bytes_v3(&self) -> Result<Vec<u8>> {
+        if self.entries.len() > self.max_entries_cap || self.entries.len() > MAX_PAGE_ENTRIES {
+            return Err(MugenError::OutOfCapacity(format!(
+                "manifest entry count ({}) exceeds maximum serializable limit ({})",
+                self.entries.len(),
+                self.max_entries_cap.min(MAX_PAGE_ENTRIES)
+            )));
+        }
+
+        let sorted = self.entries();
+        let entry_count = u32::try_from(sorted.len())
+            .map_err(|_| MugenError::OutOfCapacity("manifest entry count exceeds u32".into()))?;
+        let segment_count = if sorted.is_empty() {
+            1usize
+        } else {
+            sorted.len().div_ceil(MANIFEST_V3_SEGMENT_ENTRIES)
+        };
+        let segment_count_u32 = u32::try_from(segment_count).map_err(|_| {
+            MugenError::OutOfCapacity("manifest v3 segment count exceeds u32".into())
+        })?;
+
+        let mut sorted_sketches: Vec<(PageId, [u64; 2])> = self
+            .key_sketches
+            .iter()
+            .filter_map(|(&pid, &sk)| {
+                if sk != [0, 0] && self.entries.contains_key(&pid) {
+                    Some((pid, sk))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        sorted_sketches.sort_unstable_by_key(|&(pid, _)| pid);
+
+        let has_quota = self.persisted_max_warm_bytes.is_some();
+        let has_sketches = !sorted_sketches.is_empty();
+        let mut flags = 0u32;
+        if has_quota {
+            flags |= DIR_V3_FLAG_QUOTA;
+        }
+        if has_sketches {
+            flags |= DIR_V3_FLAG_SKETCHES;
+        }
+
+        let table_len = sorted
+            .len()
+            .checked_mul(PAGE_ENTRY_LEN)
+            .ok_or_else(|| MugenError::OutOfCapacity("manifest v3 table size overflow".into()))?;
+        let seg_overhead = segment_count.checked_mul(8).ok_or_else(|| {
+            MugenError::OutOfCapacity("manifest v3 segment overhead overflow".into())
+        })?;
+        let extra_len = if has_quota { QUOTA_FOOTER_LEN } else { 0 };
+        let sketch_trailer_len = if has_sketches {
+            sorted_sketches
+                .len()
+                .checked_mul(SKETCH_RECORD_LEN)
+                .and_then(|n| n.checked_add(SKETCH_TRAILER_HEADER_LEN))
+                .ok_or_else(|| MugenError::OutOfCapacity("sketch trailer size overflow".into()))?
+        } else {
+            0
+        };
+
+        let total_len = SIGNATURE_LEN
+            .checked_add(DIR_V3_HEADER_LEN)
+            .and_then(|v| v.checked_add(table_len))
+            .and_then(|v| v.checked_add(seg_overhead))
+            .and_then(|v| v.checked_add(extra_len))
+            .and_then(|v| v.checked_add(sketch_trailer_len))
+            .ok_or_else(|| MugenError::OutOfCapacity("manifest v3 total size overflow".into()))?;
+        if total_len > MAX_MANIFEST_BYTES {
+            return Err(MugenError::OutOfCapacity(
+                "manifest v3 total size exceeds MAX_MANIFEST_BYTES".into(),
+            ));
+        }
+
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&self.sig.encode());
+        out.extend_from_slice(&[0u8; DIR_V3_HEADER_LEN]);
+
+        let payload_start = out.len();
+        if sorted.is_empty() {
+            out.extend_from_slice(&0u32.to_le_bytes());
+            let seg_crc = crc32c(&0u32.to_le_bytes());
+            out.extend_from_slice(&seg_crc.to_le_bytes());
+        } else {
+            for seg in sorted.chunks(MANIFEST_V3_SEGMENT_ENTRIES) {
+                let seg_start = out.len();
+                let seg_cnt = seg.len() as u32;
+                out.extend_from_slice(&seg_cnt.to_le_bytes());
+                for entry in seg {
+                    out.extend_from_slice(&entry.encode());
+                }
+                let seg_crc = crc32c(&out[seg_start..]);
+                out.extend_from_slice(&seg_crc.to_le_bytes());
+            }
+        }
+        if let Some(quota) = self.persisted_max_warm_bytes {
+            out.extend_from_slice(&quota.to_le_bytes());
+        }
+        if has_sketches {
+            let sketch_count_u32 = u32::try_from(sorted_sketches.len())
+                .map_err(|_| MugenError::OutOfCapacity("sketch count exceeds u32".into()))?;
+            out.extend_from_slice(&SKETCH_TRAILER_MAGIC);
+            out.extend_from_slice(&sketch_count_u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            for (pid, [s0, s1]) in sorted_sketches {
+                out.extend_from_slice(&pid.to_le_bytes());
+                out.extend_from_slice(&s0.to_le_bytes());
+                out.extend_from_slice(&s1.to_le_bytes());
+            }
+        }
+        let payload_crc = crc32c(&out[payload_start..]);
+
+        let mut dir_hdr = [0u8; DIR_V3_HEADER_LEN];
+        dir_hdr[0..4].copy_from_slice(&DIR_MAGIC_V3);
+        dir_hdr[4..8].copy_from_slice(&entry_count.to_le_bytes());
+        dir_hdr[8..12].copy_from_slice(&flags.to_le_bytes());
+        dir_hdr[12..16].copy_from_slice(&segment_count_u32.to_le_bytes());
+        dir_hdr[16..20].copy_from_slice(&payload_crc.to_le_bytes());
+        let dir_crc = crc32c(&dir_hdr[0..20]);
+        dir_hdr[20..24].copy_from_slice(&dir_crc.to_le_bytes());
+
+        out[SIGNATURE_LEN..SIGNATURE_LEN + DIR_V3_HEADER_LEN].copy_from_slice(&dir_hdr);
+        Ok(out)
+    }
+
+    /// Validates a Manifest v3 (`MID3`) header and total byte length without allocating
+    /// entry tables, returning `(entry_count, segment_count, has_quota, has_sketches)` (`F-B03`, `F-B04`).
+    pub fn validate_v3_header_len(bytes: &[u8]) -> Result<(usize, usize, bool, bool)> {
+        let min_len = SIGNATURE_LEN + DIR_V3_HEADER_LEN;
+        if bytes.len() < min_len {
+            return Err(MugenError::CorruptHeader(format!(
+                "manifest v3 too short: {} bytes (minimum {min_len})",
+                bytes.len()
+            )));
+        }
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(MugenError::CorruptHeader(format!(
+                "manifest v3 exceeds maximum allowed size: {} bytes",
+                bytes.len()
+            )));
+        }
+        let _sig = MugenModelSignature::decode(&bytes[0..SIGNATURE_LEN])?;
+        let hdr = &bytes[SIGNATURE_LEN..min_len];
+        if hdr[0..4] != DIR_MAGIC_V3 {
+            return Err(MugenError::CorruptHeader(
+                "invalid MID3 magic in manifest v3 header".to_string(),
+            ));
+        }
+        let stored_hdr_crc = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+        let computed_hdr_crc = crc32c(&hdr[0..20]);
+        if stored_hdr_crc != computed_hdr_crc {
+            return Err(MugenError::ChecksumMismatch {
+                expected: stored_hdr_crc,
+                actual: computed_hdr_crc,
+            });
+        }
+        let entry_count = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        if entry_count > MAX_PAGE_ENTRIES {
+            return Err(MugenError::CorruptHeader(format!(
+                "manifest v3 entry count {entry_count} exceeds cap {MAX_PAGE_ENTRIES}"
+            )));
+        }
+        let flags = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        if (flags & !DIR_V3_KNOWN_FLAGS_MASK) != 0 {
+            return Err(MugenError::CorruptHeader(format!(
+                "unknown manifest v3 flags: {flags:#010x}"
+            )));
+        }
+        let segment_count = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+        let expected_segs = if entry_count == 0 {
+            1usize
+        } else {
+            entry_count.div_ceil(MANIFEST_V3_SEGMENT_ENTRIES)
+        };
+        if segment_count != expected_segs {
+            return Err(MugenError::CorruptHeader(format!(
+                "manifest v3 segment_count ({segment_count}) != expected ({expected_segs})"
+            )));
+        }
+        let has_quota = (flags & DIR_V3_FLAG_QUOTA) != 0;
+        let has_sketches = (flags & DIR_V3_FLAG_SKETCHES) != 0;
+        let min_payload = entry_count
+            .checked_mul(PAGE_ENTRY_LEN)
+            .and_then(|v| v.checked_add(segment_count.checked_mul(8)?))
+            .and_then(|v| v.checked_add(if has_quota { QUOTA_FOOTER_LEN } else { 0 }))
+            .and_then(|v| {
+                v.checked_add(if has_sketches {
+                    SKETCH_TRAILER_HEADER_LEN
+                } else {
+                    0
+                })
+            })
+            .and_then(|v| v.checked_add(min_len))
+            .ok_or_else(|| {
+                MugenError::CorruptHeader("manifest v3 length calculation overflow".to_string())
+            })?;
+        if bytes.len() < min_payload {
+            return Err(MugenError::CorruptRecord(format!(
+                "manifest v3 truncated: need at least {min_payload} bytes, got {}",
+                bytes.len()
+            )));
+        }
+        Ok((entry_count, segment_count, has_quota, has_sketches))
+    }
+
+    fn from_bytes_v3(bytes: &[u8]) -> Result<Self> {
+        let min_len = SIGNATURE_LEN + DIR_V3_HEADER_LEN;
+        let (entry_count, segment_count, has_quota, has_sketches) =
+            Self::validate_v3_header_len(bytes)?;
+        let sig = MugenModelSignature::decode(&bytes[0..SIGNATURE_LEN])?;
+        let hdr = &bytes[SIGNATURE_LEN..min_len];
+
+        let stored_payload_crc = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+        let computed_payload_crc = crc32c(&bytes[min_len..]);
+        if stored_payload_crc != computed_payload_crc {
+            return Err(MugenError::ChecksumMismatch {
+                expected: stored_payload_crc,
+                actual: computed_payload_crc,
+            });
+        }
+
+        let mut pos = min_len;
+        let mut entries = HashMap::with_capacity(entry_count);
+        let mut decoded_entries = 0usize;
+        for seg_idx in 0..segment_count {
+            if pos + 8 > bytes.len() {
+                return Err(MugenError::CorruptRecord(
+                    "truncated manifest v3 segment header".to_string(),
+                ));
+            }
+            let seg_start = pos;
+            let seg_cnt =
+                u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                    as usize;
+            if seg_cnt > MANIFEST_V3_SEGMENT_ENTRIES {
+                return Err(MugenError::CorruptRecord(format!(
+                    "manifest v3 segment {seg_idx} entry count {seg_cnt} exceeds segment cap"
+                )));
+            }
+            if entry_count > 0 && seg_cnt == 0 {
+                return Err(MugenError::CorruptRecord(format!(
+                    "manifest v3 segment {seg_idx} has zero entries"
+                )));
+            }
+            let seg_body_bytes = seg_cnt.checked_mul(PAGE_ENTRY_LEN).ok_or_else(|| {
+                MugenError::CorruptRecord("manifest v3 segment byte length overflow".to_string())
+            })?;
+            let seg_crc_off = pos
+                .checked_add(4)
+                .and_then(|v| v.checked_add(seg_body_bytes))
+                .ok_or_else(|| {
+                    MugenError::CorruptRecord("manifest v3 segment offset overflow".to_string())
+                })?;
+            let seg_end = seg_crc_off.checked_add(4).ok_or_else(|| {
+                MugenError::CorruptRecord("manifest v3 segment end overflow".to_string())
+            })?;
+            if seg_end > bytes.len() {
+                return Err(MugenError::CorruptRecord(
+                    "truncated manifest v3 segment payload".to_string(),
+                ));
+            }
+            let stored_seg_crc = u32::from_le_bytes([
+                bytes[seg_crc_off],
+                bytes[seg_crc_off + 1],
+                bytes[seg_crc_off + 2],
+                bytes[seg_crc_off + 3],
+            ]);
+            let computed_seg_crc = crc32c(&bytes[seg_start..seg_crc_off]);
+            if stored_seg_crc != computed_seg_crc {
+                return Err(MugenError::ChecksumMismatch {
+                    expected: stored_seg_crc,
+                    actual: computed_seg_crc,
+                });
+            }
+            let mut epos = pos + 4;
+            for _ in 0..seg_cnt {
+                let entry = PageEntry::decode(&bytes[epos..epos + PAGE_ENTRY_LEN])?;
+                let pid = entry.page_id;
+                if entries.insert(pid, entry).is_some() {
+                    return Err(MugenError::CorruptRecord(format!(
+                        "duplicate page_id {pid} in manifest v3"
+                    )));
+                }
+                epos += PAGE_ENTRY_LEN;
+                decoded_entries += 1;
+            }
+            pos = seg_end;
+        }
+        if decoded_entries != entry_count {
+            return Err(MugenError::CorruptRecord(format!(
+                "manifest v3 decoded entry count ({decoded_entries}) != header ({entry_count})"
+            )));
+        }
+
+        let persisted_max_warm_bytes = if has_quota {
+            if pos + QUOTA_FOOTER_LEN > bytes.len() {
+                return Err(MugenError::CorruptRecord(
+                    "truncated quota footer in manifest v3".to_string(),
+                ));
+            }
+            let qb = &bytes[pos..pos + QUOTA_FOOTER_LEN];
+            pos += QUOTA_FOOTER_LEN;
+            Some(u64::from_le_bytes([
+                qb[0], qb[1], qb[2], qb[3], qb[4], qb[5], qb[6], qb[7],
+            ]))
+        } else {
+            None
+        };
+
+        let mut key_sketches = HashMap::new();
+        if has_sketches {
+            if pos + SKETCH_TRAILER_HEADER_LEN > bytes.len() {
+                return Err(MugenError::CorruptRecord(
+                    "truncated sketch trailer header in manifest v3".to_string(),
+                ));
+            }
+            let sh = &bytes[pos..pos + SKETCH_TRAILER_HEADER_LEN];
+            if sh[0..8] != SKETCH_TRAILER_MAGIC {
+                return Err(MugenError::CorruptHeader(
+                    "invalid MGKSKCH1 magic in manifest v3 sketch trailer".to_string(),
+                ));
+            }
+            let count = u32::from_le_bytes([sh[8], sh[9], sh[10], sh[11]]) as usize;
+            let reserved = u32::from_le_bytes([sh[12], sh[13], sh[14], sh[15]]);
+            if reserved != 0 {
+                return Err(MugenError::CorruptHeader(
+                    "non-zero reserved field in manifest v3 sketch trailer".to_string(),
+                ));
+            }
+            if count > entry_count {
+                return Err(MugenError::CorruptHeader(format!(
+                    "manifest v3 sketch count ({count}) exceeds entry count ({entry_count})"
+                )));
+            }
+            pos += SKETCH_TRAILER_HEADER_LEN;
+            let rec_bytes = count.checked_mul(SKETCH_RECORD_LEN).ok_or_else(|| {
+                MugenError::CorruptHeader("sketch record size overflow".to_string())
+            })?;
+            let end = pos.checked_add(rec_bytes).ok_or_else(|| {
+                MugenError::CorruptHeader("sketch trailer end overflow".to_string())
+            })?;
+            if end != bytes.len() {
+                return Err(MugenError::CorruptRecord(
+                    "manifest v3 sketch trailer length mismatch".to_string(),
+                ));
+            }
+            key_sketches.reserve(count);
+            let mut prev_pid: Option<PageId> = None;
+            for i in 0..count {
+                let off = pos + i * SKETCH_RECORD_LEN;
+                let r = &bytes[off..off + SKETCH_RECORD_LEN];
+                let pid = u64::from_le_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]);
+                let s0 = u64::from_le_bytes([r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]]);
+                let s1 =
+                    u64::from_le_bytes([r[16], r[17], r[18], r[19], r[20], r[21], r[22], r[23]]);
+                if let Some(prev) = prev_pid {
+                    if pid <= prev {
+                        return Err(MugenError::CorruptRecord(
+                            "manifest v3 sketch records not strictly sorted by page_id".to_string(),
+                        ));
+                    }
+                }
+                prev_pid = Some(pid);
+                if !entries.contains_key(&pid) {
+                    return Err(MugenError::CorruptRecord(format!(
+                        "orphan key sketch for unknown page_id {pid}"
+                    )));
+                }
+                if [s0, s1] == [0, 0] {
+                    return Err(MugenError::CorruptRecord(
+                        "zero sentinel key sketch record in manifest v3".to_string(),
+                    ));
+                }
+                key_sketches.insert(pid, [s0, s1]);
+            }
+            pos = end;
+        }
+
+        if pos != bytes.len() {
+            return Err(MugenError::CorruptRecord(format!(
+                "manifest v3 trailing bytes: parsed {pos} of {}",
+                bytes.len()
+            )));
+        }
+
+        Ok(Self {
+            sig,
+            entries,
+            max_entries_cap: MAX_PAGE_ENTRIES,
+            persisted_max_warm_bytes,
+            key_sketches,
+        })
+    }
+
     pub fn try_to_bytes(&self) -> Result<Vec<u8>> {
         if self.entries.len() > self.max_entries_cap || self.entries.len() > MAX_PAGE_ENTRIES {
             return Err(MugenError::OutOfCapacity(format!(
@@ -569,6 +974,9 @@ impl ManifestIndex {
                 self.entries.len(),
                 self.max_entries_cap.min(MAX_PAGE_ENTRIES)
             )));
+        }
+        if self.entries.len() > MANIFEST_V2_MAX_ENTRIES {
+            return self.try_to_bytes_v3();
         }
 
         let sorted = self.entries();
@@ -680,6 +1088,9 @@ impl ManifestIndex {
             )));
         }
 
+        if bytes[SIGNATURE_LEN..SIGNATURE_LEN + 4] == DIR_MAGIC_V3 {
+            return Self::from_bytes_v3(bytes);
+        }
         let sig = MugenModelSignature::decode(&bytes[0..SIGNATURE_LEN])?;
         let dir_hdr = &bytes[SIGNATURE_LEN..min_len];
         let (has_quota_footer, has_sketches) = if dir_hdr[0..4] == DIR_MAGIC {
@@ -1226,5 +1637,103 @@ mod tests {
         let dcrc = crc32c(&orphan[SIGNATURE_LEN..SIGNATURE_LEN + 12]);
         orphan[SIGNATURE_LEN + 12..SIGNATURE_LEN + 16].copy_from_slice(&dcrc.to_le_bytes());
         assert!(ManifestIndex::from_bytes(&orphan).is_err());
+    }
+
+    #[test]
+    fn fb03_manifest_v1_v2_v3_roundtrip_and_3m_boundary() {
+        let cfg = crate::config::MugenConfig::default_8b_8k();
+        let sig = MugenModelSignature::from_geometry(&cfg.geometry, [0x77; 16], 0xCAFE_BABE);
+        let mut idx = ManifestIndex::new(sig);
+        for i in 0..10u64 {
+            idx.upsert(PageEntry {
+                page_id: i,
+                logical_pos_start: i * 64,
+                kvpage_offset: 4096 + i * 256,
+                kvpage_len: 256,
+                tok_offset: 8 + i * 100,
+                tok_count: 64,
+                tier: TierState::WarmKv,
+                unix_ts: 1_700_000_000 + i as i64,
+                minhash64: i * 17 + 1,
+                payload_crc32c: i as u32 + 10,
+            });
+        }
+        idx.set_persisted_max_warm_bytes(Some(128 << 20));
+        idx.set_key_sketch(3, [0x1111_2222_3333_4444, 0x5555_6666_7777_8888]);
+
+        // Small manifest still emits v2 (MID2) with identical binary size
+        let v2_bytes = idx.try_to_bytes().unwrap();
+        assert_eq!(
+            &v2_bytes[SIGNATURE_LEN..SIGNATURE_LEN + 4],
+            &DIR_MAGIC_WITH_QUOTA_AND_SKETCHES
+        );
+        let decoded_v2 = ManifestIndex::from_bytes(&v2_bytes).unwrap();
+        assert_eq!(decoded_v2.len(), 10);
+        assert_eq!(decoded_v2.persisted_max_warm_bytes(), Some(128 << 20));
+        assert_eq!(
+            decoded_v2.get_key_sketch(3),
+            Some([0x1111_2222_3333_4444, 0x5555_6666_7777_8888])
+        );
+
+        // Explicit v3 segmented manifest roundtrip
+        let v3_bytes = idx.try_to_bytes_v3().unwrap();
+        assert_eq!(&v3_bytes[SIGNATURE_LEN..SIGNATURE_LEN + 4], &DIR_MAGIC_V3);
+        let decoded_v3 = ManifestIndex::from_bytes(&v3_bytes).unwrap();
+        assert_eq!(decoded_v3.len(), 10);
+        assert_eq!(decoded_v3.persisted_max_warm_bytes(), Some(128 << 20));
+        assert_eq!(
+            decoded_v3.get_key_sketch(3),
+            Some([0x1111_2222_3333_4444, 0x5555_6666_7777_8888])
+        );
+
+        // Boundary check: > 3,000,000 entries header is accepted up to 16,777,216 (fail-closed if truncated)
+        assert_eq!(MAX_PAGE_ENTRIES, 16_777_216);
+        let mut fake_3m = Vec::with_capacity(SIGNATURE_LEN + DIR_V3_HEADER_LEN);
+        fake_3m.extend_from_slice(&sig.encode());
+        let mut hdr = [0u8; DIR_V3_HEADER_LEN];
+        hdr[0..4].copy_from_slice(&DIR_MAGIC_V3);
+        hdr[4..8].copy_from_slice(&3_000_001u32.to_le_bytes());
+        hdr[8..12].copy_from_slice(&0u32.to_le_bytes());
+        let segs = 3_000_001u32.div_ceil(MANIFEST_V3_SEGMENT_ENTRIES as u32);
+        hdr[12..16].copy_from_slice(&segs.to_le_bytes());
+        hdr[16..20].copy_from_slice(&0u32.to_le_bytes());
+        let hcrc = crc32c(&hdr[0..20]);
+        hdr[20..24].copy_from_slice(&hcrc.to_le_bytes());
+        fake_3m.extend_from_slice(&hdr);
+        // Truncated payload must fail-closed with zero OOM (F-B04)
+        assert!(ManifestIndex::from_bytes(&fake_3m).is_err());
+    }
+
+    #[test]
+    fn fb04_manifest_v3_forged_count_and_bitflip_fail_closed() {
+        let cfg = crate::config::MugenConfig::default_8b_8k();
+        let sig = MugenModelSignature::from_geometry(&cfg.geometry, [0x99; 16], 0xBEEF);
+        let mut idx = ManifestIndex::new(sig);
+        idx.upsert(PageEntry {
+            page_id: 7,
+            logical_pos_start: 448,
+            kvpage_offset: 4096,
+            kvpage_len: 128,
+            tok_offset: 8,
+            tok_count: 64,
+            tier: TierState::ColdTok,
+            unix_ts: 1_700_000_007,
+            minhash64: 77,
+            payload_crc32c: 0,
+        });
+        let v3 = idx.try_to_bytes_v3().unwrap();
+        // 1-bit flip across header, segment, and payload
+        for pos in [0, 64, 72, 87, 92, v3.len() - 1] {
+            let mut corrupted = v3.clone();
+            corrupted[pos] ^= 0x01;
+            assert!(ManifestIndex::from_bytes(&corrupted).is_err());
+        }
+        // Forged entry_count > MAX_PAGE_ENTRIES fails closed
+        let mut forged = v3.clone();
+        let bad_cnt = (MAX_PAGE_ENTRIES as u32) + 1;
+        forged[SIGNATURE_LEN + 4..SIGNATURE_LEN + 8].copy_from_slice(&bad_cnt.to_le_bytes());
+        let hcrc = crc32c(&forged[SIGNATURE_LEN..SIGNATURE_LEN + 20]);
+        forged[SIGNATURE_LEN + 20..SIGNATURE_LEN + 24].copy_from_slice(&hcrc.to_le_bytes());
+        assert!(ManifestIndex::from_bytes(&forged).is_err());
     }
 }

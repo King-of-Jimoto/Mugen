@@ -23,10 +23,10 @@ pub const DIRECT_KV_META_MAGIC: [u8; 8] = *b"MUGENKVS";
 pub const DIRECT_KV_META_VERSION: u32 = 1;
 pub const DIRECT_KV_META_HEADER_LEN: usize = 124;
 pub const DIRECT_KV_META_TRAILER_LEN: usize = 4;
-pub const MAX_DIRECT_KV_META_BYTES: u64 = 16 * 1024 * 1024;
-pub const MAX_DIRECT_KV_MIRROR_TOKENS: usize = 1_048_576;
-pub const MAX_RING_TAIL_BYTES: u64 = 32 * 1024 * 1024;
-pub const MAX_RING_TAIL_TOKENS: usize = 1_048_576;
+pub const MAX_DIRECT_KV_META_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_DIRECT_KV_MIRROR_TOKENS: usize = 4_194_304;
+pub const MAX_RING_TAIL_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_RING_TAIL_TOKENS: usize = 4_194_304;
 pub const MAX_RING_TAIL_BYTES_PER_TOK: usize = 64 * 1024;
 
 /// Restored per-page summary returned when reopening an existing on-disk session.
@@ -118,7 +118,7 @@ pub fn read_ring_tail_file(path: &Path) -> Result<Option<RestoredRingTail>> {
     }
     if meta.len() > MAX_RING_TAIL_BYTES {
         return Err(MugenError::OutOfCapacity(format!(
-            "ring_tail.mgring length ({}) exceeds 32 MiB cap",
+            "ring_tail.mgring length ({}) exceeds 128 MiB cap",
             meta.len()
         )));
     }
@@ -128,7 +128,7 @@ pub fn read_ring_tail_file(path: &Path) -> Result<Option<RestoredRingTail>> {
     file.take(MAX_RING_TAIL_BYTES + 1).read_to_end(&mut raw)?;
     if raw.len() as u64 > MAX_RING_TAIL_BYTES {
         return Err(MugenError::OutOfCapacity(
-            "ring_tail.mgring grew past 32 MiB cap while reading".to_string(),
+            "ring_tail.mgring grew past 128 MiB cap while reading".to_string(),
         ));
     }
     if raw.len() < 25 || raw[0..8] != RING_TAIL_MAGIC {
@@ -253,7 +253,7 @@ pub fn encode_ring_tail_bytes(
         .saturating_add(byte_sum);
     if total_len as u64 > MAX_RING_TAIL_BYTES {
         return Err(MugenError::OutOfCapacity(
-            "encoded ring_tail.mgring exceeds 32 MiB cap".to_string(),
+            "encoded ring_tail.mgring exceeds 128 MiB cap".to_string(),
         ));
     }
 
@@ -446,7 +446,7 @@ pub fn encode_direct_kv_meta_bytes(meta: &DirectKvSnapshotMeta) -> Result<Vec<u8
         .ok_or_else(|| MugenError::OutOfCapacity("direct_kv meta size overflow".to_string()))?;
     if (total_len as u64) > MAX_DIRECT_KV_META_BYTES {
         return Err(MugenError::OutOfCapacity(
-            "encoded direct_kv.mgkv.meta exceeds 16 MiB cap".to_string(),
+            "encoded direct_kv.mgkv.meta exceeds 32 MiB cap".to_string(),
         ));
     }
 
@@ -498,7 +498,7 @@ pub fn decode_direct_kv_meta_bytes(raw: &[u8]) -> Result<DirectKvSnapshotMeta> {
     }
     if (raw.len() as u64) > MAX_DIRECT_KV_META_BYTES {
         return Err(MugenError::OutOfCapacity(
-            "direct_kv.mgkv.meta exceeds 16 MiB cap".to_string(),
+            "direct_kv.mgkv.meta exceeds 32 MiB cap".to_string(),
         ));
     }
     if raw[0..8] != DIRECT_KV_META_MAGIC {
@@ -547,7 +547,7 @@ pub fn decode_direct_kv_meta_bytes(raw: &[u8]) -> Result<DirectKvSnapshotMeta> {
 
     if mirror_count > MAX_DIRECT_KV_MIRROR_TOKENS {
         return Err(MugenError::OutOfCapacity(
-            "direct_kv mirror_count exceeds 1M token cap".to_string(),
+            "direct_kv mirror_count exceeds 4Mi token cap".to_string(),
         ));
     }
     let expected_len = DIRECT_KV_META_HEADER_LEN
@@ -612,7 +612,7 @@ pub fn read_direct_kv_meta_file(path: &Path) -> Result<Option<DirectKvSnapshotMe
     }
     if md.len() > MAX_DIRECT_KV_META_BYTES {
         return Err(MugenError::OutOfCapacity(
-            "direct_kv.mgkv.meta exceeds 16 MiB cap".to_string(),
+            "direct_kv.mgkv.meta exceeds 32 MiB cap".to_string(),
         ));
     }
     let file = File::open(path)?;
@@ -775,5 +775,54 @@ mod tests {
         assert!(remove_direct_kv_snapshot(&dir).unwrap());
         assert!(read_direct_kv_meta_file(&meta_path).unwrap().is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fb05_direct_kv_snapshot_meta_supports_1_126m_window_and_rejects_over_4mi() {
+        let n = 1_126_000usize;
+        let mirror_tokens: Vec<TokenId> = (0..n as u32).map(|i| i % 128_000).collect();
+        let meta = DirectKvSnapshotMeta {
+            format_version: DIRECT_KV_META_VERSION,
+            model_weights_hash: [0x42; 16],
+            vocab_hash: 0xDEAD_BEEF_CAFE_BABE,
+            physical_window: 1_179_648,
+            n_layer: 64,
+            n_head_kv: 8,
+            head_dim: 128,
+            page_tokens: 512,
+            cache_type_k: 2,
+            cache_type_v: 2,
+            rope_scaling_mode: 0,
+            reserved_flags: 0,
+            rope_freq_base: 10_000_000.0,
+            rope_freq_scale: 1.0,
+            yarn_ext_factor: 0.0,
+            yarn_attn_factor: 1.0,
+            yarn_beta_fast: 32.0,
+            yarn_beta_slow: 1.0,
+            yarn_orig_ctx: 1_048_576,
+            evicted_pages: 4096,
+            next_logical_pos: 3_223_152,
+            kv_blob_bytes: 1_073_741_824,
+            kv_blob_crc32c: 0x1337_C0DE,
+            pinned_count: 1024,
+            recalled_count: 125_000,
+            turn_count: 976,
+            ring_count: 999_000,
+            mirror_tokens,
+        };
+        let encoded = encode_direct_kv_meta_bytes(&meta).expect("1.126M snapshot must encode");
+        let decoded = decode_direct_kv_meta_bytes(&encoded).expect("1.126M snapshot must decode");
+        assert_eq!(decoded, meta);
+
+        // Fail-closed above 4Mi (4_194_305)
+        let mut over = meta;
+        over.physical_window = 4_194_305;
+        over.pinned_count = 4_194_305;
+        over.recalled_count = 0;
+        over.turn_count = 0;
+        over.ring_count = 0;
+        over.mirror_tokens = vec![1u32; 4_194_305];
+        assert!(encode_direct_kv_meta_bytes(&over).is_err());
     }
 }
