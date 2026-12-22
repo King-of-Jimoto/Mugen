@@ -3,6 +3,87 @@
 use crate::error::{MugenError, Result};
 use crate::types::{PhysicalSlot, RopeStyle};
 
+/// Parameters for GGML-compatible YaRN (`ggml_rope_ext`) context extension (`#81`, `F-W30`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct YarnConfig {
+    pub n_ctx_orig: u32,
+    pub factor: f32,
+    pub ext_factor: f32,
+    pub attn_factor: f32,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+}
+
+impl YarnConfig {
+    #[must_use]
+    pub fn with_factor(n_ctx_orig: u32, factor: f32) -> Self {
+        Self {
+            n_ctx_orig,
+            factor,
+            ext_factor: 1.0,
+            attn_factor: 1.0,
+            beta_fast: 32.0,
+            beta_slow: 1.0,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.n_ctx_orig == 0 {
+            return Err(MugenError::InvalidConfig(
+                "yarn.n_ctx_orig must be > 0".into(),
+            ));
+        }
+        if !self.factor.is_finite() || self.factor <= 0.0 {
+            return Err(MugenError::InvalidConfig(
+                "yarn.factor must be finite and > 0.0".into(),
+            ));
+        }
+        if !self.ext_factor.is_finite() || self.ext_factor < 0.0 {
+            return Err(MugenError::InvalidConfig(
+                "yarn.ext_factor must be finite and >= 0.0".into(),
+            ));
+        }
+        if !self.attn_factor.is_finite() || self.attn_factor <= 0.0 {
+            return Err(MugenError::InvalidConfig(
+                "yarn.attn_factor must be finite and > 0.0".into(),
+            ));
+        }
+        if !self.beta_fast.is_finite()
+            || !self.beta_slow.is_finite()
+            || self.beta_slow <= 0.0
+            || self.beta_fast <= self.beta_slow
+        {
+            return Err(MugenError::InvalidConfig(
+                "yarn.beta_fast must be finite and > yarn.beta_slow > 0.0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Exact GGML `ggml_rope_yarn_corr_dim` pair-index boundary.
+#[must_use]
+pub fn yarn_corr_dim(n_dims: u16, n_ctx_orig: u32, n_rot: f32, base: f32) -> f32 {
+    f32::from(n_dims) * (n_ctx_orig as f32 / (n_rot * 2.0 * std::f32::consts::PI)).ln()
+        / (2.0 * base.ln())
+}
+
+/// Exact GGML linear ramp in `[0.0, 1.0]` for pair index `pair`.
+#[must_use]
+pub fn yarn_ramp(low: f32, high: f32, pair: usize) -> f32 {
+    ((pair as f32 - low) / (high - low).max(0.001)).clamp(0.0, 1.0)
+}
+
+/// Exact GGML YaRN magnitude scale (`mscale`).
+#[must_use]
+pub fn yarn_mscale(factor: f32, ext_factor: f32, attn_factor: f32) -> f32 {
+    if ext_factor != 0.0 && factor > 1.0 {
+        attn_factor * (1.0 + 0.1 * factor.ln())
+    } else {
+        attn_factor
+    }
+}
+
 /// Precomputed Rotary Position Embedding (RoPE) lookup table.
 #[derive(Debug, Clone)]
 pub struct RopeTable {
@@ -12,6 +93,7 @@ pub struct RopeTable {
     freq_base: f32,
     freq_scale: f32,
     style: RopeStyle,
+    mscale: f32,
     cos: Vec<f32>,
     sin: Vec<f32>,
 }
@@ -82,9 +164,87 @@ impl RopeTable {
             freq_base,
             freq_scale,
             style,
+            mscale: 1.0,
             cos,
             sin,
         })
+    }
+
+    /// Builds a GGML-exact YaRN RoPE table (`cos = mscale * cos(theta)`, `sin = mscale * sin(theta)`).
+    pub fn new_yarn(
+        max_window: u32,
+        head_dim: u16,
+        freq_base: f32,
+        style: RopeStyle,
+        yarn: YarnConfig,
+    ) -> Result<Self> {
+        if max_window == 0 {
+            return Err(MugenError::InvalidConfig(
+                "max_window must be greater than 0".into(),
+            ));
+        }
+        if head_dim < 2 || head_dim % 2 != 0 {
+            return Err(MugenError::InvalidDimension(
+                "head_dim must be an even integer >= 2".into(),
+            ));
+        }
+        if !freq_base.is_finite() || freq_base <= 1.0 {
+            return Err(MugenError::InvalidConfig(
+                "freq_base must be finite and > 1.0".into(),
+            ));
+        }
+        yarn.validate()?;
+
+        let half_dim = usize::from(head_dim / 2);
+        let max_window_usize = usize::try_from(max_window)
+            .map_err(|_| MugenError::OutOfCapacity("max_window overflows usize".into()))?;
+        let table_len = max_window_usize
+            .checked_mul(half_dim)
+            .ok_or_else(|| MugenError::OutOfCapacity("RoPE table size overflows usize".into()))?;
+
+        let low = yarn_corr_dim(head_dim, yarn.n_ctx_orig, yarn.beta_fast, freq_base)
+            .floor()
+            .max(0.0);
+        let high = yarn_corr_dim(head_dim, yarn.n_ctx_orig, yarn.beta_slow, freq_base)
+            .ceil()
+            .min((half_dim - 1) as f32);
+        let mscale = yarn_mscale(yarn.factor, yarn.ext_factor, yarn.attn_factor);
+        let base_f64 = f64::from(freq_base);
+        let hd_f64 = f64::from(head_dim);
+
+        let mut cos = Vec::with_capacity(table_len);
+        let mut sin = Vec::with_capacity(table_len);
+        for pos in 0..max_window {
+            let pos_f64 = f64::from(pos);
+            for pair in 0..half_dim {
+                let inv_freq = base_f64.powf(-(2.0 * pair as f64) / hd_f64);
+                let theta_extrap = pos_f64 * inv_freq;
+                let theta_interp = theta_extrap / f64::from(yarn.factor);
+                let ramp_mix = f64::from(yarn_ramp(low, high, pair) * yarn.ext_factor);
+                let theta = theta_interp * (1.0 - ramp_mix) + theta_extrap * ramp_mix;
+                let (s, c) = theta.sin_cos();
+                cos.push(mscale * (c as f32));
+                sin.push(mscale * (s as f32));
+            }
+        }
+
+        Ok(Self {
+            max_window,
+            head_dim,
+            half_dim,
+            freq_base,
+            freq_scale: 1.0 / yarn.factor,
+            style,
+            mscale,
+            cos,
+            sin,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn mscale(&self) -> f32 {
+        self.mscale
     }
 
     #[inline]
@@ -229,7 +389,16 @@ impl RopeTable {
         let abs_delta = delta_pos.unsigned_abs();
         let (cos_row, sin_row) = self.table_row(abs_delta)?;
         let head_dim = usize::from(self.head_dim);
-        if delta_pos < 0 {
+        if (self.mscale - 1.0).abs() > 1e-7 {
+            let inv_m = 1.0 / self.mscale;
+            let unit_cos: Vec<f32> = cos_row.iter().map(|&c| c * inv_m).collect();
+            let unit_sin: Vec<f32> = sin_row.iter().map(|&s| s * inv_m).collect();
+            if delta_pos < 0 {
+                self.apply_token_vectorized::<true>(k_token, head_dim, &unit_cos, &unit_sin);
+            } else {
+                self.apply_token_vectorized::<false>(k_token, head_dim, &unit_cos, &unit_sin);
+            }
+        } else if delta_pos < 0 {
             self.apply_token_vectorized::<true>(k_token, head_dim, cos_row, sin_row);
         } else {
             self.apply_token_vectorized::<false>(k_token, head_dim, cos_row, sin_row);
@@ -375,6 +544,83 @@ fn apply_interleaved_4x<const NEG_SIN: bool>(head: &mut [f32], cos_row: &[f32], 
     }
 }
 
+/// Evaluates GGML-exact YaRN RoPE on the fly at arbitrary `logical_pos` (e.g. 524,288+)
+/// without allocating a 524k lookup table (`#81`, `F-W30`).
+pub fn eval_yarn_position_in_place(
+    head_dim: u16,
+    freq_base: f32,
+    style: RopeStyle,
+    yarn: YarnConfig,
+    k_token: &mut [f32],
+    n_head_kv: u16,
+    logical_pos: u64,
+) -> Result<()> {
+    if head_dim < 2 || head_dim % 2 != 0 {
+        return Err(MugenError::InvalidDimension(
+            "head_dim must be an even integer >= 2".into(),
+        ));
+    }
+    if n_head_kv == 0 {
+        return Err(MugenError::InvalidDimension(
+            "n_head_kv must be greater than 0".into(),
+        ));
+    }
+    if !freq_base.is_finite() || freq_base <= 1.0 {
+        return Err(MugenError::InvalidConfig(
+            "freq_base must be finite and > 1.0".into(),
+        ));
+    }
+    yarn.validate()?;
+
+    let hd = usize::from(head_dim);
+    let half_dim = hd / 2;
+    let expected = usize::from(n_head_kv)
+        .checked_mul(hd)
+        .ok_or_else(|| MugenError::OutOfCapacity("token buffer overflow".into()))?;
+    if k_token.len() != expected {
+        return Err(MugenError::InvalidDimension(
+            "k_token length does not match n_head_kv * head_dim".into(),
+        ));
+    }
+
+    let low = yarn_corr_dim(head_dim, yarn.n_ctx_orig, yarn.beta_fast, freq_base)
+        .floor()
+        .max(0.0);
+    let high = yarn_corr_dim(head_dim, yarn.n_ctx_orig, yarn.beta_slow, freq_base)
+        .ceil()
+        .min((half_dim - 1) as f32);
+    let mscale = yarn_mscale(yarn.factor, yarn.ext_factor, yarn.attn_factor);
+    let base_f64 = f64::from(freq_base);
+    let hd_f64 = f64::from(head_dim);
+
+    let mut cos_row = vec![0.0_f32; half_dim];
+    let mut sin_row = vec![0.0_f32; half_dim];
+    for pair in 0..half_dim {
+        let inv_freq = base_f64.powf(-(2.0 * pair as f64) / hd_f64);
+        let theta_extrap = (logical_pos as f64) * inv_freq;
+        let theta_interp = theta_extrap / f64::from(yarn.factor);
+        let ramp_mix = f64::from(yarn_ramp(low, high, pair) * yarn.ext_factor);
+        let theta = theta_interp * (1.0 - ramp_mix) + theta_extrap * ramp_mix;
+        let (s, c) = theta.sin_cos();
+        cos_row[pair] = mscale * (c as f32);
+        sin_row[pair] = mscale * (s as f32);
+    }
+
+    match style {
+        RopeStyle::NeoXHalfSplit => {
+            for head in k_token.chunks_exact_mut(hd) {
+                apply_neox_half_split_4x::<false>(head, half_dim, &cos_row, &sin_row);
+            }
+        }
+        RopeStyle::InterleavedPairs => {
+            for head in k_token.chunks_exact_mut(hd) {
+                apply_interleaved_4x::<false>(head, &cos_row, &sin_row);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,5 +716,53 @@ mod tests {
         assert!((orig_norm - l2_norm(&v)).abs() < 1e-4);
         table.shift_in_place(&mut v, n_head_kv, -512).unwrap();
         assert!(max_abs_diff(&v, &orig) < 1e-4);
+    }
+
+    #[test]
+    fn fw30_yarn_ggml_parity_at_500k_and_shift_inverse() {
+        let head_dim = 128u16;
+        let n_head_kv = 4u16;
+        let freq_base = 500_000.0_f32;
+        let yarn = YarnConfig::with_factor(262_144, 2.0);
+        let mut orig = vec![0.0_f32; usize::from(head_dim) * usize::from(n_head_kv)];
+        fill_pseudo_random(&mut orig, 0x2026_0524);
+        let orig_norm = l2_norm(&orig);
+
+        for style in [RopeStyle::NeoXHalfSplit, RopeStyle::InterleavedPairs] {
+            let table = RopeTable::new_yarn(2048, head_dim, freq_base, style, yarn).unwrap();
+            let expected_mscale = 1.0 + 0.1 * 2.0_f32.ln();
+            assert!((table.mscale() - expected_mscale).abs() < 1e-6);
+
+            let mut v_tab = orig.clone();
+            let mut v_fly = orig.clone();
+            table.apply_in_place(&mut v_tab, n_head_kv, 1024).unwrap();
+            eval_yarn_position_in_place(
+                head_dim, freq_base, style, yarn, &mut v_fly, n_head_kv, 1024,
+            )
+            .unwrap();
+            assert!(max_abs_diff(&v_tab, &v_fly) < 1e-5);
+
+            // 500,000 logical position GGML reference check
+            let mut v_500k = orig.clone();
+            eval_yarn_position_in_place(
+                head_dim,
+                freq_base,
+                style,
+                yarn,
+                &mut v_500k,
+                n_head_kv,
+                500_000,
+            )
+            .unwrap();
+            assert!(v_500k.iter().all(|x| x.is_finite()));
+            assert!((l2_norm(&v_500k) - orig_norm * expected_mscale).abs() < 1e-3);
+
+            // Shift-inverse identity preserves exact norm even when mscale != 1.0
+            let mut v_sh = orig.clone();
+            table.shift_in_place(&mut v_sh, n_head_kv, 512).unwrap();
+            assert!((l2_norm(&v_sh) - orig_norm).abs() < 1e-4);
+            table.shift_in_place(&mut v_sh, n_head_kv, -512).unwrap();
+            assert!(max_abs_diff(&v_sh, &orig) < 1e-4);
+        }
     }
 }

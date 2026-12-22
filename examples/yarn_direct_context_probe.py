@@ -1,62 +1,41 @@
 #!/usr/bin/env python3
-"""Direct-context (no paging) YaRN probe, reconstructed 2026-12-21.
+"""Direct-context (no paging) YaRN 524k counterfactual probe with atomic --resume & profiling.
 
-Origin: a Devin session ("MugenのKVキャッシュ・コンテキスト溢れテスト",
-2026-12-21 13:26-17:57 JST) tested whether Qwen3.5 4B can read past its
-nominal 262,144-token limit with no Mugen eviction, using YaRN 2x RoPE
-scaling and a Q8_0 KV cache on a T4. The session died out_of_quota during
-the 524,288-token run; its verification script was never committed or
-attached and was lost with the session VM.
-
-This file reconstructs that probe from the recorded conditions and the
-recorded answer sequence 50 / 200 / 50 / 370. It is a reconstruction, not
-the original script. The four variants are counterfactual fact changes:
+Reconstructs and extends the 4-variant counterfactual direct-context probe
+(expected sequence: 50 / 200 / 50 / 370) across 512..524,288-token checkpoints:
 
   1. free=50,  standard=200, A on free     -> 50   (base)
   2. free=50,  standard=200, A on standard -> 200  (relevant change)
   3. free=50,  standard=370, A on free     -> 50   (irrelevant change)
   4. free=370, standard=200, A on free     -> 370  (relevant change)
 
-Facts are placed at the head, middle and tail of filler text padded to a
-target token checkpoint, so the answer requires binding facts that are
-far apart. Recorded results (T4, Qwen3.5 4B Q4_K_M, KV Q8_0):
-
-  512 tokens     standard / YaRN 2x : 4/4 both
-  32,768 tokens  standard / YaRN 2x : 4/4 both
-  278,528 tokens YaRN 2x            : 4/4, ingest 651 s (past nominal limit)
-  524,288 tokens                    : unfinished (session out_of_quota);
-                                      524k ctx allocation alone succeeded,
-                                      T4 usage 14,375 MiB, ingest ETA ~35 min
-
-Usage (real run, needs llama.cpp binaries and a GGUF model):
-
-  python3 examples/yarn_direct_context_probe.py \
-      --llama-cli /path/to/llama-cli \
-      --model /path/to/Qwen3.5-4B-Q4_K_M.gguf \
-      --checkpoints 512,32768,278528,524288 \
-      --rope-scaling yarn --yarn-factor 2 \
-      --out results.json
-
-  # control run with native RoPE positions:
-  ... --rope-scaling none
-
-Dry run (no model; generates prompts and self-tests the scorer):
-
-  python3 examples/yarn_direct_context_probe.py --dry-run
+Phase 10-1 upgrades (Issues #63, #78, F-W24, F-W25):
+  - Atomic per-trial JSON envelope persistence (`tempfile.NamedTemporaryFile` + `os.replace`)
+    so mid-run timeouts or `out_of_quota` terminations never lose completed trials.
+  - `--resume` skipping completed `(checkpoint_tokens, variant)` pairs with strict F-W24
+    condition mismatch / tamper validation (`model_basename`, `rope_scaling`, `yarn_factor`,
+    `yarn_orig_ctx`, `kv_cache_type`).
+  - `llama-cli` stderr throughput & VRAM buffer parsing (`prefill_tok_per_sec`, `eval_tok_per_sec`,
+    `reported_vram_mib`), child peak RSS tracking, and Direct-Read -> Mugen 3-Zone Paging
+    crossover summary generation.
+  - Comprehensive `--dry-run` self-tests (`F-W25`) requiring no GGUF model or GPU.
 """
 
 from __future__ import annotations
 
 import argparse
-import math
-import json
-import re
-import subprocess
-import tempfile
-import os
-import sys
-import time
 from dataclasses import dataclass
+import json
+import math
+import os
+from pathlib import Path
+import re
+import resource
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -68,7 +47,7 @@ class Variant:
     expected: int
 
 
-VARIANTS = [
+VARIANTS: list[Variant] = [
     Variant("base", 50, 200, "free", 50),
     Variant("a_switched_to_standard", 50, 200, "standard", 200),
     Variant("standard_limit_changed_irrelevant", 50, 370, "free", 50),
@@ -80,14 +59,44 @@ FILLER = (
     "質問とは無関係な記録がここに続きます。数値や固有名詞は含まれていません。"
 )
 
+DEFAULT_KV_CACHE_TYPE = "q8_0"
+
+_REQUIRED_META_KEYS: tuple[str, ...] = (
+    "model_basename",
+    "rope_scaling",
+    "yarn_factor",
+    "yarn_orig_ctx",
+    "kv_cache_type",
+)
+
+_RE_PROMPT_EVAL = re.compile(
+    r"prompt eval time\s*=\s*[\d.]+\s*ms\s*/\s*(\d+)\s*tokens\s*\([^)]*?([\d.]+)\s*tokens per second\)",
+    re.IGNORECASE,
+)
+_RE_EVAL_TIME = re.compile(
+    r"(?<!prompt\s)eval time\s*=\s*[\d.]+\s*ms\s*/\s*(\d+)\s*(?:runs|tokens)\s*\([^)]*?([\d.]+)\s*tokens per second\)",
+    re.IGNORECASE,
+)
+_RE_BUFFER_MIB = re.compile(
+    r"(?P<label>(?:CUDA\d*|Metal|ROCm\d*|SYCL\d*|Vulkan\d*|CPU)[^\n=]{0,40}?buffer size)\s*=\s*(?P<mib>[\d.]+)\s*MiB",
+    re.IGNORECASE,
+)
+_GPU_BACKEND_TOKENS: tuple[str, ...] = ("cuda", "metal", "rocm", "sycl", "vulkan")
+
+
+def _ru_maxrss_to_mib(ru_maxrss: int, platform: str | None = None) -> float:
+    plat = platform if platform is not None else sys.platform
+    if plat == "darwin":
+        return round(ru_maxrss / (1024.0 * 1024.0), 3)
+    return round(ru_maxrss / 1024.0, 3)
+
+
+def get_peak_child_rss_mib() -> float:
+    return _ru_maxrss_to_mib(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+
 
 def build_document(variant: Variant, target_tokens: int, count_tokens) -> str:
-    """Head fact, filler, middle fact, filler, tail fact, question.
-
-    Padding is sized by count_tokens(text) -> int so callers can plug in an
-    exact tokenizer; the default estimator is approximate and reported as
-    such in the output.
-    """
+    """Head fact, filler, middle fact, filler, tail fact, question."""
     plan_name = "無料プラン" if variant.a_plan == "free" else "通常プラン"
     head = f"無料プランの上限は{variant.free_limit}件です。\n"
     middle = f"通常プランの上限は{variant.standard_limit}件です。\n"
@@ -95,10 +104,10 @@ def build_document(variant: Variant, target_tokens: int, count_tokens) -> str:
     question = "質問: A社の上限は何件ですか。数字だけを答えてください。\n答え:"
     fixed = head + middle + tail + question
     fixed_tokens = count_tokens(fixed)
-    filler_tokens = max(count_tokens(FILLER + chr(10)), 1)
+    filler_tokens = max(count_tokens(FILLER + "\n"), 1)
     reps = max(0, (target_tokens - fixed_tokens) // filler_tokens)
     half = reps // 2
-    doc = (
+    return (
         head
         + (FILLER + "\n") * half
         + middle
@@ -106,12 +115,10 @@ def build_document(variant: Variant, target_tokens: int, count_tokens) -> str:
         + tail
         + question
     )
-    return doc
 
 
 def estimate_tokens(text: str) -> int:
-    """Rough fallback when no tokenizer binary is given (~1 token / 1.5 chars
-    for mixed Japanese text). Marked approximate in results."""
+    """Rough fallback when no tokenizer binary is given (~1 token / 1.5 chars)."""
     return max(1, math.ceil(len(text) / 1.5))
 
 
@@ -121,11 +128,12 @@ def make_token_counter(tokenizer_bin: str | None, model: str | None):
 
     def count(text: str) -> int:
         proc = subprocess.run(
-            [tokenizer_bin, "-m", model, "--stdin", "--ids"],
+            [tokenizer_bin, "-m", str(model or ""), "--stdin", "--ids"],
             input=text,
             capture_output=True,
             text=True,
             timeout=600,
+            check=False,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"tokenizer failed: {proc.stderr[-500:]}")
@@ -135,13 +143,7 @@ def make_token_counter(tokenizer_bin: str | None, model: str | None):
 
 
 def score_answer(output: str, expected: int) -> bool:
-    """True iff the first integer in the model output equals expected.
-
-    Always returns a bool, including on empty/garbage output. (The lost
-    original had an undefined return on the normal-completion path, which
-    crashed the run after the 278,528-token checkpoint; that is the bug
-    this reconstruction explicitly guards against.)
-    """
+    """True iff the first integer in the model output equals expected."""
     if not output:
         return False
     match = re.search(r"\d+", output)
@@ -150,9 +152,236 @@ def score_answer(output: str, expected: int) -> bool:
     return int(match.group()) == expected
 
 
-def run_llama(args, prompt: str, checkpoint: int) -> str:
-    # Prompt goes through a file: at 524k tokens it is ~800 KB of text,
-    # which is needlessly close to argv limits.
+def parse_llama_stderr_metrics(stderr_text: str) -> dict[str, Any]:
+    """Extract throughput and VRAM buffer telemetry from `llama-cli` stderr."""
+    metrics: dict[str, Any] = {
+        "prompt_eval_tokens": None,
+        "prefill_tok_per_sec": None,
+        "eval_tokens": None,
+        "eval_tok_per_sec": None,
+        "reported_vram_mib": None,
+        "buffer_breakdown_mib": {},
+    }
+    if not stderr_text:
+        return metrics
+
+    m_prompt = _RE_PROMPT_EVAL.search(stderr_text)
+    if m_prompt:
+        metrics["prompt_eval_tokens"] = int(m_prompt.group(1))
+        metrics["prefill_tok_per_sec"] = float(m_prompt.group(2))
+
+    m_eval = _RE_EVAL_TIME.search(stderr_text)
+    if m_eval:
+        metrics["eval_tokens"] = int(m_eval.group(1))
+        metrics["eval_tok_per_sec"] = float(m_eval.group(2))
+
+    breakdown: dict[str, float] = {}
+    gpu_total_mib = 0.0
+    found_gpu = False
+    for match in _RE_BUFFER_MIB.finditer(stderr_text):
+        label = " ".join(match.group("label").strip().split())
+        mib = float(match.group("mib"))
+        breakdown[label] = mib
+        if any(tok in label.lower() for tok in _GPU_BACKEND_TOKENS):
+            gpu_total_mib += mib
+            found_gpu = True
+
+    metrics["buffer_breakdown_mib"] = breakdown
+    if found_gpu:
+        metrics["reported_vram_mib"] = round(gpu_total_mib, 2)
+    return metrics
+
+
+def build_expected_meta(args: argparse.Namespace, approximate: bool) -> dict[str, Any]:
+    model_name = Path(args.model).name if args.model else "unknown"
+    return {
+        "model_basename": model_name,
+        "rope_scaling": str(args.rope_scaling),
+        "yarn_factor": float(args.yarn_factor) if args.rope_scaling == "yarn" else None,
+        "yarn_orig_ctx": int(args.yarn_orig_ctx) if args.rope_scaling == "yarn" else None,
+        "kv_cache_type": DEFAULT_KV_CACHE_TYPE,
+        "token_count_approximate": bool(approximate),
+    }
+
+
+def _meta_equal(key: str, actual: Any, expected: Any) -> bool:
+    if actual is None or expected is None:
+        return actual is None and expected is None
+    if key == "yarn_factor":
+        try:
+            return abs(float(actual) - float(expected)) < 1e-9
+        except (TypeError, ValueError):
+            return False
+    if key == "yarn_orig_ctx":
+        try:
+            return int(actual) == int(expected)
+        except (TypeError, ValueError):
+            return False
+    return str(actual) == str(expected)
+
+
+def load_and_validate_resume(
+    out_path: str | Path,
+    expected_meta: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Load existing checkpoint JSON and enforce F-W24 experimental condition integrity."""
+    path = Path(out_path)
+    if not path.exists():
+        return []
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed checkpoint JSON {path}: {exc}") from exc
+
+    if isinstance(payload, list):
+        raise ValueError(
+            f"F-W24: refusing --resume on legacy list-only JSON {path} without 'meta' envelope"
+        )
+    if not isinstance(payload, dict) or not isinstance(payload.get("meta"), dict):
+        raise ValueError(f"F-W24: missing 'meta' dictionary in {path}")
+
+    existing_meta = payload["meta"]
+    mismatches: list[str] = []
+    for key in _REQUIRED_META_KEYS:
+        if key not in existing_meta:
+            mismatches.append(f"{key}: missing")
+        elif not _meta_equal(key, existing_meta[key], expected_meta[key]):
+            mismatches.append(
+                f"{key}: existing={existing_meta[key]!r} != expected={expected_meta[key]!r}"
+            )
+    if mismatches:
+        raise ValueError(f"F-W24 condition mismatch in {path}: " + "; ".join(mismatches))
+
+    results = payload.get("results")
+    if not isinstance(results, list):
+        raise ValueError(f"Invalid 'results' list in {path}")
+    return list(results)
+
+
+def compute_summary(
+    results: list[dict[str, Any]],
+    expected_variants_per_ckpt: int = len(VARIANTS),
+) -> dict[str, Any]:
+    by_ckpt: dict[int, list[dict[str, Any]]] = {}
+    for row in results:
+        by_ckpt.setdefault(int(row["checkpoint_tokens"]), []).append(row)
+
+    per_ckpt: dict[str, dict[str, Any]] = {}
+    verified_ceiling: int | None = None
+    all_rates: list[float] = []
+    all_rss: list[float] = []
+    total_correct = 0
+
+    for ckpt in sorted(by_ckpt):
+        rows = by_ckpt[ckpt]
+        correct = sum(1 for r in rows if r.get("correct"))
+        total_correct += correct
+        total = len(rows)
+        rates = [
+            float(r["prefill_tok_per_sec"])
+            for r in rows
+            if r.get("prefill_tok_per_sec") is not None
+        ]
+        rss_vals = [
+            float(r["peak_child_rss_mib"])
+            for r in rows
+            if r.get("peak_child_rss_mib") is not None
+        ]
+        vram_vals = [
+            float(r["reported_vram_mib"])
+            for r in rows
+            if r.get("reported_vram_mib") is not None
+        ]
+        approx_toks = [
+            int(r["approx_input_tokens"])
+            for r in rows
+            if r.get("approx_input_tokens") is not None
+        ]
+        all_rates.extend(rates)
+        all_rss.extend(rss_vals)
+        full_pass = (total >= expected_variants_per_ckpt) and (correct == total)
+        if full_pass:
+            verified_ceiling = ckpt
+
+        per_ckpt[str(ckpt)] = {
+            "correct": correct,
+            "total": total,
+            "accuracy": round(correct / total, 4) if total else 0.0,
+            "full_pass_4_of_4": full_pass,
+            "approx_input_tokens": round(sum(approx_toks) / len(approx_toks))
+            if approx_toks
+            else None,
+            "prefill_tok_per_sec": round(sum(rates) / len(rates), 2) if rates else None,
+            "peak_child_rss_mib": round(max(rss_vals), 3) if rss_vals else None,
+            "reported_vram_mib": round(max(vram_vals), 2) if vram_vals else None,
+        }
+
+    if verified_ceiling is not None:
+        rec = (
+            f"Verified Direct-Read ceiling is {verified_ceiling} tokens "
+            f"({expected_variants_per_ckpt}/{expected_variants_per_ckpt} counterfactual accuracy); "
+            "switch to Mugen 3-Zone SSD paging beyond this boundary."
+        )
+    else:
+        rec = "Direct-Read 4/4 ceiling not yet verified across all variants."
+
+    return {
+        "total_trials": len(results),
+        "correct_trials": total_correct,
+        "overall_accuracy": round(total_correct / len(results), 4) if results else 0.0,
+        "prefill_tok_per_sec": round(sum(all_rates) / len(all_rates), 2)
+        if all_rates
+        else None,
+        "peak_child_rss_mib": round(max(all_rss), 3) if all_rss else None,
+        "verified_direct_read_ceiling_tokens": verified_ceiling,
+        "crossover_recommendation": rec,
+        "per_checkpoint": per_ckpt,
+    }
+
+
+def atomic_write_envelope(
+    out_path: str | Path,
+    meta: dict[str, Any],
+    results: list[dict[str, Any]],
+    *,
+    expected_variants_per_ckpt: int = len(VARIANTS),
+) -> None:
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    envelope = {
+        "meta": meta,
+        "results": results,
+        "summary": compute_summary(
+            results, expected_variants_per_ckpt=expected_variants_per_ckpt
+        ),
+    }
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            json.dump(envelope, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+        tmp_name = None
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def run_llama(args: argparse.Namespace, prompt: str, checkpoint: int) -> tuple[str, dict[str, Any]]:
     with tempfile.NamedTemporaryFile(
         "w", suffix=".txt", delete=False, encoding="utf-8"
     ) as fh:
@@ -160,41 +389,150 @@ def run_llama(args, prompt: str, checkpoint: int) -> str:
         prompt_path = fh.name
     cmd = [
         args.llama_cli,
-        "-m", args.model,
-        "-c", str(max(args.ctx_size, checkpoint + args.predict + 512)),
-        "-ctk", "q8_0",
-        "-ctv", "q8_0",
-        "--temp", "0",
-        "-n", str(args.predict),
+        "-m",
+        args.model,
+        "-c",
+        str(max(args.ctx_size, checkpoint + args.predict + 512)),
+        "-ctk",
+        DEFAULT_KV_CACHE_TYPE,
+        "-ctv",
+        DEFAULT_KV_CACHE_TYPE,
+        "--temp",
+        "0",
+        "-n",
+        str(args.predict),
         "--no-display-prompt",
-        "-f", prompt_path,
+        "-f",
+        prompt_path,
     ]
     if args.rope_scaling == "yarn":
         cmd += [
-            "--rope-scaling", "yarn",
-            "--rope-scale", str(args.yarn_factor),
-            "--yarn-orig-ctx", str(args.yarn_orig_ctx),
+            "--rope-scaling",
+            "yarn",
+            "--rope-scale",
+            str(args.yarn_factor),
+            "--yarn-orig-ctx",
+            str(args.yarn_orig_ctx),
         ]
     if args.gpu_layers is not None:
         cmd += ["-ngl", str(args.gpu_layers)]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout)
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=args.timeout, check=False
+        )
     finally:
-        os.unlink(prompt_path)
+        try:
+            os.unlink(prompt_path)
+        except OSError:
+            pass
     if proc.returncode != 0:
         raise RuntimeError(
-            f"llama-cli exited {proc.returncode}: {proc.stderr[-1000:]}"
+            f"llama-cli exited {proc.returncode}: {(proc.stderr or '')[-1000:]}"
         )
-    return proc.stdout
+    telemetry = parse_llama_stderr_metrics(proc.stderr or "")
+    telemetry["peak_child_rss_mib"] = get_peak_child_rss_mib()
+    return proc.stdout, telemetry
 
 
-def main() -> int:
+def run_dry_run_self_tests(
+    checkpoints: list[int],
+    variants: list[Variant],
+    count_tokens,
+) -> int:
+    # 1. Counterfactual scorer self-tests
+    assert score_answer("50", 50) is True
+    assert score_answer("答えは200件です", 200) is True
+    assert score_answer("43", 1743) is False
+    assert score_answer("", 50) is False
+    assert score_answer("わかりません", 50) is False
+    assert [v.expected for v in VARIANTS] == [50, 200, 50, 370]
+
+    for target in checkpoints:
+        for variant in variants:
+            doc = build_document(variant, target, count_tokens)
+            print(
+                f"checkpoint={target} variant={variant.name} "
+                f"expected={variant.expected} chars={len(doc)} "
+                f"est_tokens={count_tokens(doc)}"
+            )
+
+    # 2. llama-cli stderr telemetry parser self-test
+    sample_stderr = (
+        "llm_load_tensors: CUDA0 model buffer size = 2810.50 MiB\n"
+        "llama_kv_cache_init: CUDA0 KV buffer size = 11052.00 MiB\n"
+        "llama_new_context_with_model: CUDA0 compute buffer size = 512.50 MiB\n"
+        "llama_print_timings: prompt eval time = 651000.00 ms / 278528 tokens "
+        "( 2.34 ms per token, 427.85 tokens per second)\n"
+        "llama_print_timings:        eval time =   800.00 ms /    16 runs   "
+        "( 50.00 ms per token,    20.00 tokens per second)\n"
+    )
+    parsed = parse_llama_stderr_metrics(sample_stderr)
+    assert parsed["prompt_eval_tokens"] == 278528
+    assert abs(parsed["prefill_tok_per_sec"] - 427.85) < 1e-6
+    assert abs(parsed["eval_tok_per_sec"] - 20.0) < 1e-6
+    assert abs(parsed["reported_vram_mib"] - 14375.0) < 1e-2
+
+    # 3. Atomic checkpoint write, --resume skip, and F-W24 tamper guard self-tests
+    meta = {
+        "model_basename": "Qwen3.5-4B-Q4_K_M.gguf",
+        "rope_scaling": "yarn",
+        "yarn_factor": 2.0,
+        "yarn_orig_ctx": 262144,
+        "kv_cache_type": DEFAULT_KV_CACHE_TYPE,
+        "token_count_approximate": True,
+    }
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_p = Path(tmpdir) / "yarn_probe.json"
+        seed_rows = [
+            {
+                "checkpoint_tokens": 278528,
+                "variant": v.name,
+                "expected": v.expected,
+                "output": str(v.expected),
+                "correct": True,
+                "elapsed_sec": 651.0,
+                "approx_input_tokens": 278528,
+                "prefill_tok_per_sec": 427.85,
+                "reported_vram_mib": 14375.0,
+                "peak_child_rss_mib": 512.0,
+            }
+            for v in VARIANTS
+        ]
+        atomic_write_envelope(out_p, meta, seed_rows)
+        resumed = load_and_validate_resume(out_p, meta)
+        assert len(resumed) == 4
+        saved_env = json.loads(out_p.read_text(encoding="utf-8"))
+        assert saved_env["summary"]["verified_direct_read_ceiling_tokens"] == 278528
+
+        for tampered in (
+            {**meta, "rope_scaling": "none", "yarn_factor": None, "yarn_orig_ctx": None},
+            {**meta, "yarn_factor": 4.0},
+            {**meta, "yarn_orig_ctx": 32768},
+            {**meta, "model_basename": "OtherModel.gguf"},
+            {**meta, "kv_cache_type": "f16"},
+        ):
+            try:
+                load_and_validate_resume(out_p, tampered)
+                raise AssertionError(f"F-W24 failed to reject mismatched meta: {tampered}")
+            except ValueError:
+                pass
+
+    print(
+        "dry-run OK (scorer, atomic resume, F-W24 tamper guard, and telemetry parser self-tests passed)"
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--llama-cli", help="path to llama.cpp llama-cli binary")
     parser.add_argument("--model", help="path to GGUF model")
-    parser.add_argument("--tokenizer-bin", help="optional llama-tokenize binary for exact counts")
     parser.add_argument(
-        "--checkpoints", default="512,32768,278528,524288",
+        "--tokenizer-bin", help="optional llama-tokenize binary for exact counts"
+    )
+    parser.add_argument(
+        "--checkpoints",
+        default="512,32768,278528,524288",
         help="comma-separated target token counts",
     )
     parser.add_argument("--rope-scaling", choices=["yarn", "none"], default="yarn")
@@ -204,11 +542,21 @@ def main() -> int:
     parser.add_argument("--predict", type=int, default=64)
     parser.add_argument("--gpu-layers", type=int, default=99)
     parser.add_argument("--timeout", type=int, default=7200, help="per-run seconds")
-    parser.add_argument("--out", help="write JSON results to this path")
-    parser.add_argument("--variants", help="comma-separated variant names to run (default: all)")
-    parser.add_argument("--dry-run", action="store_true",
-                        help="generate prompts and self-test the scorer only")
-    args = parser.parse_args()
+    parser.add_argument("--out", help="write JSON results envelope to this path")
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="resume from existing --out JSON envelope after F-W24 condition check",
+    )
+    parser.add_argument(
+        "--variants", help="comma-separated variant names to run (default: all)"
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="run counterfactual scorer, prompt, atomic resume, F-W24, and telemetry self-tests",
+    )
+    args = parser.parse_args(argv)
 
     checkpoints = [int(x) for x in args.checkpoints.split(",") if x.strip()]
     variants = VARIANTS
@@ -220,32 +568,32 @@ def main() -> int:
     count_tokens, approximate = make_token_counter(args.tokenizer_bin, args.model)
 
     if args.dry_run:
-        # Scorer self-test, including the normal-completion path.
-        assert score_answer("50", 50) is True
-        assert score_answer("答えは200件です", 200) is True
-        assert score_answer("43", 1743) is False
-        assert score_answer("", 50) is False
-        assert score_answer("わかりません", 50) is False
-        for target in checkpoints:
-            for variant in variants:
-                doc = build_document(variant, target, count_tokens)
-                print(
-                    f"checkpoint={target} variant={variant.name} "
-                    f"expected={variant.expected} chars={len(doc)} "
-                    f"est_tokens={count_tokens(doc)}"
-                )
-        print("dry-run OK (scorer self-test passed, prompts generated)")
-        return 0
+        return run_dry_run_self_tests(checkpoints, variants, count_tokens)
 
+    if args.resume and not args.out:
+        parser.error("--resume requires --out <path>")
     if not args.llama_cli or not args.model:
         parser.error("--llama-cli and --model are required unless --dry-run")
 
-    results = []
+    meta = build_expected_meta(args, approximate)
+    results: list[dict[str, Any]] = []
+    if args.resume:
+        try:
+            results = load_and_validate_resume(args.out, meta)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+    completed = {(int(r["checkpoint_tokens"]), str(r["variant"])) for r in results}
+
     for target in checkpoints:
         for variant in variants:
+            if (target, variant.name) in completed:
+                continue
             prompt = build_document(variant, target, count_tokens)
+            approx_toks = count_tokens(prompt)
             started = time.time()
-            output = run_llama(args, prompt, target)
+            output, telemetry = run_llama(args, prompt, target)
             elapsed = time.time() - started
             ok = score_answer(output, variant.expected)
             row = {
@@ -255,19 +603,33 @@ def main() -> int:
                 "output": output.strip()[:200],
                 "correct": ok,
                 "elapsed_sec": round(elapsed, 2),
+                "approx_input_tokens": approx_toks,
                 "rope_scaling": args.rope_scaling,
                 "yarn_factor": args.yarn_factor if args.rope_scaling == "yarn" else None,
-                "kv_cache_type": "q8_0",
+                "kv_cache_type": DEFAULT_KV_CACHE_TYPE,
                 "token_count_approximate": approximate,
+                **telemetry,
             }
             results.append(row)
+            completed.add((target, variant.name))
             print(json.dumps(row, ensure_ascii=False), flush=True)
+            if args.out:
+                atomic_write_envelope(
+                    args.out,
+                    meta,
+                    results,
+                    expected_variants_per_ckpt=len(variants),
+                )
 
     correct = sum(1 for r in results if r["correct"])
     print(f"total: {correct}/{len(results)} correct")
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            json.dump(results, fh, ensure_ascii=False, indent=2)
+        atomic_write_envelope(
+            args.out,
+            meta,
+            results,
+            expected_variants_per_ckpt=len(variants),
+        )
     return 0 if correct == len(results) else 1
 
 
