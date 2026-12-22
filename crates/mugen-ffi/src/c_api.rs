@@ -234,7 +234,7 @@ pub struct MugenEngine {
     ring_tail_dirty: bool,
     last_ring_actions: Vec<MugenRingActionC>,
     last_turn_mounts: Vec<MugenPageMountC>,
-    last_turn_synth_tokens: Vec<u32>,
+    last_turn_prefill_tokens: Vec<u32>,
     selected_builtin_pages: Vec<PageId>,
     selected_plugin_signature: Vec<(u8, u64, f32)>,
     rollup_engine: RollupEngine<SalientIdfRollupSummarizer>,
@@ -483,7 +483,7 @@ pub unsafe extern "C" fn mugen_engine_create(
             ring_tail_dirty: false,
             last_ring_actions: Vec::new(),
             last_turn_mounts: Vec::new(),
-            last_turn_synth_tokens: Vec::new(),
+            last_turn_prefill_tokens: Vec::new(),
             selected_builtin_pages: Vec::new(),
             selected_plugin_signature: Vec::new(),
             rollup_engine: RollupEngine::new(8, SalientIdfRollupSummarizer::default())
@@ -591,11 +591,12 @@ pub unsafe extern "C" fn mugen_engine_open_session(
         let mut builtin_selector = BuiltinMinHashSelector::with_config(
             SelectorConfig::for_physical_window(rust_cfg.total_window()),
         );
+        builtin_selector.set_on_disk_backed(true);
         let mut rollup_engine =
             RollupEngine::new(8, SalientIdfRollupSummarizer::default()).expect("fanout 8 valid");
         let mut warm_page_set = HashSet::new();
         let mut warm_sketch_pids: Vec<PageId> = Vec::new();
-        let mut page_tokens_store: HashMap<PageId, Box<[TokenId]>> = HashMap::new();
+        let page_tokens_store: HashMap<PageId, Box<[TokenId]>> = HashMap::new();
         let mut any_warm = false;
 
         let mut vocab_piece_cache: HashMap<TokenId, Box<[u8]>> = HashMap::new();
@@ -608,7 +609,6 @@ pub unsafe extern "C" fn mugen_engine_open_session(
         }
 
         for rp in store.restored_pages() {
-            page_tokens_store.insert(rp.page_id, rp.tokens.clone().into_boxed_slice());
             if rp.tier == TierState::WarmKv {
                 warm_page_set.insert(rp.page_id);
                 any_warm = true;
@@ -621,6 +621,9 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             builtin_selector.on_page_evicted_with_text(
                 rp.page_id, &rp.tokens, text_opt, 1.0, rp.tier, rp.unix_ts,
             );
+            if let Some((off, flen)) = store.wal_location_of(rp.page_id) {
+                builtin_selector.set_wal_location(rp.page_id, off, flen);
+            }
             if let Some(sk) = rp.key_sketch {
                 builtin_selector.attach_key_sketch(rp.page_id, sk);
                 if rp.tier == TierState::WarmKv {
@@ -711,7 +714,7 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             ring_tail_dirty: false,
             last_ring_actions: Vec::new(),
             last_turn_mounts: Vec::new(),
-            last_turn_synth_tokens: Vec::new(),
+            last_turn_prefill_tokens: Vec::new(),
             selected_builtin_pages: Vec::new(),
             selected_plugin_signature: Vec::new(),
             rollup_engine,
@@ -925,7 +928,16 @@ pub unsafe extern "C" fn mugen_get_page_tokens(
             return MugenStatus::ErrNullPtr;
         }
         let eng = unsafe { &*engine };
-        let Some(toks) = eng.page_tokens_store.get(&page_id) else {
+        let owned_toks: Vec<TokenId>;
+        let toks: &[TokenId] = if let Some(mem_toks) = eng.page_tokens_store.get(&page_id) {
+            mem_toks
+        } else if let Some(ref ds) = eng.disk_session {
+            let Ok(fetched) = ds.get_page_tokens_cached(page_id) else {
+                return MugenStatus::ErrInvalidConfig;
+            };
+            owned_toks = fetched;
+            &owned_toks
+        } else {
             return MugenStatus::ErrInvalidConfig;
         };
         let Ok(total_u32) = u32::try_from(toks.len()) else {
@@ -1832,8 +1844,10 @@ fn commit_ring_actions_transactional(
                 }
             }
 
-            eng.page_tokens_store
-                .insert(sp.page_id, sp.toks.clone().into_boxed_slice());
+            if eng.disk_session.is_none() {
+                eng.page_tokens_store
+                    .insert(sp.page_id, sp.toks.clone().into_boxed_slice());
+            }
 
             let tier = if let Some(ref outs) = disk_outcomes {
                 let outcome = &outs[idx];
@@ -1881,6 +1895,11 @@ fn commit_ring_actions_transactional(
             };
             eng.builtin_selector
                 .on_page_evicted_with_text(sp.page_id, &sp.toks, ev_text, 1.0, tier, now_ts);
+            if let Some(ref ds) = eng.disk_session {
+                if let Some((off, flen)) = ds.wal_location_of(sp.page_id) {
+                    eng.builtin_selector.set_wal_location(sp.page_id, off, flen);
+                }
+            }
             if let Some(sk) = sp.key_sketch {
                 eng.builtin_selector.attach_key_sketch(sp.page_id, sk);
             }
@@ -2260,12 +2279,39 @@ unsafe fn prepare_zone1(
         } else {
             next_plugin_sig.clear();
             let query_utf8 = eng.reconstruct_query_utf8(query);
-            let ranked = eng.builtin_selector.rank_pages_hybrid(
+            let mut ranked = eng.builtin_selector.rank_pages_hybrid(
                 query,
                 query_utf8.as_deref(),
                 eng.active_query_key_sketch,
                 now_ts,
             );
+            if eng.builtin_selector.is_on_disk_backed() && !ranked.is_empty() {
+                if let Some(ref ds) = eng.disk_session {
+                    let rescore_cap = ranked.len().min(64);
+                    let cand_ids: Vec<PageId> =
+                        ranked.iter().take(rescore_cap).map(|&(id, _)| id).collect();
+                    if let Ok(records) = ds.read_wal_records_cached(&cand_ids) {
+                        let cand_refs: Vec<(PageId, &[TokenId], Option<&str>)> = records
+                            .iter()
+                            .map(|r| {
+                                let txt = if r.utf8_text.is_empty() {
+                                    None
+                                } else {
+                                    Some(r.utf8_text.as_str())
+                                };
+                                (r.page_id, r.tokens.as_slice(), txt)
+                            })
+                            .collect();
+                        ranked = eng.builtin_selector.rescore_candidates_with_records(
+                            &cand_refs,
+                            query,
+                            query_utf8.as_deref(),
+                            eng.active_query_key_sketch,
+                            now_ts,
+                        );
+                    }
+                }
+            }
             let limit = (eng.config.swap_capacity_pages() as usize).min(16);
             let has_overflow_scatter =
                 ranked.len() > limit && limit >= 4 && ranked[limit].1 >= 0.12;
@@ -2309,14 +2355,19 @@ unsafe fn prepare_zone1(
                     MountCandidate::RawPage { page_id, score }
                         if check_warm_availability && !eng.warm_page_set.contains(&page_id) =>
                     {
-                        eng.page_tokens_store
+                        let fallback_toks: Option<Vec<TokenId>> = eng
+                            .page_tokens_store
                             .get(&page_id)
+                            .map(|t| t.to_vec())
+                            .or_else(|| {
+                                eng.disk_session
+                                    .as_ref()
+                                    .and_then(|ds| ds.get_page_tokens_cached(page_id).ok())
+                            });
+                        fallback_toks
                             .filter(|toks| !toks.is_empty())
-                            .map_or(MountCandidate::RawPage { page_id, score }, |toks| {
-                                MountCandidate::SynthSpan {
-                                    tokens: toks.to_vec(),
-                                    score,
-                                }
+                            .map_or(MountCandidate::RawPage { page_id, score }, |tokens| {
+                                MountCandidate::SynthSpan { tokens, score }
                             })
                     }
                     other => other,
@@ -2341,7 +2392,18 @@ unsafe fn prepare_zone1(
                         break;
                     }
                     if !selected_set.contains(&pid) {
-                        if let Some(toks) = eng.builtin_selector.extract_micro_anchor(pid, 8) {
+                        let anchor_toks = if eng.builtin_selector.is_on_disk_backed() {
+                            eng.disk_session
+                                .as_ref()
+                                .and_then(|ds| ds.get_page_tokens_cached(pid).ok())
+                                .and_then(|raw| {
+                                    eng.builtin_selector
+                                        .extract_micro_anchor_from_tokens(&raw, 8)
+                                })
+                        } else {
+                            eng.builtin_selector.extract_micro_anchor(pid, 8)
+                        };
+                        if let Some(toks) = anchor_toks {
                             if !toks.is_empty() {
                                 anchor_storage.push((pid, score, toks));
                             }
@@ -2471,7 +2533,7 @@ unsafe fn prepare_zone1(
                 }
             })
             .collect();
-        eng.last_turn_synth_tokens = packed.synth_tokens;
+        eng.last_turn_prefill_tokens = packed.synth_tokens;
         eng.selected_builtin_pages = selected;
         eng.selected_plugin_signature = next_plugin_sig;
         if let Some((_, applied)) = request {
@@ -2617,7 +2679,7 @@ pub unsafe extern "C" fn mugen_get_turn_synth_tokens(
             return MugenStatus::ErrNullPtr;
         }
         let eng = unsafe { &*engine };
-        let total = eng.last_turn_synth_tokens.len();
+        let total = eng.last_turn_prefill_tokens.len();
         unsafe {
             ptr::write(out_count, total as u32);
         }
@@ -2629,7 +2691,7 @@ pub unsafe extern "C" fn mugen_get_turn_synth_tokens(
         }
         if total > 0 {
             unsafe {
-                ptr::copy_nonoverlapping(eng.last_turn_synth_tokens.as_ptr(), out_tokens, total);
+                ptr::copy_nonoverlapping(eng.last_turn_prefill_tokens.as_ptr(), out_tokens, total);
             }
         }
         MugenStatus::Ok
@@ -3462,12 +3524,12 @@ mod tests {
             assert_eq!(select(&first, 1), 0);
             assert_eq!((*eng).selected_builtin_pages, vec![0]);
             assert_eq!(select(&second, 1), 1);
-            assert_eq!((*eng).last_turn_synth_tokens, second);
+            assert_eq!((*eng).last_turn_prefill_tokens, second);
             (*eng).repack_gate.observe(4, "</think>");
             (*eng).repack_gate.observe(5, "<think>");
             assert_eq!(select(&first, 1), 0);
             assert_eq!(select(&first, 0), 1);
-            assert_eq!((*eng).last_turn_synth_tokens, first);
+            assert_eq!((*eng).last_turn_prefill_tokens, first);
             mugen_engine_destroy(eng);
         }
     }
@@ -4570,5 +4632,139 @@ mod tests {
         assert_eq!(applied, 1);
 
         unsafe { mugen_engine_destroy(eng) };
+    }
+
+    #[test]
+    fn fb20_ondemand_ssd_wal_mode_exact_parity_with_in_memory_mode() {
+        let dir = std::env::temp_dir().join(format!("mugen_fb20_parity_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut cfg = std::mem::MaybeUninit::<MugenConfigC>::zeroed();
+        let mut cfg = unsafe {
+            assert_eq!(mugen_default_config(cfg.as_mut_ptr()), MugenStatus::Ok);
+            cfg.assume_init()
+        };
+        cfg.w_pin = 64;
+        cfg.w_swap = 256;
+        cfg.w_ring = 128;
+        cfg.page_tokens = 32;
+        cfg.evict_batch_pages = 1;
+
+        let mut mem_eng: *mut MugenEngine = ptr::null_mut();
+        let mut ssd_eng: *mut MugenEngine = ptr::null_mut();
+        let c_dir = CString::new(dir.to_str().unwrap()).unwrap();
+        let weights = [0x33u8; 16];
+
+        unsafe {
+            assert_eq!(mugen_engine_create(&cfg, &mut mem_eng), MugenStatus::Ok);
+            assert_eq!(
+                mugen_engine_open_session(
+                    &cfg,
+                    c_dir.as_ptr(),
+                    weights.as_ptr(),
+                    0x5555,
+                    &mut ssd_eng
+                ),
+                MugenStatus::Ok
+            );
+            assert_eq!(
+                mugen_engine_set_memory_limits(mem_eng, 0, 1 << 30),
+                MugenStatus::Ok
+            );
+            assert_eq!(
+                mugen_engine_set_memory_limits(ssd_eng, 0, 1 << 30),
+                MugenStatus::Ok
+            );
+
+            for page in 0..12u32 {
+                let mut toks = Vec::with_capacity(32);
+                for k in 0..32u32 {
+                    if page == 2 && k < 4 {
+                        toks.push(99_000 + k);
+                    } else {
+                        toks.push(100 + (k % 8) + page * 10);
+                    }
+                }
+                let mut ev_m = 0u32;
+                let mut ev_s = 0u32;
+                assert_eq!(
+                    mugen_step_ring(mem_eng, toks.as_ptr(), 32, &mut ev_m, ptr::null_mut()),
+                    MugenStatus::Ok
+                );
+                assert_eq!(
+                    mugen_step_ring(ssd_eng, toks.as_ptr(), 32, &mut ev_s, ptr::null_mut()),
+                    MugenStatus::Ok
+                );
+                assert_eq!(ev_m, ev_s);
+            }
+
+            assert!((*ssd_eng).page_tokens_store.is_empty());
+            assert_eq!((*ssd_eng).builtin_selector.retained_aux_payload_pages(), 0);
+
+            let query = [99_000u32, 99_001, 99_002, 99_003];
+            let mut plan_m = std::mem::zeroed::<MugenTurnPlanC>();
+            let mut plan_s = std::mem::zeroed::<MugenTurnPlanC>();
+            let mut applied_m = 0u8;
+            let mut applied_s = 0u8;
+            assert_eq!(
+                mugen_prepare_zone1(mem_eng, query.as_ptr(), 4, 0, &mut plan_m, &mut applied_m),
+                MugenStatus::Ok
+            );
+            assert_eq!(
+                mugen_prepare_zone1(ssd_eng, query.as_ptr(), 4, 0, &mut plan_s, &mut applied_s),
+                MugenStatus::Ok
+            );
+            assert_eq!(applied_m, applied_s);
+            assert_eq!(plan_m.n_reused_pages, plan_s.n_reused_pages);
+            assert_eq!(plan_m.n_dma_pages, plan_s.n_dma_pages);
+            assert_eq!(plan_m.n_prefill_tokens, plan_s.n_prefill_tokens);
+            assert!(plan_s.n_prefill_tokens > 0);
+
+            let mut synth_m = vec![0u32; plan_m.n_prefill_tokens as usize];
+            let mut synth_s = vec![0u32; plan_s.n_prefill_tokens as usize];
+            let mut cm = 0u32;
+            let mut cs = 0u32;
+            assert_eq!(
+                mugen_get_turn_synth_tokens(
+                    mem_eng,
+                    synth_m.as_mut_ptr(),
+                    plan_m.n_prefill_tokens,
+                    &mut cm
+                ),
+                MugenStatus::Ok
+            );
+            assert_eq!(
+                mugen_get_turn_synth_tokens(
+                    ssd_eng,
+                    synth_s.as_mut_ptr(),
+                    plan_s.n_prefill_tokens,
+                    &mut cs
+                ),
+                MugenStatus::Ok
+            );
+            assert_eq!(
+                synth_m, synth_s,
+                "F-B20: SynthSpan tokens must match 100% between RAM and on-demand SSD"
+            );
+
+            let mut pt_m = vec![0u32; 32];
+            let mut pt_s = vec![0u32; 32];
+            let mut lm = 0u32;
+            let mut ls = 0u32;
+            assert_eq!(
+                mugen_get_page_tokens(mem_eng, 2, pt_m.as_mut_ptr(), 32, &mut lm),
+                MugenStatus::Ok
+            );
+            assert_eq!(
+                mugen_get_page_tokens(ssd_eng, 2, pt_s.as_mut_ptr(), 32, &mut ls),
+                MugenStatus::Ok
+            );
+            assert_eq!(lm, ls);
+            assert_eq!(pt_m, pt_s, "F-B20: Cold re-prefill tokens must match 100%");
+
+            mugen_engine_destroy(mem_eng);
+            mugen_engine_destroy(ssd_eng);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

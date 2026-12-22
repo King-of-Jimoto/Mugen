@@ -653,6 +653,154 @@ impl TokenWal {
     }
 }
 
+/// Coalesced ascending-offset batch reader for `tokens.mgtok` WAL files (`#137`, `F-B18`).
+#[derive(Debug)]
+pub struct TokenWalFile {
+    file: File,
+}
+
+impl TokenWalFile {
+    pub fn from_file(file: File) -> Self {
+        Self { file }
+    }
+
+    pub fn open_readonly(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        Ok(Self { file })
+    }
+
+    /// Reads and CRC32C-verifies multiple WAL frames at `(offset, frame_len)` in minimal
+    /// ascending-offset coalesced spans (`<= 16 MiB`, gap `<= 256 KiB`), returning records in
+    /// the caller's original request order (`#137`, `F-B18`).
+    pub fn read_frames_coalesced_with_stats(
+        &mut self,
+        locs: &[(u64, usize)],
+    ) -> Result<(Vec<TokenWalRecord>, CoalescedReadStats)> {
+        TokenWal::read_frames_coalesced_from_file(&mut self.file, locs)
+    }
+
+    pub fn read_frames_coalesced(&mut self, locs: &[(u64, usize)]) -> Result<Vec<TokenWalRecord>> {
+        Ok(self.read_frames_coalesced_with_stats(locs)?.0)
+    }
+}
+
+impl TokenWal {
+    /// Reads and CRC32C-verifies multiple WAL frames from `file` using ascending-offset
+    /// coalesced I/O spans (`MAX_COALESCED_READ_BYTES = 16 MiB`, `MAX_COALESCED_GAP_BYTES = 256 KiB`),
+    /// preserving original caller request order and failing closed on any 1-bit corruption (`F-B18`).
+    pub fn read_frames_coalesced_from_file(
+        file: &mut File,
+        locs: &[(u64, usize)],
+    ) -> Result<(Vec<TokenWalRecord>, CoalescedReadStats)> {
+        if locs.is_empty() {
+            return Ok((
+                Vec::new(),
+                CoalescedReadStats {
+                    requested_slots: 0,
+                    io_spans_issued: 0,
+                    bytes_read: 0,
+                },
+            ));
+        }
+        let file_len = file.metadata()?.len();
+        let mut sorted: Vec<(usize, u64, usize)> = Vec::with_capacity(locs.len());
+        for (orig_idx, &(off, flen)) in locs.iter().enumerate() {
+            if off < WAL_FILE_MAGIC.len() as u64 {
+                return Err(MugenError::CorruptRecord(format!(
+                    "WAL frame offset {off} overlaps header"
+                )));
+            }
+            if !(WAL_FRAME_HEADER_BYTES + WAL_PAYLOAD_FIXED_BYTES
+                ..=WAL_FRAME_HEADER_BYTES + MAX_WAL_FRAME_BYTES)
+                .contains(&flen)
+            {
+                return Err(MugenError::CorruptRecord(format!(
+                    "WAL frame_len {flen} out of bounds"
+                )));
+            }
+            let end = off
+                .checked_add(flen as u64)
+                .ok_or_else(|| MugenError::CorruptRecord("WAL frame end overflow".into()))?;
+            if end > file_len {
+                return Err(MugenError::CorruptRecord(format!(
+                    "WAL frame [{off}..{end}) exceeds file length {file_len}"
+                )));
+            }
+            sorted.push((orig_idx, off, flen));
+        }
+        sorted.sort_unstable_by_key(|&(_, off, flen)| (off, flen));
+
+        let mut out: Vec<Option<TokenWalRecord>> = vec![None; locs.len()];
+        let mut stats = CoalescedReadStats {
+            requested_slots: locs.len(),
+            io_spans_issued: 0,
+            bytes_read: 0,
+        };
+
+        let mut i = 0usize;
+        while i < sorted.len() {
+            let span_start = sorted[i].1;
+            let mut span_end = sorted[i].1 + sorted[i].2 as u64;
+            let mut j = i + 1;
+            while j < sorted.len() {
+                let (_, next_off, next_len) = sorted[j];
+                let next_end = next_off + next_len as u64;
+                let candidate_span = next_end.max(span_end).saturating_sub(span_start);
+                if next_off <= span_end {
+                    if candidate_span <= MAX_COALESCED_READ_BYTES {
+                        span_end = span_end.max(next_end);
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                let gap = next_off - span_end;
+                if gap <= MAX_COALESCED_GAP_BYTES && candidate_span <= MAX_COALESCED_READ_BYTES {
+                    span_end = next_end;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let span_len = (span_end - span_start) as usize;
+            let mut buf = vec![0u8; span_len];
+            file.seek(SeekFrom::Start(span_start))?;
+            file.read_exact(&mut buf)?;
+            stats.io_spans_issued += 1;
+            stats.bytes_read = stats.bytes_read.saturating_add(span_len as u64);
+
+            // Decode each unique (off, flen) once and scatter to duplicates in original order
+            let mut k = i;
+            while k < j {
+                let (orig_idx, off, flen) = sorted[k];
+                let rel = (off - span_start) as usize;
+                let (rec, next_rel) = decode_wal_frame_at(&buf, rel)?;
+                if next_rel - rel != flen {
+                    return Err(MugenError::CorruptRecord(format!(
+                        "WAL frame length mismatch at offset {off}: expected {flen}, decoded {}",
+                        next_rel - rel
+                    )));
+                }
+                out[orig_idx] = Some(rec.clone());
+                let mut m = k + 1;
+                while m < j && sorted[m].1 == off && sorted[m].2 == flen {
+                    out[sorted[m].0] = Some(rec.clone());
+                    m += 1;
+                }
+                k = m;
+            }
+            i = j;
+        }
+
+        let results: Vec<TokenWalRecord> = out
+            .into_iter()
+            .map(|r| r.expect("all requested WAL frames populated"))
+            .collect();
+        Ok((results, stats))
+    }
+}
+
 fn validate_wal_header(raw: &[u8]) -> Result<()> {
     if raw.len() < WAL_FILE_MAGIC.len() {
         return Err(MugenError::CorruptHeader(format!(
@@ -955,5 +1103,56 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fb18_token_wal_coalesced_reader_order_dedup_and_crc_fail_closed() {
+        let tmp = std::env::temp_dir().join(format!("mugen_fb18_wal_{}.mgtok", std::process::id()));
+        let mut raw = TokenWal::header_bytes().to_vec();
+        let mut locs = Vec::new();
+        let mut expected = Vec::new();
+        for pid in 0..8u64 {
+            let rec = TokenWalRecord {
+                page_id: pid,
+                logical_pos_start: pid * 64,
+                tokens: (0..64u32).map(|k| (pid as u32) * 100 + k).collect(),
+                utf8_text: format!("page-{pid}-payload-needle"),
+                unix_ts: 1_700_000_000 + pid as i64,
+            };
+            let frame = TokenWal::encode_frame(&rec);
+            let off = raw.len() as u64;
+            let flen = frame.len();
+            raw.extend_from_slice(&frame);
+            locs.push((off, flen));
+            expected.push(rec);
+        }
+        std::fs::write(&tmp, &raw).unwrap();
+
+        // Shuffled + duplicate request order must coalesce into 1 span and preserve exact order
+        let req_indices = [5usize, 1, 7, 1, 0, 4, 5];
+        let req_locs: Vec<(u64, usize)> = req_indices.iter().map(|&idx| locs[idx]).collect();
+        let mut reader = TokenWalFile::open_readonly(&tmp).unwrap();
+        let (recs, stats) = reader.read_frames_coalesced_with_stats(&req_locs).unwrap();
+        assert_eq!(
+            stats.io_spans_issued, 1,
+            "F-B18: contiguous WAL frames must coalesce into 1 span"
+        );
+        assert_eq!(recs.len(), req_indices.len());
+        for (rec, &idx) in recs.iter().zip(req_indices.iter()) {
+            assert_eq!(rec, &expected[idx]);
+        }
+
+        // Flip 1 bit inside frame 4 payload -> must fail closed with ChecksumMismatch
+        let mut corrupted = raw.clone();
+        let flip_pos = locs[4].0 as usize + WAL_FRAME_HEADER_BYTES + 12;
+        corrupted[flip_pos] ^= 0x01;
+        std::fs::write(&tmp, &corrupted).unwrap();
+        let mut bad_reader = TokenWalFile::open_readonly(&tmp).unwrap();
+        let err = bad_reader.read_frames_coalesced(&req_locs).unwrap_err();
+        assert!(
+            matches!(err, MugenError::ChecksumMismatch { .. }),
+            "F-B18: expected ChecksumMismatch, got {err:?}"
+        );
+        let _ = std::fs::remove_file(&tmp);
     }
 }

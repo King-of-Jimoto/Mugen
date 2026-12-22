@@ -7,6 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use mugen_core::config::{FallbackPolicy, MugenConfig};
@@ -59,6 +60,91 @@ pub struct BatchPersistReport {
     pub ring_tail_persisted: bool,
 }
 
+pub const DEFAULT_WAL_CACHE_MAX_ENTRIES: usize = 4_096;
+pub const DEFAULT_WAL_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Bounded LRU cache for decoded `TokenWalRecord` frames (`#137`, `F-B19`).
+#[derive(Debug)]
+pub struct WalFrameCache {
+    max_entries: usize,
+    max_bytes: usize,
+    current_bytes: usize,
+    tick: u64,
+    entries: HashMap<PageId, (u64, usize, TokenWalRecord)>,
+    pub cache_hits: u64,
+    pub disk_reads: u64,
+}
+
+impl WalFrameCache {
+    #[must_use]
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1024),
+            current_bytes: 0,
+            tick: 0,
+            entries: HashMap::new(),
+            cache_hits: 0,
+            disk_reads: 0,
+        }
+    }
+
+    #[inline]
+    fn record_bytes(rec: &TokenWalRecord) -> usize {
+        64 + rec.tokens.len() * 4 + rec.utf8_text.len()
+    }
+
+    pub fn get(&mut self, page_id: PageId) -> Option<TokenWalRecord> {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        if let Some((last_used, _, rec)) = self.entries.get_mut(&page_id) {
+            *last_used = t;
+            self.cache_hits = self.cache_hits.saturating_add(1);
+            Some(rec.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&mut self, page_id: PageId, rec: TokenWalRecord) {
+        let bytes = Self::record_bytes(&rec);
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some((_, old_bytes, _)) = self.entries.remove(&page_id) {
+            self.current_bytes = self.current_bytes.saturating_sub(old_bytes);
+        }
+        while self.entries.len() >= self.max_entries
+            || self.current_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            let Some((&lru_pid, _)) = self.entries.iter().min_by_key(|(_, (lu, _, _))| *lu) else {
+                break;
+            };
+            if let Some((_, eb, _)) = self.entries.remove(&lru_pid) {
+                self.current_bytes = self.current_bytes.saturating_sub(eb);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.current_bytes = self.current_bytes.saturating_add(bytes);
+        self.entries.insert(page_id, (self.tick, bytes, rec));
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use]
+    pub fn current_bytes(&self) -> usize {
+        self.current_bytes
+    }
+}
+
 /// Persistent out-of-core SSD session store holding an exclusive OS file lock for its entire lifetime.
 pub struct DiskSessionStore {
     _session_lock: OsFileLock,
@@ -73,6 +159,9 @@ pub struct DiskSessionStore {
     manifest: ManifestIndex,
     page_file: PageBlockFile,
     wal_file: File,
+    wal_read_handle: Mutex<File>,
+    wal_frame_lens: HashMap<PageId, u32>,
+    wal_cache: Mutex<WalFrameCache>,
     wal_write_cursor: u64,
     tier_mgr: Option<WarmColdTierManager>,
     restored_pages: Vec<RestoredSessionPage>,
@@ -217,6 +306,12 @@ impl DiskSessionStore {
                 layer_tensor_q_bytes,
                 manifest,
                 page_file,
+                wal_read_handle: Mutex::new(wal_file.try_clone()?),
+                wal_frame_lens: HashMap::new(),
+                wal_cache: Mutex::new(WalFrameCache::new(
+                    DEFAULT_WAL_CACHE_MAX_ENTRIES,
+                    DEFAULT_WAL_CACHE_MAX_BYTES,
+                )),
                 wal_file,
                 wal_write_cursor: WAL_FILE_MAGIC.len() as u64,
                 tier_mgr,
@@ -344,6 +439,8 @@ impl DiskSessionStore {
 
         let entries_snapshot = manifest.entries().into_iter().cloned().collect::<Vec<_>>();
         let mut restored_pages = Vec::with_capacity(entries_snapshot.len());
+        let mut wal_frame_lens: HashMap<PageId, u32> =
+            HashMap::with_capacity(entries_snapshot.len());
         let mut committed_wal_end = WAL_FILE_MAGIC.len();
         let mut next_page_id: PageId = 0;
         let mut next_logical_pos: LogicalPos = 0;
@@ -377,6 +474,11 @@ impl DiskSessionStore {
                 .ok_or_else(|| MugenError::OutOfCapacity("logical_pos overflow".into()))?;
             next_logical_pos = next_logical_pos.max(end_pos);
 
+            if let Some(flen) = frame_end.checked_sub(entry.tok_offset as usize) {
+                if let Ok(flen_u32) = u32::try_from(flen) {
+                    wal_frame_lens.insert(entry.page_id, flen_u32);
+                }
+            }
             restored_pages.push(RestoredSessionPage {
                 page_id: entry.page_id,
                 logical_pos_start: entry.logical_pos_start,
@@ -597,6 +699,12 @@ impl DiskSessionStore {
             layer_tensor_q_bytes,
             manifest,
             page_file,
+            wal_read_handle: Mutex::new(wal_file.try_clone()?),
+            wal_frame_lens,
+            wal_cache: Mutex::new(WalFrameCache::new(
+                DEFAULT_WAL_CACHE_MAX_ENTRIES,
+                DEFAULT_WAL_CACHE_MAX_BYTES,
+            )),
             wal_file,
             wal_write_cursor: target_wal_len as u64,
             tier_mgr,
@@ -637,6 +745,90 @@ impl DiskSessionStore {
     #[must_use]
     pub fn restored_pages(&self) -> &[RestoredSessionPage] {
         &self.restored_pages
+    }
+
+    #[must_use]
+    pub fn wal_write_cursor(&self) -> u64 {
+        self.wal_write_cursor
+    }
+
+    #[must_use]
+    pub fn wal_location_of(&self, page_id: PageId) -> Option<(u64, u32)> {
+        let entry = self.manifest.get(page_id)?;
+        let flen = *self.wal_frame_lens.get(&page_id)?;
+        if flen == 0 {
+            None
+        } else {
+            Some((entry.tok_offset, flen))
+        }
+    }
+
+    #[must_use]
+    pub fn wal_cache_stats(&self) -> (usize, usize, u64, u64) {
+        let guard = self.wal_cache.lock().expect("wal_cache mutex poisoned");
+        (
+            guard.len(),
+            guard.current_bytes(),
+            guard.cache_hits,
+            guard.disk_reads,
+        )
+    }
+
+    /// Fetches `TokenWalRecord`s for `page_ids` using the bounded LRU `WalFrameCache` and
+    /// ascending-offset coalesced `.mgtok` reads (`#137`, `F-B18`, `F-B19`).
+    pub fn read_wal_records_cached(&self, page_ids: &[PageId]) -> Result<Vec<TokenWalRecord>> {
+        if page_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results: Vec<Option<TokenWalRecord>> = vec![None; page_ids.len()];
+        let mut misses: Vec<(usize, PageId, u64, usize)> = Vec::new();
+        {
+            let mut cache = self.wal_cache.lock().expect("wal_cache mutex poisoned");
+            for (i, &pid) in page_ids.iter().enumerate() {
+                if let Some(rec) = cache.get(pid) {
+                    results[i] = Some(rec);
+                } else {
+                    let Some((off, flen)) = self.wal_location_of(pid) else {
+                        return Err(MugenError::CorruptRecord(format!(
+                            "missing WAL location for page_id {pid}"
+                        )));
+                    };
+                    misses.push((i, pid, off, flen as usize));
+                }
+            }
+        }
+
+        if !misses.is_empty() {
+            let locs: Vec<(u64, usize)> = misses
+                .iter()
+                .map(|&(_, _, off, flen)| (off, flen))
+                .collect();
+            {
+                let mut reader = self
+                    .wal_read_handle
+                    .lock()
+                    .expect("wal_read_handle mutex poisoned");
+                let (recs, stats) = TokenWal::read_frames_coalesced_from_file(&mut reader, &locs)?;
+                let mut cache = self.wal_cache.lock().expect("wal_cache mutex poisoned");
+                cache.disk_reads = cache
+                    .disk_reads
+                    .saturating_add(stats.io_spans_issued as u64);
+                for ((orig_i, pid, _, _), rec) in misses.into_iter().zip(recs) {
+                    cache.insert(pid, rec.clone());
+                    results[orig_i] = Some(rec);
+                }
+            }
+        }
+
+        Ok(results
+            .into_iter()
+            .map(|r| r.expect("all requested WAL records resolved"))
+            .collect())
+    }
+
+    pub fn get_page_tokens_cached(&self, page_id: PageId) -> Result<Vec<TokenId>> {
+        let mut recs = self.read_wal_records_cached(&[page_id])?;
+        Ok(recs.pop().map(|r| r.tokens).unwrap_or_default())
     }
 
     #[must_use]
@@ -1165,6 +1357,11 @@ impl DiskSessionStore {
         }
 
         // Post-Commit Phase: NEVER roll back WAL or fail the ring step now that manifest is published!
+        for (idx, pf) in prepared.iter().enumerate() {
+            if let Ok(flen) = u32::try_from(pf.frame.len()) {
+                self.wal_frame_lens.insert(batch[idx].page_id, flen);
+            }
+        }
         self.wal_write_cursor = staged_wal_cursor;
         self.manifest = staged_manifest;
         self.tier_mgr = staged_mgr;
@@ -2541,5 +2738,80 @@ mod tests {
         let _ = fs::remove_dir_all(&qj_dir);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fb19_wal_frame_cache_bounded_lru_and_zero_extra_disk_io_on_same_turn_reuse() {
+        let mut cache = WalFrameCache::new(4, 4096);
+        for pid in 0..10u64 {
+            cache.insert(
+                pid,
+                TokenWalRecord {
+                    page_id: pid,
+                    logical_pos_start: pid * 64,
+                    tokens: vec![pid as u32; 16],
+                    utf8_text: format!("p{pid}"),
+                    unix_ts: 1000 + pid as i64,
+                },
+            );
+            assert!(cache.len() <= 4, "F-B19: LRU entry cap exceeded");
+            assert!(
+                cache.current_bytes() <= 4096,
+                "F-B19: LRU byte cap exceeded"
+            );
+        }
+        assert!(cache.get(9).is_some());
+        assert!(cache.get(0).is_none());
+
+        // Live DiskSessionStore test: same-turn rescore -> micro-anchor -> cold re-prefill = 0 extra disk reads
+        let dir = std::env::temp_dir().join(format!("mugen_fb19_sess_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = MugenConfig::default_8b_8k();
+        let mut store = DiskSessionStore::open_or_create(&dir, &cfg, [0x21; 16], 0xABCD).unwrap();
+        let owned: Vec<(Vec<u32>, String)> = (0..6u64)
+            .map(|pid| {
+                (
+                    vec![100 + pid as u32; 64],
+                    format!("page {pid} needle 999888"),
+                )
+            })
+            .collect();
+        let batch: Vec<EvictedPageInput<'_>> = owned
+            .iter()
+            .enumerate()
+            .map(|(i, (toks, txt))| EvictedPageInput {
+                page_id: i as u64,
+                logical_pos_start: (i as u64) * 64,
+                tokens: toks.as_slice(),
+                utf8_text: txt.as_str(),
+                quantized_full_page: None,
+                importance_score: 1.0,
+                key_sketch: None,
+            })
+            .collect();
+        store.persist_evicted_batch(&batch, None, 1, 1700).unwrap();
+
+        let first = store.read_wal_records_cached(&[1, 3, 5]).unwrap();
+        assert_eq!(first.len(), 3);
+        let (_, _, hits1, reads1) = store.wal_cache_stats();
+        assert_eq!(
+            reads1, 1,
+            "F-B19: initial coalesced fetch should issue 1 disk span"
+        );
+        assert_eq!(hits1, 0);
+
+        // Same-turn re-references (micro-anchor + cold re-prefill) must incur 0 extra disk reads
+        let _t1 = store.get_page_tokens_cached(1).unwrap();
+        let _t3 = store.get_page_tokens_cached(3).unwrap();
+        let _t5 = store.get_page_tokens_cached(5).unwrap();
+        let (_, _, hits2, reads2) = store.wal_cache_stats();
+        assert_eq!(
+            reads2, reads1,
+            "F-B19: same-turn re-reference must incur 0 extra disk reads"
+        );
+        assert_eq!(hits2, 3);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
