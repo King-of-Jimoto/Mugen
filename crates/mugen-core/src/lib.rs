@@ -6,6 +6,7 @@ pub mod allocator;
 pub mod config;
 pub mod error;
 pub mod eval;
+pub mod hierarchical;
 pub mod key_sketch;
 pub mod manifest;
 pub mod packer;
