@@ -1211,6 +1211,97 @@ int main() {
         }
     }
 
+    // =========================================================================
+    // Phase 8 (v0.3 Phase 15: KV Quantization, Flash-Attn, YaRN & VRAM Budget — F-D11..F-D15):
+    // =========================================================================
+    {
+        using mugen::llamacpp::DirectRopeYarnConfig;
+        using mugen::llamacpp::LlamaFlashAttnMode;
+        using mugen::llamacpp::LlamaKvCacheType;
+        using mugen::llamacpp::LlamaRopeScalingMode;
+
+        // F-D11 & F-D12: KV cache type & Flash Attention parsing + fail-closed V-quant guard
+        LlamaKvCacheType tk = LlamaKvCacheType::F16;
+        LlamaKvCacheType tv = LlamaKvCacheType::F16;
+        LlamaFlashAttnMode fa = LlamaFlashAttnMode::Auto;
+        require_true(
+            mugen::llamacpp::parse_llama_kv_cache_type("Q8_0", tk) && tk == LlamaKvCacheType::Q8_0 &&
+            mugen::llamacpp::parse_llama_kv_cache_type("q4_0", tv) && tv == LlamaKvCacheType::Q4_0 &&
+            !mugen::llamacpp::parse_llama_kv_cache_type("fp8_unknown", tk),
+            "F-D11/F-D12 KV cache type parser accepts f16/bf16/q8_0/q4_0 and rejects unknown types");
+        require_true(
+            mugen::llamacpp::parse_llama_flash_attn_mode("auto", fa) && fa == LlamaFlashAttnMode::Auto &&
+            !mugen::llamacpp::parse_llama_flash_attn_mode("bogus", fa),
+            "F-D12 Flash Attention parser validates modes");
+        require_true(
+            mugen::llamacpp::effective_flash_attn_mode(tk, tv, LlamaFlashAttnMode::Auto) ==
+                LlamaFlashAttnMode::On,
+            "F-D11 quantized V cache promotes Flash Attention Auto -> On");
+        std::string compat_err;
+        require_true(
+            !mugen::llamacpp::validate_kv_cache_flash_attn_compat(
+                tk, tv, LlamaFlashAttnMode::Off, &compat_err) &&
+                !compat_err.empty(),
+            "F-D12 quantized V cache with --flash-attn off fails closed");
+
+        // F-D13 & F-D14: RoPE scaling & YaRN factor / beta / orig_ctx validation
+        DirectRopeYarnConfig yc{};
+        yc.yarn_factor = 4.0f;
+        yc.yarn_factor_set = true;
+        std::string rope_err;
+        require_true(
+            mugen::llamacpp::resolve_and_validate_rope_yarn_config(yc, 32768u, "", &rope_err) &&
+                yc.scaling_mode == LlamaRopeScalingMode::Yarn &&
+                std::fabs(yc.freq_scale - 0.25f) < 1e-6f &&
+                yc.yarn_orig_ctx == 32768u,
+            "F-D13 --yarn-factor 4.0 auto-derives freq_scale=0.25, Yarn mode, and orig_ctx=32768");
+
+        DirectRopeYarnConfig bad_beta{};
+        bad_beta.scaling_mode = LlamaRopeScalingMode::Yarn;
+        bad_beta.yarn_beta_fast = 1.0f;
+        bad_beta.yarn_beta_slow = 8.0f;
+        require_true(
+            !mugen::llamacpp::resolve_and_validate_rope_yarn_config(bad_beta, 4096u, "", &rope_err),
+            "F-D14 beta_fast <= beta_slow fails closed");
+
+        DirectRopeYarnConfig bad_conflict{};
+        bad_conflict.yarn_factor = 4.0f;
+        bad_conflict.yarn_factor_set = true;
+        bad_conflict.freq_scale = 0.5f;
+        bad_conflict.freq_scale_set = true;
+        require_true(
+            !mugen::llamacpp::resolve_and_validate_rope_yarn_config(bad_conflict, 4096u, "", &rope_err),
+            "F-D14 contradictory --yarn-factor and --rope-freq-scale fails closed");
+
+        // F-D15: Asymmetric K/V VRAM budget auto-window sizing (1 GiB budget on 8B GQA geometry)
+        mugen_config_c_t g8b{};
+        require_true(mugen_default_config(&g8b) == MUGEN_OK, "default 8B config");
+        const uint64_t one_gib = 1024ULL * 1024ULL * 1024ULL;
+        const auto c_f16 = mugen::llamacpp::recommend_config_for_llamacpp_kv_budget(
+            g8b, one_gib, LlamaKvCacheType::F16, LlamaKvCacheType::F16, true, 256u);
+        const auto c_q8 = mugen::llamacpp::recommend_config_for_llamacpp_kv_budget(
+            g8b, one_gib, LlamaKvCacheType::Q8_0, LlamaKvCacheType::Q8_0, true, 256u);
+        const auto c_q4 = mugen::llamacpp::recommend_config_for_llamacpp_kv_budget(
+            g8b, one_gib, LlamaKvCacheType::Q4_0, LlamaKvCacheType::Q4_0, true, 256u);
+        const auto c_asym = mugen::llamacpp::recommend_config_for_llamacpp_kv_budget(
+            g8b, one_gib, LlamaKvCacheType::Q8_0, LlamaKvCacheType::Q4_0, true, 256u);
+
+        const uint32_t w_f16 = c_f16.w_pin + c_f16.w_swap + c_f16.w_ring;
+        const uint32_t w_q8 = c_q8.w_pin + c_q8.w_swap + c_q8.w_ring;
+        const uint32_t w_q4 = c_q4.w_pin + c_q4.w_swap + c_q4.w_ring;
+        const uint32_t w_asym = c_asym.w_pin + c_asym.w_swap + c_asym.w_ring;
+        require_true(w_f16 == 8192u && w_q8 == 15360u && w_asym == 20160u && w_q4 == 29120u,
+                     "F-D15 exact ggml block KV budget expands 8192 -> 15360 (Q8) -> 20160 (Q8/Q4) -> 29120 (Q4)");
+        require_true(c_q4.w_ring * 100ULL >= 85ULL * w_q4,
+                     "F-D15 --direct-first assigns >= 85% of physical window directly to Zone 2");
+
+        // Verify recommended large Q4 config actually instantiates a live MugenEngine cleanly
+        mugen_engine_t* test_eng = nullptr;
+        require_true(mugen_engine_create(&c_q4, &test_eng) == MUGEN_OK && test_eng != nullptr,
+                     "F-D15 recommended Q4 direct-first config creates live MugenEngine");
+        mugen_engine_destroy(test_eng);
+    }
+
     std::error_code ec;
     fs::remove_all(base_tmp, ec);
     std::printf(
