@@ -52,68 +52,7 @@ std::filesystem::path create_secure_temp_dir() {
             std::chrono::high_resolution_clock::now().time_since_epoch().count());
         fs::path cand = base / ("mugen_cpp17_e2e_" + std::to_string(ticks) + "_" + std::to_string(attempt));
     
-    // =========================================================================
-    // Phase 5 (Phase 10-2 & 10-3: F-W26, F-W27, F-W28, F-W29):
-    // - F-W26/F-W27: recommend_config_for_kv_budget sizing + Direct-First zero kv_seq_rm within W
-    //   and smooth crossover to 4W.
-    // - F-W28: ContiguousReplay LCP delta truncation skips re-decoding shared Zone 0 + Zone 1 prefix!
-    // - F-W29: Recurrent SSM backend rejecting partial kv_seq_rm(p0 > 0) falls back to full reset!
-    // =========================================================================
-    {
-        const auto rec_w =
-            mugen::llamacpp::recommend_config_for_kv_budget(cfg, 32ULL * 1024ULL * 1024ULL, 128u);
-        const auto rec_4w =
-            mugen::llamacpp::recommend_config_for_kv_budget(cfg, 128ULL * 1024ULL * 1024ULL, 128u);
-        require_true(rec_w.w_pin >= 128u && (rec_w.w_swap % rec_w.page_tokens) == 0u &&
-                     (rec_w.w_ring % rec_w.page_tokens) == 0u,
-                     "F-W26 recommend_config_for_kv_budget produces page-aligned 3-zone config");
-        require_true((rec_4w.w_pin + rec_4w.w_swap + rec_4w.w_ring) >
-                     2u * (rec_w.w_pin + rec_w.w_swap + rec_w.w_ring),
-                     "F-W27 4x VRAM budget scales 3-zone physical window monotonically");
-
-        // F-W26 + F-W28: ContiguousReplay backend that accepts suffix truncation (hi == -1)
-        mugen_config_c_t lcp_cfg = cfg;
-        lcp_cfg.w_pin = 32;
-        lcp_cfg.w_swap = 64;
-        lcp_cfg.w_ring = 64; // total W = 160
-        SimulatedLlamaKvBackend lcp_backend(256, lcp_cfg.n_layer, per_tok_elems);
-        auto lcp_cb = lcp_backend.make_callbacks(false);
-        lcp_cb.mode_b_layout = ModeBLayout::ContiguousReplay;
-        lcp_cb.retain_turn_on_replay = true;
-        uint64_t rm_calls = 0;
-        uint64_t partial_rm_calls = 0;
-        lcp_cb.kv_seq_rm = [&, base_rm = lcp_cb.kv_seq_rm](int32_t seq, int32_t lo, int32_t hi) {
-            ++rm_calls;
-            if (lo > 0) {
-                ++partial_rm_calls;
-            }
-            return base_rm(seq, lo, hi == -1 ? 256 : hi);
-        };
-        auto lcp_ctrl =
-            mugen::llamacpp::MugenLlamaController::create_volatile(lcp_cfg, std::move(lcp_cb));
-        lcp_ctrl.initialize_zone0_prefix(sink_toks, sys_toks, false); // 1 full reset on init
-        const uint64_t rm_after_init = rm_calls;
-
-        // F-W26: Stream 60 tokens (<= w_ring=64, well within W=160) -> strictly 0 kv_seq_rm calls!
-        std::vector<uint32_t> within_w(60);
-        for (uint32_t i = 0; i < 60; ++i) {
-            within_w[i] = 30000u + i;
-        }
-        (void)lcp_ctrl.ingest_streaming_tokens(within_w.data(), within_w.size(), "", true);
-        require_true(rm_calls == rm_after_init,
-                     "F-W26 Direct-First within W executes strictly 0 kv_seq_rm calls");
-
-        // F-W27 + F-W28: Stream 260 more tokens (> 2W) -> smooth crossover + LCP skips Zone 0 prefix (12 tokens)!
-        std::vector<uint32_t> beyond_w(260);
-        for (uint32_t i = 0; i < 260; ++i) {
-            beyond_w[i] = 31000u + i;
-        }
-        (void)lcp_ctrl.ingest_streaming_tokens(beyond_w.data(), beyond_w.size(), "", true);
-        require_true(partial_rm_calls >= 1 && lcp_ctrl.lcp_saved_tokens() >= 12,
-                     "F-W28 ContiguousReplay LCP delta truncation saved Zone 0 prefix evaluations");
-    }
-
-    std::error_code ec;
+        std::error_code ec;
         if (fs::create_directory(cand, ec) && !ec) {
             return cand;
         }
@@ -995,6 +934,88 @@ int main() {
                 }
             }
         }
+    }
+
+    // =========================================================================
+    // Phase 5 (Phase 10-2 & 10-3: F-W26, F-W27, F-W28, F-W29):
+    // - F-W26/F-W27: recommend_config_for_kv_budget sizing + Direct-First zero kv_seq_rm within W
+    //   and smooth crossover to 4W.
+    // - F-W28: ContiguousReplay LCP delta truncation skips re-decoding shared Zone 0 + Zone 1 prefix!
+    // - F-W29: Recurrent SSM backend rejecting partial kv_seq_rm(p0 > 0) falls back to full reset!
+    // =========================================================================
+    {
+        const auto rec_w =
+            mugen::llamacpp::recommend_config_for_kv_budget(cfg, 32ULL * 1024ULL * 1024ULL, 128u);
+        const auto rec_4w =
+            mugen::llamacpp::recommend_config_for_kv_budget(cfg, 128ULL * 1024ULL * 1024ULL, 128u);
+        require_true(rec_w.w_pin >= 128u && (rec_w.w_swap % rec_w.page_tokens) == 0u &&
+                     (rec_w.w_ring % rec_w.page_tokens) == 0u,
+                     "F-W26 recommend_config_for_kv_budget produces page-aligned 3-zone config");
+        require_true((rec_4w.w_pin + rec_4w.w_swap + rec_4w.w_ring) >
+                     2u * (rec_w.w_pin + rec_w.w_swap + rec_w.w_ring),
+                     "F-W27 4x VRAM budget scales 3-zone physical window monotonically");
+
+        // F-W26 + F-W28: ContiguousReplay backend that accepts suffix truncation (hi == -1)
+        mugen_config_c_t lcp_cfg = cfg;
+        lcp_cfg.w_pin = 32;
+        lcp_cfg.w_swap = 64;
+        lcp_cfg.w_ring = 64; // total W = 160
+        SimulatedLlamaKvBackend lcp_backend(256, lcp_cfg.n_layer, per_tok_elems);
+        auto lcp_cb = lcp_backend.make_callbacks(false);
+        lcp_cb.mode_b_layout = ModeBLayout::ContiguousReplay;
+        lcp_cb.retain_turn_on_replay = true;
+        uint64_t rm_calls = 0;
+        uint64_t partial_rm_calls = 0;
+        lcp_cb.kv_seq_rm = [&, base_rm = lcp_cb.kv_seq_rm](int32_t seq, int32_t lo, int32_t hi) {
+            ++rm_calls;
+            if (lo > 0) {
+                ++partial_rm_calls;
+            }
+            return base_rm(seq, lo, hi == -1 ? 256 : hi);
+        };
+        auto lcp_ctrl =
+            mugen::llamacpp::MugenLlamaController::create_volatile(lcp_cfg, std::move(lcp_cb));
+        lcp_ctrl.initialize_zone0_prefix(sink_toks, sys_toks, false); // 1 full reset on init
+        const uint64_t rm_after_init = rm_calls;
+
+        // F-W26: Stream 60 tokens (<= w_ring=64, well within W=160) -> strictly 0 kv_seq_rm calls!
+        std::vector<uint32_t> within_w(60);
+        for (uint32_t i = 0; i < 60; ++i) {
+            within_w[i] = 30000u + i;
+        }
+        (void)lcp_ctrl.ingest_streaming_tokens(within_w.data(), within_w.size(), "", true);
+        require_true(rm_calls == rm_after_init,
+                     "F-W26 Direct-First within W executes strictly 0 kv_seq_rm calls");
+
+        // F-W27 + F-W28: Stream 260 more tokens (> 2W) -> smooth crossover + LCP skips Zone 0 prefix (12 tokens)!
+        std::vector<uint32_t> beyond_w(260);
+        for (uint32_t i = 0; i < 260; ++i) {
+            beyond_w[i] = 31000u + i;
+        }
+        (void)lcp_ctrl.ingest_streaming_tokens(beyond_w.data(), beyond_w.size(), "", true);
+        require_true(partial_rm_calls >= 1 && lcp_ctrl.lcp_saved_tokens() >= 12,
+                     "F-W28 ContiguousReplay LCP delta truncation saved Zone 0 prefix evaluations");
+
+        // F-W29: Recurrent SSM backend rejecting partial kv_seq_rm(lo > 0) falls back cleanly to full reset!
+        SimulatedLlamaKvBackend ssm_backend(256, lcp_cfg.n_layer, per_tok_elems);
+        auto ssm_cb = ssm_backend.make_callbacks(false);
+        ssm_cb.mode_b_layout = ModeBLayout::ContiguousReplay;
+        uint64_t ssm_partial_rejects = 0;
+        uint64_t ssm_full_resets = 0;
+        ssm_cb.kv_seq_rm = [&, base_rm = ssm_cb.kv_seq_rm](int32_t seq, int32_t lo, int32_t hi) {
+            if (lo > 0) {
+                ++ssm_partial_rejects;
+                return false;
+            }
+            ++ssm_full_resets;
+            return base_rm(seq, 0, hi == -1 ? 256 : hi);
+        };
+        auto ssm_ctrl =
+            mugen::llamacpp::MugenLlamaController::create_volatile(lcp_cfg, std::move(ssm_cb));
+        ssm_ctrl.initialize_zone0_prefix(sink_toks, sys_toks, false);
+        (void)ssm_ctrl.ingest_streaming_tokens(beyond_w.data(), 160, "", true);
+        require_true(ssm_partial_rejects >= 1 && ssm_full_resets >= 2 && ssm_ctrl.lcp_saved_tokens() == 0,
+                     "F-W29 recurrent backend rejecting partial kv_seq_rm falls back to full replay");
     }
 
     std::error_code ec;
