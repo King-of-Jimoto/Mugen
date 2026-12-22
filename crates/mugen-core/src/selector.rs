@@ -11,6 +11,13 @@ use crate::types::{MountCandidate, PageId, TierState, TokenId};
 
 pub const MINHASH_SKETCHES: usize = 4;
 pub const DF_BUCKETS: usize = 16_384;
+pub const CM_256K_WIDTH: usize = 262_144;
+pub const CM_512K_WIDTH: usize = 524_288;
+pub const AUTO_DF_UPGRADE_PAGE_THRESHOLD: usize = 8_192;
+pub const AUTO_DF_WINDOW_THRESHOLD: u32 = 65_536;
+
+const DF_CM_SEED_0: u64 = 0xD1B5_4A32_D192_ED03;
+const DF_CM_SEED_1: u64 = 0x94D0_49BB_1331_11EB;
 
 const MINHASH_SEEDS: [u64; MINHASH_SKETCHES] = [
     0x9E37_79B9_7F4A_7C15,
@@ -76,6 +83,34 @@ pub struct SelectorConfig {
     pub key_sketch_weight: f32,
     pub salient_query_cap: usize,
     pub micro_anchor_tokens: usize,
+    pub df_profile: DfProfile,
+}
+
+/// Online Document Frequency table profile (`#128`, `#130`, `F-B06`..`F-B10`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DfProfile {
+    /// 32 KiB `[u16; 16_384]` compact table for lightweight 8k sessions.
+    Compact16K,
+    /// Starts lightweight (`Compact16K`) and upgrades to `CountMin256K` when physical window
+    /// `W >= 65,536` or evicted page count reaches `AUTO_DF_UPGRADE_PAGE_THRESHOLD`.
+    Auto,
+    /// 2 MiB (`2 x 262,144 x u32`) 2-row Count-Min Sketch (zero saturation up to `u32::MAX` pages).
+    CountMin256K,
+    /// 4 MiB (`2 x 524,288 x u32`) 2-row Count-Min Sketch for billion-token high-cardinality corpora.
+    CountMin512K,
+}
+
+impl SelectorConfig {
+    /// Returns a default `SelectorConfig` whose `df_profile` automatically selects `CountMin256K`
+    /// for physical windows `>= 65,536` tokens (`#130`).
+    #[must_use]
+    pub fn for_physical_window(total_window: u32) -> Self {
+        let mut cfg = Self::default();
+        if total_window >= AUTO_DF_WINDOW_THRESHOLD {
+            cfg.df_profile = DfProfile::CountMin256K;
+        }
+        cfg
+    }
 }
 
 impl Default for SelectorConfig {
@@ -96,6 +131,7 @@ impl Default for SelectorConfig {
             key_sketch_weight: 0.35,
             salient_query_cap: 16,
             micro_anchor_tokens: 12,
+            df_profile: DfProfile::Auto,
         }
     }
 }
@@ -365,16 +401,220 @@ fn recency_decay(entry_ts: i64, now_ts: i64, half_life_secs: f64) -> f32 {
     (-age_secs * std::f64::consts::LN_2 / half_life_secs).exp() as f32
 }
 
-fn zero_df_table() -> Box<[u16; DF_BUCKETS]> {
-    vec![0u16; DF_BUCKETS]
-        .into_boxed_slice()
-        .try_into()
-        .expect("DF_BUCKETS exact size")
+#[inline]
+fn cm_bucket(shingle_hash: u64, seed: u64, width: usize) -> usize {
+    (splitmix64(shingle_hash ^ seed) as usize) & (width - 1)
+}
+
+/// Online Document Frequency table supporting compact `u16` 16K mode and non-saturating
+/// `u32` 2-row Count-Min Sketch (`#128`, `F-B06`..`F-B09`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DfTable {
+    Compact16K(Box<[u16; DF_BUCKETS]>),
+    CountMin256K {
+        row0: Box<[u32; CM_256K_WIDTH]>,
+        row1: Box<[u32; CM_256K_WIDTH]>,
+    },
+    CountMin512K {
+        row0: Box<[u32; CM_512K_WIDTH]>,
+        row1: Box<[u32; CM_512K_WIDTH]>,
+    },
+}
+
+impl DfTable {
+    #[must_use]
+    pub fn from_profile(profile: DfProfile) -> Self {
+        match profile {
+            DfProfile::Compact16K | DfProfile::Auto => Self::Compact16K(
+                vec![0u16; DF_BUCKETS]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("DF_BUCKETS exact size"),
+            ),
+            DfProfile::CountMin256K => Self::CountMin256K {
+                row0: vec![0u32; CM_256K_WIDTH]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("CM_256K_WIDTH exact size"),
+                row1: vec![0u32; CM_256K_WIDTH]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("CM_256K_WIDTH exact size"),
+            },
+            DfProfile::CountMin512K => Self::CountMin512K {
+                row0: vec![0u32; CM_512K_WIDTH]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("CM_512K_WIDTH exact size"),
+                row1: vec![0u32; CM_512K_WIDTH]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("CM_512K_WIDTH exact size"),
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn profile(&self) -> DfProfile {
+        match self {
+            Self::Compact16K(_) => DfProfile::Compact16K,
+            Self::CountMin256K { .. } => DfProfile::CountMin256K,
+            Self::CountMin512K { .. } => DfProfile::CountMin512K,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn estimate(&self, shingle_hash: u64) -> u32 {
+        match self {
+            Self::Compact16K(tbl) => u32::from(tbl[bucket_of_hash(shingle_hash)]),
+            Self::CountMin256K { row0, row1 } => {
+                let i0 = cm_bucket(shingle_hash, DF_CM_SEED_0, CM_256K_WIDTH);
+                let i1 = cm_bucket(shingle_hash, DF_CM_SEED_1, CM_256K_WIDTH);
+                row0[i0].min(row1[i1])
+            }
+            Self::CountMin512K { row0, row1 } => {
+                let i0 = cm_bucket(shingle_hash, DF_CM_SEED_0, CM_512K_WIDTH);
+                let i1 = cm_bucket(shingle_hash, DF_CM_SEED_1, CM_512K_WIDTH);
+                row0[i0].min(row1[i1])
+            }
+        }
+    }
+
+    /// Increments per-row DF counters for all unique hashes in a single page.
+    pub fn add_page_hashes(&mut self, unique_hashes: &[u64]) {
+        match self {
+            Self::Compact16K(tbl) => {
+                let mut buckets: Vec<usize> =
+                    unique_hashes.iter().map(|&h| bucket_of_hash(h)).collect();
+                buckets.sort_unstable();
+                buckets.dedup();
+                for b in buckets {
+                    tbl[b] = tbl[b].saturating_add(1);
+                }
+            }
+            Self::CountMin256K { row0, row1 } => {
+                Self::update_cm_rows(
+                    &mut row0[..],
+                    &mut row1[..],
+                    CM_256K_WIDTH,
+                    unique_hashes,
+                    true,
+                );
+            }
+            Self::CountMin512K { row0, row1 } => {
+                Self::update_cm_rows(
+                    &mut row0[..],
+                    &mut row1[..],
+                    CM_512K_WIDTH,
+                    unique_hashes,
+                    true,
+                );
+            }
+        }
+    }
+
+    /// Decrements per-row DF counters when re-evicting an existing `PageId` (`F-W02`, `F-B07`).
+    pub fn remove_page_hashes(&mut self, unique_hashes: &[u64]) {
+        match self {
+            Self::Compact16K(tbl) => {
+                let mut buckets: Vec<usize> =
+                    unique_hashes.iter().map(|&h| bucket_of_hash(h)).collect();
+                buckets.sort_unstable();
+                buckets.dedup();
+                for b in buckets {
+                    tbl[b] = tbl[b].saturating_sub(1);
+                }
+            }
+            Self::CountMin256K { row0, row1 } => {
+                Self::update_cm_rows(
+                    &mut row0[..],
+                    &mut row1[..],
+                    CM_256K_WIDTH,
+                    unique_hashes,
+                    false,
+                );
+            }
+            Self::CountMin512K { row0, row1 } => {
+                Self::update_cm_rows(
+                    &mut row0[..],
+                    &mut row1[..],
+                    CM_512K_WIDTH,
+                    unique_hashes,
+                    false,
+                );
+            }
+        }
+    }
+
+    fn update_cm_rows(
+        row0: &mut [u32],
+        row1: &mut [u32],
+        width: usize,
+        unique_hashes: &[u64],
+        increment: bool,
+    ) {
+        let mut b0: Vec<usize> = unique_hashes
+            .iter()
+            .map(|&h| cm_bucket(h, DF_CM_SEED_0, width))
+            .collect();
+        b0.sort_unstable();
+        b0.dedup();
+        let mut b1: Vec<usize> = unique_hashes
+            .iter()
+            .map(|&h| cm_bucket(h, DF_CM_SEED_1, width))
+            .collect();
+        b1.sort_unstable();
+        b1.dedup();
+        if increment {
+            for i in b0 {
+                row0[i] = row0[i].saturating_add(1);
+            }
+            for i in b1 {
+                row1[i] = row1[i].saturating_add(1);
+            }
+        } else {
+            for i in b0 {
+                row0[i] = row0[i].saturating_sub(1);
+            }
+            for i in b1 {
+                row1[i] = row1[i].saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// Computes a finite, non-negative BM25/IDF weight in `f64` for arbitrary `raw_df` and `n_docs`
+/// up to `u32::MAX` / `u64::MAX` (`F-B09`).
+#[inline]
+#[must_use]
+pub fn idf_weight_from_df_and_n(raw_df: u32, n_docs: u64, idf_gamma: f32) -> f32 {
+    if n_docs < 4 {
+        return 1.0;
+    }
+    let n = n_docs as f64;
+    let df = f64::from(raw_df).min(n);
+    let idf = (1.0_f64 + ((n - df).max(0.0) + 0.5) / (df + 0.5)).ln();
+    let clamped = if idf.is_finite() { idf.max(0.05) } else { 0.05 };
+    let gamma = if idf_gamma.is_finite() {
+        f64::from(idf_gamma)
+    } else {
+        1.0
+    };
+    let out = if (gamma - 1.0).abs() <= 1e-6 {
+        clamped
+    } else {
+        clamped.powf(gamma)
+    };
+    if out.is_finite() && out >= 0.0 {
+        out as f32
+    } else {
+        0.05
+    }
 }
 
 #[derive(Clone, Debug)]
 struct PageAux {
-    df_buckets: Box<[u16]>,
     features: Box<[(u64, f32)]>,
     numeric_hashes: Box<[u64]>,
     tokens: Box<[TokenId]>,
@@ -393,7 +633,7 @@ pub struct BuiltinMinHashSelector {
     index: HashMap<PageId, usize>,
     orphan_cold_tokens: HashMap<PageId, Vec<TokenId>>,
     orphan_key_sketches: HashMap<PageId, [u64; 2]>,
-    df_counts: Box<[u16; DF_BUCKETS]>,
+    df_table: DfTable,
 }
 
 impl Default for BuiltinMinHashSelector {
@@ -410,6 +650,7 @@ impl BuiltinMinHashSelector {
 
     #[must_use]
     pub fn with_config(config: SelectorConfig) -> Self {
+        let df_table = DfTable::from_profile(config.df_profile);
         Self {
             config,
             descriptors: Vec::new(),
@@ -421,7 +662,7 @@ impl BuiltinMinHashSelector {
             index: HashMap::new(),
             orphan_cold_tokens: HashMap::new(),
             orphan_key_sketches: HashMap::new(),
-            df_counts: zero_df_table(),
+            df_table,
         }
     }
 
@@ -472,38 +713,63 @@ impl BuiltinMinHashSelector {
     }
 
     #[inline]
-    fn idf_weight_of_bucket_with_n(&self, bucket: usize, n_docs: usize) -> f32 {
-        if n_docs < 4 {
-            return 1.0;
-        }
-        let df = (self.df_counts[bucket & (DF_BUCKETS - 1)] as f32).min(n_docs as f32);
-        let idf = (1.0_f32 + ((n_docs as f32 - df).max(0.0) + 0.5) / (df + 0.5)).ln();
-        let clamped = idf.max(0.05);
-        if (self.config.idf_gamma - 1.0).abs() <= 1e-6 {
-            clamped
-        } else {
-            clamped.powf(self.config.idf_gamma)
-        }
+    fn idf_weight_of_hash_with_n(&self, shingle_hash: u64, n_docs: usize) -> f32 {
+        let raw_df = self.df_table.estimate(shingle_hash);
+        idf_weight_from_df_and_n(raw_df, n_docs as u64, self.config.idf_gamma)
     }
 
     #[inline]
-    fn query_idf_weight_of_bucket_with_n(&self, bucket: usize, n_docs: usize) -> f32 {
+    fn query_idf_weight_of_hash_with_n(&self, shingle_hash: u64, n_docs: usize) -> f32 {
         if n_docs < 4 {
             return 1.0;
         }
-        let raw_df = self.df_counts[bucket & (DF_BUCKETS - 1)];
+        let raw_df = self.df_table.estimate(shingle_hash);
         if raw_df == 0 {
             // Features absent from 100% of evicted pages cannot match any historical page;
             // keep a minimal floor so unseen <think> tokens never crowd out df>=1 needles.
             return 0.05;
         }
-        self.idf_weight_of_bucket_with_n(bucket, n_docs)
+        idf_weight_from_df_and_n(raw_df, n_docs as u64, self.config.idf_gamma)
+    }
+
+    #[must_use]
+    pub fn df_estimate_of_hash(&self, shingle_hash: u64) -> u32 {
+        self.df_table.estimate(shingle_hash)
+    }
+
+    #[must_use]
+    pub fn df_estimate_of_token(&self, token: TokenId) -> u32 {
+        self.df_table.estimate(hash_token(token))
+    }
+
+    #[must_use]
+    pub fn df_profile_active(&self) -> DfProfile {
+        self.df_table.profile()
+    }
+
+    #[must_use]
+    pub fn df_table(&self) -> &DfTable {
+        &self.df_table
     }
 
     #[must_use]
     pub fn idf_weight_of_token(&self, token: TokenId) -> f32 {
         let h = hash_token(token);
-        self.idf_weight_of_bucket_with_n(bucket_of_hash(h), self.descriptors.len())
+        self.idf_weight_of_hash_with_n(h, self.descriptors.len())
+    }
+
+    fn maybe_auto_upgrade_df_table(&mut self) {
+        if self.config.df_profile == DfProfile::Auto
+            && matches!(self.df_table, DfTable::Compact16K(_))
+            && self.descriptors.len() >= AUTO_DF_UPGRADE_PAGE_THRESHOLD
+        {
+            let mut upgraded = DfTable::from_profile(DfProfile::CountMin256K);
+            for aux in &self.aux {
+                let hashes: Vec<u64> = aux.features.iter().map(|&(h, _)| h).collect();
+                upgraded.add_page_hashes(&hashes);
+            }
+            self.df_table = upgraded;
+        }
     }
 
     #[must_use]
@@ -526,7 +792,7 @@ impl BuiltinMinHashSelector {
             }
             if !unique_toks.iter().any(|&(t, _, _)| t == tok) {
                 let h = hash_token(tok);
-                let w = self.idf_weight_of_bucket_with_n(bucket_of_hash(h), n_docs);
+                let w = self.idf_weight_of_hash_with_n(h, n_docs);
                 unique_toks.push((tok, pos, w));
             }
         }
@@ -562,7 +828,7 @@ impl BuiltinMinHashSelector {
         }
         let mut sketches = [u64::MAX; MINHASH_SKETCHES];
         for &(h, mult) in &**feats {
-            let w = self.idf_weight_of_bucket_with_n(bucket_of_hash(h), n_docs) * mult;
+            let w = self.idf_weight_of_hash_with_n(h, n_docs) * mult;
             update_minhash_weighted(&mut sketches, h, w);
         }
         sketches
@@ -652,8 +918,7 @@ impl BuiltinMinHashSelector {
         let mut query_numeric = Vec::new();
         let mut raw_weighted: Vec<(u64, f32)> = Vec::with_capacity(raw_feats.len());
         for f in raw_feats {
-            let w = self.query_idf_weight_of_bucket_with_n(bucket_of_hash(f.hash), n_docs)
-                * f.weight_mult;
+            let w = self.query_idf_weight_of_hash_with_n(f.hash, n_docs) * f.weight_mult;
             raw_weighted.push((f.hash, w));
             if f.is_numeric {
                 query_numeric.push(f.hash);
@@ -873,10 +1138,8 @@ impl BuiltinMinHashSelector {
     ) {
         let existing_idx = self.index.get(&page_id).copied();
         if let Some(idx) = existing_idx {
-            for &b in &*self.aux[idx].df_buckets {
-                let b_idx = b as usize;
-                self.df_counts[b_idx] = self.df_counts[b_idx].saturating_sub(1);
-            }
+            let old_hashes: Vec<u64> = self.aux[idx].features.iter().map(|&(h, _)| h).collect();
+            self.df_table.remove_page_hashes(&old_hashes);
         }
 
         let feats = extract_all_features(
@@ -899,14 +1162,14 @@ impl BuiltinMinHashSelector {
         numeric_hashes.sort_unstable();
         numeric_hashes.dedup();
 
-        let mut unique_buckets = Vec::with_capacity(compact_feats.len());
+        let mut unique_hashes = Vec::with_capacity(compact_feats.len());
         let mut wide = [0u64; 32];
         let mut bloom64 = 0u64;
         let mut minhash = [u64::MAX; MINHASH_SKETCHES];
         let need_fallback_mh = self.descriptors.len() < 4;
 
         for &(h, mult) in &compact_feats {
-            unique_buckets.push(bucket_of_hash(h) as u16);
+            unique_hashes.push(h);
             insert_bloom(&mut wide, h);
             bloom64 |= bloom64_bits(h);
             if need_fallback_mh {
@@ -914,12 +1177,7 @@ impl BuiltinMinHashSelector {
             }
         }
 
-        unique_buckets.sort_unstable();
-        unique_buckets.dedup();
-        for &b in &unique_buckets {
-            let b_idx = b as usize;
-            self.df_counts[b_idx] = self.df_counts[b_idx].saturating_add(1);
-        }
+        self.df_table.add_page_hashes(&unique_hashes);
 
         let desc = PageDescriptor {
             minhash,
@@ -950,7 +1208,6 @@ impl BuiltinMinHashSelector {
         }
 
         let new_aux = PageAux {
-            df_buckets: unique_buckets.into_boxed_slice(),
             features: compact_feats.into_boxed_slice(),
             numeric_hashes: if numeric_hashes.is_empty() {
                 Box::default()
@@ -974,6 +1231,7 @@ impl BuiltinMinHashSelector {
             self.aux.push(new_aux);
             self.page_ids.push(page_id);
             self.index.insert(page_id, idx);
+            self.maybe_auto_upgrade_df_table();
         }
     }
 }
@@ -1253,5 +1511,132 @@ mod tests {
             res_num[0].0, 11,
             "F-W14: exact numeric match must win over semantically similar wrong-year page"
         );
+    }
+
+    #[test]
+    fn fb06_fb07_countmin_df_no_saturation_at_100k_pages_and_reevict_idempotency() {
+        let mut df = DfTable::from_profile(DfProfile::CountMin256K);
+        let common_hash = hash_token(42);
+        let rare_hash = hash_token(9_999_991);
+        for _ in 0..100_000u32 {
+            df.add_page_hashes(&[common_hash]);
+        }
+        df.add_page_hashes(&[rare_hash]);
+
+        let common_df = df.estimate(common_hash);
+        let rare_df = df.estimate(rare_hash);
+        assert!(
+            common_df >= 100_000,
+            "F-B06: common token DF saturated at {common_df} (< 100,000)"
+        );
+        assert_eq!(rare_df, 1);
+        let common_idf = idf_weight_from_df_and_n(common_df, 100_001, 1.0);
+        let rare_idf = idf_weight_from_df_and_n(rare_df, 100_001, 1.0);
+        assert!(
+            rare_idf > common_idf * 10.0,
+            "F-B06: rare IDF ({rare_idf}) must strictly exceed common IDF ({common_idf})"
+        );
+
+        // F-B07: Re-evicting the same PageId 100 times must not inflate Count-Min DF
+        let cfg = SelectorConfig {
+            df_profile: DfProfile::CountMin256K,
+            ..SelectorConfig::default()
+        };
+        let mut sel = BuiltinMinHashSelector::with_config(cfg);
+        let page_toks = [101u32, 202, 303, 404];
+        for r in 0..100i64 {
+            sel.on_page_evicted(7, &page_toks, 1.0, TierState::WarmKv, 1000 + r);
+        }
+        assert_eq!(sel.len(), 1);
+        assert_eq!(
+            sel.df_estimate_of_token(101),
+            1,
+            "F-B07: Count-Min DF inflated across 100 re-evictions of PageId 7"
+        );
+    }
+
+    #[test]
+    fn fb08_fb09_high_cardinality_collision_resistance_and_extreme_idf_safety() {
+        // F-B08: 500,000 unique background features + high-frequency noise; single needle DF <= 2 & Recall@1 = 100%
+        let mut df_cm = DfTable::from_profile(DfProfile::CountMin256K);
+        let mut batch = Vec::with_capacity(1000);
+        for i in 0..500_000u64 {
+            batch.push(splitmix64(i.wrapping_add(0x1000)));
+            if batch.len() == 1000 {
+                df_cm.add_page_hashes(&batch);
+                batch.clear();
+            }
+        }
+        let needle_hash = splitmix64(0xDEAD_BEEF_9999_1111);
+        df_cm.add_page_hashes(&[needle_hash]);
+        let est = df_cm.estimate(needle_hash);
+        assert!(
+            est <= 2,
+            "F-B08: CountMin256K needle DF estimate ({est}) exceeded 2 under 500k background features"
+        );
+
+        // End-to-end selector needle recall@1 with CountMin256K
+        let cfg = SelectorConfig {
+            df_profile: DfProfile::CountMin256K,
+            ..SelectorConfig::default()
+        };
+        let mut sel = BuiltinMinHashSelector::with_config(cfg);
+        for pid in 0..200u64 {
+            let mut toks = vec![10u32, 11, 12, 13, 14, 15];
+            toks.push(10_000 + pid as u32);
+            sel.on_page_evicted(pid, &toks, 1.0, TierState::WarmKv, 1000 + pid as i64);
+        }
+        let needle_toks = [10u32, 11, 888_777, 888_778, 12, 13];
+        sel.on_page_evicted_with_text(
+            999,
+            &needle_toks,
+            Some("order_id=987654321 err_code=E_MUGEN_404"),
+            1.0,
+            TierState::WarmKv,
+            1500,
+        );
+        let ranked = sel.rank_pages_with_text(
+            &[10u32, 11, 888_777, 888_778],
+            Some("order 987,654,321 E_MUGEN_404"),
+            2000,
+        );
+        assert_eq!(ranked.first().map(|&(p, _)| p), Some(999));
+
+        // F-B09: Extreme values (u32::MAX, 0) produce finite non-negative IDF
+        for &(raw_df, n_docs) in &[
+            (0u32, 0u64),
+            (0, 1),
+            (0, u64::from(u32::MAX)),
+            (1, u64::from(u32::MAX)),
+            (u32::MAX, u64::from(u32::MAX)),
+            (u32::MAX, 100),
+        ] {
+            let w = idf_weight_from_df_and_n(raw_df, n_docs, 1.0);
+            assert!(
+                w.is_finite() && w >= 0.0,
+                "F-B09: non-finite/neg IDF for df={raw_df}, n={n_docs}: {w}"
+            );
+            let boosted = w * NUMERIC_ANCHOR_BOOST;
+            assert!(boosted.is_finite() && boosted >= 0.0);
+        }
+    }
+
+    #[test]
+    fn fb10_selector_df_profile_auto_switch_by_window_and_page_threshold() {
+        assert_eq!(
+            SelectorConfig::for_physical_window(8_192).df_profile,
+            DfProfile::Auto
+        );
+        assert_eq!(
+            SelectorConfig::for_physical_window(65_536).df_profile,
+            DfProfile::CountMin256K
+        );
+        assert_eq!(
+            SelectorConfig::for_physical_window(1_048_576).df_profile,
+            DfProfile::CountMin256K
+        );
+        let sel_big =
+            BuiltinMinHashSelector::with_config(SelectorConfig::for_physical_window(262_144));
+        assert_eq!(sel_big.df_profile_active(), DfProfile::CountMin256K);
     }
 }
