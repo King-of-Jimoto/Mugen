@@ -231,6 +231,239 @@ pub fn pack_hybrid_budget(
     })
 }
 
+/// Default score delta within which a newer [`PageId`] supersedes an older page
+/// during tight slot selection (`#77`, `F-W23`).
+pub const DEFAULT_SUPERSESSION_TIE_EPS: f32 = 0.02;
+
+/// Borrowed micro-anchor candidate extracted from an unmounted page (`#74`).
+#[derive(Debug, Clone)]
+pub struct MicroAnchorCandidate<'a> {
+    pub page_id: PageId,
+    pub tokens: &'a [TokenId],
+    pub score: f32,
+}
+
+/// Picks the index of the highest-scoring `(PageId, f32)` candidate, breaking near-ties
+/// within `tie_eps` in favor of the newest (largest) [`PageId`] (`#77`, `F-W23`).
+#[must_use]
+pub fn select_top_pages_with_supersession(
+    ranked: &[(PageId, f32)],
+    max_pages: usize,
+    tie_eps: f32,
+) -> Vec<(PageId, f32)> {
+    if max_pages == 0 || ranked.is_empty() {
+        return Vec::new();
+    }
+    let eps = if tie_eps.is_finite() && tie_eps >= 0.0 {
+        tie_eps
+    } else {
+        0.0
+    };
+    let mut pool: Vec<(PageId, f32)> = ranked
+        .iter()
+        .copied()
+        .filter(|(_, s)| s.is_finite())
+        .collect();
+    let mut out = Vec::with_capacity(max_pages.min(pool.len()));
+    while out.len() < max_pages && !pool.is_empty() {
+        let Some(max_s) = pool.iter().map(|(_, s)| *s).max_by(f32::total_cmp) else {
+            break;
+        };
+        let mut best_idx = 0usize;
+        let mut best_found = false;
+        for (idx, &(pid, s)) in pool.iter().enumerate() {
+            if (max_s - s).abs() <= eps
+                && (!best_found
+                    || pid > pool[best_idx].0
+                    || (pid == pool[best_idx].0 && s > pool[best_idx].1))
+            {
+                best_idx = idx;
+                best_found = true;
+            }
+        }
+        out.push(pool.swap_remove(best_idx));
+    }
+    out
+}
+
+/// Packs raw pages, explicit synthesized spans, and residual micro-anchors into `w_swap_tokens`
+/// with near-tie latest-page supersession (`F-W23`), chronological physical mount ordering (`F-W23`),
+/// and zero self-duplication of mounted raw pages (`F-W17`, `F-W18`).
+pub fn pack_hybrid_budget_with_micro_anchors(
+    candidates: &[MountCandidate],
+    micro_anchors: &[MicroAnchorCandidate<'_>],
+    w_swap_tokens: u32,
+    page_tokens: u16,
+    reserve_micro_tokens: u32,
+    supersession_tie_eps: f32,
+) -> Result<HybridPackPlan> {
+    if page_tokens == 0 {
+        return Err(MugenError::InvalidConfig(
+            "page_tokens must be greater than 0".to_string(),
+        ));
+    }
+    if !supersession_tie_eps.is_finite() || supersession_tie_eps < 0.0 {
+        return Err(MugenError::InvalidConfig(
+            "supersession_tie_eps must be finite and non-negative".to_string(),
+        ));
+    }
+
+    let page_cost = u32::from(page_tokens);
+    let effective_reserve = if micro_anchors.is_empty() {
+        0
+    } else {
+        reserve_micro_tokens.min(w_swap_tokens / 4)
+    };
+    let raw_budget = w_swap_tokens.saturating_sub(effective_reserve);
+
+    let mut best_raw: HashMap<PageId, f32> = HashMap::new();
+    let mut synth_candidates: Vec<(usize, f32, &[TokenId])> = Vec::new();
+    for (idx, cand) in candidates.iter().enumerate() {
+        match cand {
+            MountCandidate::RawPage { page_id, score } => {
+                if score.is_finite() {
+                    best_raw
+                        .entry(*page_id)
+                        .and_modify(|e| {
+                            if score.total_cmp(e).is_gt() {
+                                *e = *score;
+                            }
+                        })
+                        .or_insert(*score);
+                }
+            }
+            MountCandidate::SynthSpan { tokens, score } => {
+                if score.is_finite() && !tokens.is_empty() {
+                    synth_candidates.push((idx, *score, tokens.as_slice()));
+                }
+            }
+        }
+    }
+
+    let raw_pool: Vec<(PageId, f32)> = best_raw.into_iter().collect();
+    let max_stage1_pages = (raw_budget / page_cost) as usize;
+    let stage1_chosen =
+        select_top_pages_with_supersession(&raw_pool, max_stage1_pages, supersession_tie_eps);
+
+    let mut raw_pages: Vec<PageId> = Vec::with_capacity(stage1_chosen.len());
+    let mut mounted_raw_set: HashSet<PageId> = HashSet::with_capacity(stage1_chosen.len());
+    let mut used_raw_tokens = 0u32;
+    let mut total_score = 0.0_f64;
+    for (pid, s) in stage1_chosen {
+        raw_pages.push(pid);
+        mounted_raw_set.insert(pid);
+        used_raw_tokens = used_raw_tokens.saturating_add(page_cost);
+        total_score += f64::from(s);
+    }
+
+    let mut remaining_raw: Vec<(PageId, f32)> = raw_pool
+        .into_iter()
+        .filter(|(pid, _)| !mounted_raw_set.contains(pid))
+        .collect();
+
+    let mut remaining = w_swap_tokens.saturating_sub(used_raw_tokens);
+    let mut synth_tokens: Vec<TokenId> = Vec::new();
+
+    synth_candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for (_, s, toks) in synth_candidates {
+        let Ok(cost) = u32::try_from(toks.len()) else {
+            continue;
+        };
+        if cost <= remaining {
+            synth_tokens.extend_from_slice(toks);
+            remaining -= cost;
+            total_score += f64::from(s);
+        }
+    }
+
+    let mut best_micro: HashMap<PageId, (f32, &[TokenId])> = HashMap::new();
+    for ma in micro_anchors {
+        if mounted_raw_set.contains(&ma.page_id) {
+            continue;
+        }
+        if !ma.score.is_finite() || ma.score <= 0.0 || ma.tokens.is_empty() {
+            continue;
+        }
+        best_micro
+            .entry(ma.page_id)
+            .and_modify(|e| {
+                if ma.score > e.0 {
+                    *e = (ma.score, ma.tokens);
+                }
+            })
+            .or_insert((ma.score, ma.tokens));
+    }
+
+    let mut pool_micro: Vec<(PageId, f32, &[TokenId])> = best_micro
+        .into_iter()
+        .map(|(pid, (s, t))| (pid, s, t))
+        .collect();
+    let mut chosen_micro: Vec<(PageId, f32, &[TokenId])> = Vec::new();
+
+    while remaining > 0 {
+        let max_s = pool_micro
+            .iter()
+            .filter(|(_, _, t)| u32::try_from(t.len()).is_ok_and(|l| l <= remaining))
+            .map(|(_, s, _)| *s)
+            .max_by(f32::total_cmp);
+        let Some(ms) = max_s else {
+            break;
+        };
+        let mut best_idx = 0usize;
+        let mut found = false;
+        for (idx, &(pid, s, t)) in pool_micro.iter().enumerate() {
+            let fits = u32::try_from(t.len()).is_ok_and(|l| l <= remaining);
+            if fits
+                && (ms - s).abs() <= supersession_tie_eps
+                && (!found
+                    || pid > pool_micro[best_idx].0
+                    || (pid == pool_micro[best_idx].0 && s > pool_micro[best_idx].1))
+            {
+                best_idx = idx;
+                found = true;
+            }
+        }
+        if !found {
+            break;
+        }
+        let picked = pool_micro.swap_remove(best_idx);
+        if let Ok(cost) = u32::try_from(picked.2.len()) {
+            remaining -= cost;
+            total_score += f64::from(picked.1);
+            chosen_micro.push(picked);
+        }
+    }
+
+    chosen_micro.sort_unstable_by_key(|(pid, _, _)| *pid);
+    for (_, _, toks) in chosen_micro {
+        synth_tokens.extend_from_slice(toks);
+    }
+
+    if remaining >= page_cost && !remaining_raw.is_empty() {
+        let extra_pages = (remaining / page_cost) as usize;
+        let backfilled =
+            select_top_pages_with_supersession(&remaining_raw, extra_pages, supersession_tie_eps);
+        for (pid, s) in backfilled {
+            if remaining >= page_cost {
+                raw_pages.push(pid);
+                remaining -= page_cost;
+                total_score += f64::from(s);
+            }
+        }
+        remaining_raw.clear();
+    }
+
+    raw_pages.sort_unstable();
+    let total_tokens = w_swap_tokens.saturating_sub(remaining);
+
+    Ok(HybridPackPlan {
+        raw_pages,
+        synth_tokens,
+        total_tokens,
+        total_score: (total_score.clamp(f64::from(f32::MIN), f64::from(f32::MAX))) as f32,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepackTriggerReason {
     ThinkStart,
@@ -483,5 +716,93 @@ mod tests {
         assert!(gate.should_swap(1.0, 1.30));
         // Overflow safety at f32::MAX
         assert!(!gate.should_swap(f32::MAX, f32::MAX));
+    }
+
+    #[test]
+    fn fw17_fw18_fw23_micro_anchor_coverage_zero_dup_and_supersession() {
+        // F-W17: 24 scattered evidence pages under an 8-page (256-token) w_swap budget
+        let page_tokens = 32u16;
+        let w_swap_tokens = 256u32;
+        let mut candidates = Vec::new();
+        let mut anchor_bufs: Vec<[TokenId; 3]> = Vec::new();
+        for i in 0..24u64 {
+            candidates.push(MountCandidate::RawPage {
+                page_id: i + 1,
+                score: 1.0 - (i as f32) * 0.01,
+            });
+            anchor_bufs.push([1000 + i as u32, 2000 + i as u32, 3000 + i as u32]);
+        }
+        let micro_anchors: Vec<MicroAnchorCandidate<'_>> = anchor_bufs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| MicroAnchorCandidate {
+                page_id: (i as u64) + 1,
+                tokens: t.as_slice(),
+                score: 1.0 - (i as f32) * 0.01,
+            })
+            .collect();
+
+        let plan = pack_hybrid_budget_with_micro_anchors(
+            &candidates,
+            &micro_anchors,
+            w_swap_tokens,
+            page_tokens,
+            64,
+            DEFAULT_SUPERSESSION_TIE_EPS,
+        )
+        .unwrap();
+        assert_eq!(plan.raw_pages.len(), 6);
+        assert!(plan.total_tokens <= w_swap_tokens);
+
+        // F-W18: Zero duplication of mounted RawPage IDs in synth_tokens
+        for &mounted_pid in &plan.raw_pages {
+            let marker = 1000 + (mounted_pid - 1) as u32;
+            assert!(!plan.synth_tokens.contains(&marker));
+        }
+        let mut covered = plan.raw_pages.len();
+        for i in 0..24u64 {
+            let marker = 1000 + i as u32;
+            if !plan.raw_pages.contains(&(i + 1)) && plan.synth_tokens.contains(&marker) {
+                covered += 1;
+            }
+        }
+        assert!((covered as f32) / 24.0 > 0.90);
+
+        // F-W23: Near-tie supersession under tight 1-slot budget + chronological ordering
+        let tight = vec![
+            MountCandidate::RawPage {
+                page_id: 10,
+                score: 0.900,
+            },
+            MountCandidate::RawPage {
+                page_id: 500,
+                score: 0.892,
+            },
+            MountCandidate::RawPage {
+                page_id: 900,
+                score: 0.885,
+            },
+        ];
+        let tight_plan = pack_hybrid_budget_with_micro_anchors(
+            &tight,
+            &[],
+            32,
+            32,
+            0,
+            DEFAULT_SUPERSESSION_TIE_EPS,
+        )
+        .unwrap();
+        assert_eq!(tight_plan.raw_pages, vec![900]);
+
+        let three_slot = pack_hybrid_budget_with_micro_anchors(
+            &tight,
+            &[],
+            96,
+            32,
+            0,
+            DEFAULT_SUPERSESSION_TIE_EPS,
+        )
+        .unwrap();
+        assert_eq!(three_slot.raw_pages, vec![10, 500, 900]);
     }
 }
