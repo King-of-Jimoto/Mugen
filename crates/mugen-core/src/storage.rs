@@ -16,6 +16,18 @@ pub const PAGE_CONTAINER_MAGIC: [u8; 8] = *b"MUGENPG\x01";
 pub const PAGE_HEADER_BYTES: usize = DISK_PAGE_ALIGN as usize;
 pub const WAL_FILE_MAGIC: [u8; 8] = *b"MUGENTK\x01";
 pub const MAX_WAL_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum contiguous byte span issued in a single coalesced `.mgpage` read (`16 MiB`, `#110`).
+pub const MAX_COALESCED_READ_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum unused inter-slot byte gap merged into a single coalesced read (`256 KiB`, `#110`).
+pub const MAX_COALESCED_GAP_BYTES: u64 = 256 * 1024;
+
+/// I/O span statistics returned by [`PageBlockFile::read_slots_coalesced_with_stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoalescedReadStats {
+    pub requested_slots: usize,
+    pub io_spans_issued: usize,
+    pub bytes_read: u64,
+}
 
 const PAGE_HEADER_USED_BYTES: usize = SIGNATURE_LEN + 8 + 8 + 4; // 64 + 20 = 84 bytes
 const WAL_FRAME_HEADER_BYTES: usize = 8;
@@ -382,6 +394,135 @@ impl PageBlockFile {
         Ok(buf)
     }
 
+    /// Reads multiple `(byte_offset, payload_len, expected_crc)` page slots by sorting offsets,
+    /// coalescing adjacent or near-adjacent slots within [`MAX_COALESCED_GAP_BYTES`] up to
+    /// [`MAX_COALESCED_READ_BYTES`] (`16 MiB`), verifying per-slot CRC32C, and returning payloads
+    /// in the caller's original request order (`#110`, `F-D21`, `F-D22`).
+    pub fn read_slots_coalesced_with_stats(
+        &mut self,
+        requests: &[(u64, usize, u32)],
+    ) -> Result<(Vec<Vec<u8>>, CoalescedReadStats)> {
+        if requests.is_empty() {
+            return Ok((
+                Vec::new(),
+                CoalescedReadStats {
+                    requested_slots: 0,
+                    io_spans_issued: 0,
+                    bytes_read: 0,
+                },
+            ));
+        }
+
+        let file_len = self.file.metadata()?.len();
+        #[derive(Clone, Copy)]
+        struct IndexedReq {
+            orig_idx: usize,
+            start: u64,
+            end: u64,
+            expected_crc: u32,
+        }
+
+        let mut indexed = Vec::with_capacity(requests.len());
+        for (orig_idx, &(byte_offset, payload_len, expected_crc)) in requests.iter().enumerate() {
+            let end_u64 = validate_read_request(byte_offset, payload_len, self.aligned_page_bytes)?;
+            if end_u64 > file_len {
+                return Err(MugenError::CorruptRecord(format!(
+                    "read range {byte_offset}..{end_u64} out of bounds for file len {file_len}"
+                )));
+            }
+            indexed.push(IndexedReq {
+                orig_idx,
+                start: byte_offset,
+                end: end_u64,
+                expected_crc,
+            });
+        }
+
+        indexed.sort_unstable_by_key(|r| (r.start, r.end));
+
+        struct CoalescedSpan {
+            start: u64,
+            end: u64,
+            req_start_idx: usize,
+            req_end_idx: usize,
+        }
+
+        let mut spans = Vec::new();
+        let mut cur_start = indexed[0].start;
+        let mut cur_end = indexed[0].end;
+        let mut range_start = 0usize;
+        let mut max_span_bytes = (cur_end - cur_start) as usize;
+
+        for (i, req) in indexed.iter().enumerate().skip(1) {
+            let cand_end = cur_end.max(req.end);
+            let within_gap = req.start <= cur_end.saturating_add(MAX_COALESCED_GAP_BYTES);
+            let within_cap = cand_end.saturating_sub(cur_start) <= MAX_COALESCED_READ_BYTES;
+            if within_gap && within_cap {
+                cur_end = cand_end;
+            } else {
+                let span_len = (cur_end - cur_start) as usize;
+                max_span_bytes = max_span_bytes.max(span_len);
+                spans.push(CoalescedSpan {
+                    start: cur_start,
+                    end: cur_end,
+                    req_start_idx: range_start,
+                    req_end_idx: i,
+                });
+                cur_start = req.start;
+                cur_end = req.end;
+                range_start = i;
+            }
+        }
+        max_span_bytes = max_span_bytes.max((cur_end - cur_start) as usize);
+        spans.push(CoalescedSpan {
+            start: cur_start,
+            end: cur_end,
+            req_start_idx: range_start,
+            req_end_idx: indexed.len(),
+        });
+
+        let mut span_buf = vec![0u8; max_span_bytes];
+        let mut results = vec![Vec::new(); requests.len()];
+        let mut io_spans_issued = 0usize;
+        let mut bytes_read = 0u64;
+
+        for sp in spans {
+            let span_len = (sp.end - sp.start) as usize;
+            self.file.seek(SeekFrom::Start(sp.start))?;
+            self.file.read_exact(&mut span_buf[..span_len])?;
+            io_spans_issued += 1;
+            bytes_read = bytes_read.saturating_add(span_len as u64);
+
+            for req in &indexed[sp.req_start_idx..sp.req_end_idx] {
+                let rel_s = (req.start - sp.start) as usize;
+                let rel_e = (req.end - sp.start) as usize;
+                let slice = &span_buf[rel_s..rel_e];
+                let actual_crc = crc32c(slice);
+                if actual_crc != req.expected_crc {
+                    return Err(MugenError::ChecksumMismatch {
+                        expected: req.expected_crc,
+                        actual: actual_crc,
+                    });
+                }
+                results[req.orig_idx] = slice.to_vec();
+            }
+        }
+
+        Ok((
+            results,
+            CoalescedReadStats {
+                requested_slots: requests.len(),
+                io_spans_issued,
+                bytes_read,
+            },
+        ))
+    }
+
+    pub fn read_slots_coalesced(&mut self, requests: &[(u64, usize, u32)]) -> Result<Vec<Vec<u8>>> {
+        self.read_slots_coalesced_with_stats(requests)
+            .map(|(v, _)| v)
+    }
+
     pub fn sync_all(&self) -> Result<()> {
         self.file.sync_all()?;
         Ok(())
@@ -730,5 +871,89 @@ mod tests {
             TokenWal::try_encode_frame(&huge),
             Err(MugenError::OutOfCapacity(_))
         ));
+    }
+
+    #[test]
+    fn f_d21_f_d22_coalesced_multi_slot_reader_order_span_cap_and_fail_closed_guards() {
+        let dir = std::env::temp_dir().join(format!("mugen_coal_store_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sig = MugenModelSignature::from_geometry(
+            &crate::config::MugenConfig::default_8b_8k().geometry,
+            [0x33; 16],
+            99,
+        );
+
+        // 1. 8 contiguous 8 KiB slots -> 1 I/O span, shuffled + duplicate order preserved (F-D21)
+        let path8 = dir.join("contig8.mgpage");
+        let mut pf = PageBlockFile::create(&path8, sig, 8192).unwrap();
+        let mut payloads = Vec::new();
+        let mut meta = Vec::new();
+        for s in 0..8u64 {
+            let p: Vec<u8> = (0..7000)
+                .map(|k| ((s as usize * 37 + k) & 0xFF) as u8)
+                .collect();
+            let (off, crc) = pf.write_slot(s, &p).unwrap();
+            payloads.push(p);
+            meta.push((off, 7000usize, crc));
+        }
+
+        let order = [6usize, 1, 6, 0, 7, 3, 2, 5, 4];
+        let reqs: Vec<(u64, usize, u32)> = order.iter().map(|&i| meta[i]).collect();
+        let (got, stats) = pf.read_slots_coalesced_with_stats(&reqs).unwrap();
+        assert_eq!(stats.requested_slots, order.len());
+        assert_eq!(
+            stats.io_spans_issued, 1,
+            "F-D21: 8 contiguous slots merge into 1 read"
+        );
+        for (idx, &orig) in order.iter().enumerate() {
+            assert_eq!(got[idx], payloads[orig]);
+        }
+
+        // 2. Span > 16 MiB splits cleanly into bounded <= 16 MiB reads (F-D21)
+        let path_big = dir.join("big20m.mgpage");
+        let slot_4m = 4 * 1024 * 1024u64;
+        let mut pf_big = PageBlockFile::create(&path_big, sig, slot_4m).unwrap();
+        let mut big_reqs = Vec::new();
+        for s in 0..5u64 {
+            let p = vec![(s as u8) + 11; slot_4m as usize];
+            let (off, crc) = pf_big.write_slot(s, &p).unwrap();
+            big_reqs.push((off, slot_4m as usize, crc));
+        }
+        let (big_got, big_stats) = pf_big.read_slots_coalesced_with_stats(&big_reqs).unwrap();
+        assert_eq!(big_stats.io_spans_issued, 2);
+        assert_eq!(big_got.len(), 5);
+        assert_eq!(big_got[4][0], 15);
+
+        // 3. F-D22: Unaligned offset, header offset < 4096, OOB offset, and 1-bit flip fail closed
+        let (off0, len0, crc0) = meta[0];
+        assert!(pf.read_slots_coalesced(&[(off0 + 7, len0, crc0)]).is_err());
+        assert!(pf.read_slots_coalesced(&[(0, len0, crc0)]).is_err());
+        assert!(pf
+            .read_slots_coalesced(&[(off0 + 8192 * 100, len0, crc0)])
+            .is_err());
+
+        // Flip 1 bit in slot 3 on disk
+        {
+            let mut raw = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path8)
+                .unwrap();
+            raw.seek(SeekFrom::Start(meta[3].0 + 19)).unwrap();
+            let mut b = [0u8; 1];
+            raw.read_exact(&mut b).unwrap();
+            b[0] ^= 0x04;
+            raw.seek(SeekFrom::Start(meta[3].0 + 19)).unwrap();
+            raw.write_all(&b).unwrap();
+            raw.sync_all().unwrap();
+        }
+        let mut pf_reopen = PageBlockFile::open(&path8).unwrap();
+        assert!(matches!(
+            pf_reopen.read_slots_coalesced(&reqs),
+            Err(MugenError::ChecksumMismatch { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

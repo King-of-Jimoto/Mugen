@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use mugen_core::config::MugenConfig;
-use mugen_core::eval::{evaluate_attention_kl, run_needle_benchmark, run_sota_suite};
+use mugen_core::eval::{
+    evaluate_attention_kl, run_direct_read_suite, run_needle_benchmark, run_sota_suite,
+};
 use mugen_core::manifest::{
     crc32c, open_unique_sibling_temp_inheriting_perms, read_bounded_manifest_bytes,
     sync_parent_dir, CompatibilityVerdict, ManifestIndex,
@@ -1245,9 +1247,9 @@ fn run_bench(tail: &[String]) -> Result<String, String> {
             let v = tail
                 .get(i + 1)
                 .ok_or_else(|| "missing value for --suite".to_string())?;
-            if v != "needle" && v != "sota" {
+            if v != "needle" && v != "sota" && v != "direct" {
                 return Err(format!(
-                    "unsupported --suite '{v}' (expected 'needle' or 'sota')"
+                    "unsupported --suite '{v}' (expected 'needle', 'sota', or 'direct')"
                 ));
             }
             suite = v.as_str();
@@ -1258,6 +1260,15 @@ fn run_bench(tail: &[String]) -> Result<String, String> {
     }
 
     let cfg = MugenConfig::default_8b_8k();
+    if suite == "direct" {
+        let tokens = explicit_tokens.unwrap_or(65_536);
+        let direct = run_direct_read_suite(&cfg, tokens).map_err(|e| e.to_string())?;
+        return if json {
+            Ok(direct.to_json())
+        } else {
+            Ok(direct.to_human_summary())
+        };
+    }
     if suite == "sota" {
         let tokens = explicit_tokens.unwrap_or(65_536);
         let sota = run_sota_suite(&cfg, tokens).map_err(|e| e.to_string())?;
@@ -1902,6 +1913,30 @@ mod tests {
         .unwrap();
         assert!(sota_human.contains("Mugen SOTA 4-Axis Suite"));
         assert!(sota_human.contains("mugen_v02"));
+
+        let direct_json = run_cli(&[
+            "mugen".into(),
+            "bench".into(),
+            "--suite".into(),
+            "direct".into(),
+            "--tokens".into(),
+            "32768".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert!(direct_json.contains("\"suite\":\"direct\""));
+        assert!(direct_json.contains("\"elastic_evictions_within_window\":0"));
+
+        let direct_human = run_cli(&[
+            "mugen".into(),
+            "bench".into(),
+            "--suite".into(),
+            "direct".into(),
+            "--tokens".into(),
+            "32768".into(),
+        ])
+        .unwrap();
+        assert!(direct_human.contains("Mugen Direct-Read Suite (v0.3)"));
 
         assert!(run_cli(&[
             "mugen".into(),

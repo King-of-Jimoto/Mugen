@@ -20,8 +20,9 @@ use crate::packer::{
     StreamRepackGate, DEFAULT_SUPERSESSION_TIE_EPS,
 };
 use crate::quant::{cosine_similarity, dequantize_tensor, quantize_tensor};
-use crate::rope::RopeTable;
+use crate::rope::{LazyRopeRotator, RopeTable};
 use crate::selector::{BuiltinMinHashSelector, PageSelector, SelectorConfig};
+use crate::storage::PageBlockFile;
 use crate::types::{MountCandidate, PageId, QuantType, RopeStyle, TierState, TokenId};
 
 #[derive(Debug, Clone)]
@@ -1531,6 +1532,283 @@ impl SotaSuiteReport {
     }
 }
 
+/// Quantitative report for Mugen v0.3 Direct-Read Suite (`mugen bench --suite direct`, `#112`, `F-D24`).
+#[derive(Debug, Clone)]
+pub struct DirectReadSuiteReport {
+    pub total_logical_tokens: u64,
+    pub configured_window: u32,
+    pub fixed_direct_tokens_no_evict: u32,
+    pub elastic_direct_tokens_no_evict: u32,
+    pub fixed_evictions_within_window: u64,
+    pub elastic_evictions_within_window: u64,
+    pub elastic_peak_vram_slots: u32,
+    pub startup_524k_us: u64,
+    pub lazy_rope_table_bytes: usize,
+    pub eager_524k_rope_table_bytes: usize,
+    pub kv_budget_1gib_fp16_slots: u32,
+    pub kv_budget_1gib_q8_0_slots: u32,
+    pub kv_budget_1gib_q8_q4_slots: u32,
+    pub kv_budget_1gib_q4_0_slots: u32,
+    pub ssd_coalesced_pages: usize,
+    pub ssd_single_reads_issued: usize,
+    pub ssd_single_read_us: u64,
+    pub ssd_coalesced_spans_issued: usize,
+    pub ssd_coalesced_read_us: u64,
+    pub ssd_coalesced_speedup: f64,
+}
+
+impl DirectReadSuiteReport {
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        format!(
+            concat!(
+                "{{",
+                "\"suite\":\"direct\",",
+                "\"logical_tokens\":{},",
+                "\"window\":{},",
+                "\"elastic_direct\":{{",
+                "\"fixed_direct_tokens_no_evict\":{},",
+                "\"elastic_direct_tokens_no_evict\":{},",
+                "\"fixed_evictions_within_window\":{},",
+                "\"elastic_evictions_within_window\":{},",
+                "\"peak_vram_slots\":{}",
+                "}},",
+                "\"lazy_524k\":{{",
+                "\"startup_524k_us\":{},",
+                "\"lazy_rope_table_bytes\":{},",
+                "\"eager_524k_rope_table_bytes\":{}",
+                "}},",
+                "\"kv_quant_1gib_window\":{{",
+                "\"fp16_slots\":{},",
+                "\"q8_0_slots\":{},",
+                "\"q8_k_q4_v_slots\":{},",
+                "\"q4_0_slots\":{},",
+                "\"q4_expansion_ratio\":{:.4}",
+                "}},",
+                "\"coalesced_ssd_io\":{{",
+                "\"pages\":{},",
+                "\"single_reads_issued\":{},",
+                "\"single_read_us\":{},",
+                "\"coalesced_spans_issued\":{},",
+                "\"coalesced_read_us\":{},",
+                "\"speedup\":{:.4}",
+                "}}",
+                "}}"
+            ),
+            self.total_logical_tokens,
+            self.configured_window,
+            self.fixed_direct_tokens_no_evict,
+            self.elastic_direct_tokens_no_evict,
+            self.fixed_evictions_within_window,
+            self.elastic_evictions_within_window,
+            self.elastic_peak_vram_slots,
+            self.startup_524k_us,
+            self.lazy_rope_table_bytes,
+            self.eager_524k_rope_table_bytes,
+            self.kv_budget_1gib_fp16_slots,
+            self.kv_budget_1gib_q8_0_slots,
+            self.kv_budget_1gib_q8_q4_slots,
+            self.kv_budget_1gib_q4_0_slots,
+            f64::from(self.kv_budget_1gib_q4_0_slots)
+                / f64::from(self.kv_budget_1gib_fp16_slots.max(1)),
+            self.ssd_coalesced_pages,
+            self.ssd_single_reads_issued,
+            self.ssd_single_read_us,
+            self.ssd_coalesced_spans_issued,
+            self.ssd_coalesced_read_us,
+            self.ssd_coalesced_speedup,
+        )
+    }
+
+    #[must_use]
+    pub fn to_human_summary(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "Mugen Direct-Read Suite (v0.3): logical_tokens={} window={}",
+            self.total_logical_tokens, self.configured_window
+        );
+        let _ = writeln!(
+            out,
+            "  [1] Elastic Direct-First: zero-evict window {} -> {} tokens (fixed_evictions_in_W={}, elastic_evictions_in_W={}, peak_slots={}/{})",
+            self.fixed_direct_tokens_no_evict,
+            self.elastic_direct_tokens_no_evict,
+            self.fixed_evictions_within_window,
+            self.elastic_evictions_within_window,
+            self.elastic_peak_vram_slots,
+            self.configured_window
+        );
+        let _ = writeln!(
+            out,
+            "  [2] 524k Lazy Init: startup={} us, upfront_rope_bytes={} B (vs {} MiB eager)",
+            self.startup_524k_us,
+            self.lazy_rope_table_bytes,
+            self.eager_524k_rope_table_bytes / (1024 * 1024)
+        );
+        let _ = writeln!(
+            out,
+            "  [3] 1 GiB KV Quant Window (8B GQA): FP16={} -> Q8_0={} -> Q8_K/Q4_V={} -> Q4_0={} slots ({:.2}x)",
+            self.kv_budget_1gib_fp16_slots,
+            self.kv_budget_1gib_q8_0_slots,
+            self.kv_budget_1gib_q8_q4_slots,
+            self.kv_budget_1gib_q4_0_slots,
+            f64::from(self.kv_budget_1gib_q4_0_slots)
+                / f64::from(self.kv_budget_1gib_fp16_slots.max(1))
+        );
+        let _ = write!(
+            out,
+            "  [4] Coalesced SSD I/O ({} pages x 32 layers): {} single reads ({} us) -> {} coalesced span ({} us, {:.2}x speedup)",
+            self.ssd_coalesced_pages,
+            self.ssd_single_reads_issued,
+            self.ssd_single_read_us,
+            self.ssd_coalesced_spans_issued,
+            self.ssd_coalesced_read_us,
+            self.ssd_coalesced_speedup
+        );
+        out
+    }
+}
+
+/// Executes the 4-part v0.3 Direct-Read Suite (`#112`, `F-D24`).
+pub fn run_direct_read_suite(
+    base_config: &MugenConfig,
+    total_logical_tokens: u64,
+) -> Result<DirectReadSuiteReport> {
+    let mut fixed_alloc = ThreeZoneAllocator::new(base_config)?;
+    let mut elastic_alloc = ThreeZoneAllocator::new(base_config)?;
+    elastic_alloc.set_elastic_direct_borrow(true);
+
+    let full_direct_budget = elastic_alloc.total_window() - elastic_alloc.anchor_used();
+    let fixed_acts = fixed_alloc.append_ring_tokens(full_direct_budget)?;
+    let fixed_evictions_within_window: u64 = fixed_acts
+        .iter()
+        .map(|a| match a {
+            Zone2StepAction::EvictAndShift { evicted_pages, .. } => evicted_pages.len() as u64,
+            Zone2StepAction::WriteSlots { .. } => 0,
+        })
+        .sum();
+
+    let elastic_acts = elastic_alloc.append_ring_tokens(full_direct_budget)?;
+    let elastic_evictions_within_window: u64 = elastic_acts
+        .iter()
+        .map(|a| match a {
+            Zone2StepAction::EvictAndShift { evicted_pages, .. } => evicted_pages.len() as u64,
+            Zone2StepAction::WriteSlots { .. } => 0,
+        })
+        .sum();
+
+    let mut peak_slots =
+        elastic_alloc.anchor_used() + elastic_alloc.zone1_used() + elastic_alloc.ring_used();
+    let mut pushed = u64::from(full_direct_budget);
+    let step = u32::from(base_config.geometry.page_tokens) * base_config.evict_batch_pages;
+    while pushed < total_logical_tokens {
+        let chunk = (total_logical_tokens - pushed).min(u64::from(step)) as u32;
+        let _ = elastic_alloc.append_ring_tokens(chunk)?;
+        let active =
+            elastic_alloc.anchor_used() + elastic_alloc.zone1_used() + elastic_alloc.ring_used();
+        peak_slots = peak_slots.max(active);
+        pushed += u64::from(chunk);
+    }
+
+    // 2. 524k Lazy Direct-Read startup latency & memory
+    let mut cfg_524k = base_config.clone();
+    cfg_524k.w_ring = 524_288;
+    cfg_524k.defer_shadow_staging_check = true;
+    let t0 = Instant::now();
+    let alloc_524k = ThreeZoneAllocator::new(&cfg_524k)?;
+    let lazy_rope = LazyRopeRotator::new(
+        alloc_524k.total_window(),
+        cfg_524k.geometry.head_dim,
+        cfg_524k.geometry.rope_freq_base,
+        cfg_524k.geometry.rope_freq_scale,
+        cfg_524k.geometry.rope_style,
+    )?;
+    let startup_524k_us = t0.elapsed().as_micros() as u64;
+    let lazy_rope_table_bytes = lazy_rope.cached_bytes();
+    let eager_524k_rope_table_bytes = 524_288usize
+        * usize::from(cfg_524k.geometry.head_dim / 2)
+        * 2
+        * core::mem::size_of::<f32>();
+
+    // 3. 1 GiB ggml KV cache quantization window expansion (8B GQA geometry)
+    let g = &base_config.geometry;
+    let groups_per_tok = (u64::from(g.n_head_kv) * u64::from(g.head_dim)) / 32;
+    let pt = u64::from(g.page_tokens);
+    let layers = u64::from(g.n_layer);
+    let one_gib = 1024u64 * 1024 * 1024;
+    let slots_for_block_pair = |kb: u64, vb: u64| -> u32 {
+        let page_bytes = layers * pt * groups_per_tok.max(1) * (kb + vb);
+        ((one_gib / page_bytes.max(1)) * pt) as u32
+    };
+    let kv_budget_1gib_fp16_slots = slots_for_block_pair(64, 64);
+    let kv_budget_1gib_q8_0_slots = slots_for_block_pair(34, 34);
+    let kv_budget_1gib_q8_q4_slots = slots_for_block_pair(34, 18);
+    let kv_budget_1gib_q4_0_slots = slots_for_block_pair(18, 18);
+
+    // 4. Coalesced SSD I/O vs per-layer uncoalesced reads (16 pages x 32 layers = 512 reads -> 1 span)
+    let ssd_pages = 16usize;
+    let sim_layers = 32usize;
+    let aligned_bytes = 65_536u64; // 64 KiB per page
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "mugen_direct_bench_{}_{}",
+        std::process::id(),
+        t0.elapsed().as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir)?;
+    let page_path = tmp_dir.join("bench_pages.mgpage");
+    let sig = MugenModelSignature::from_geometry(g, [0xAB; 16], 0x1234_5678);
+
+    let (single_us, coal_us, coal_spans) = {
+        let mut pf = PageBlockFile::create(&page_path, sig, aligned_bytes)?;
+        let mut reqs = Vec::with_capacity(ssd_pages);
+        for p in 0..ssd_pages {
+            let payload = vec![(p as u8).wrapping_mul(29).wrapping_add(3); aligned_bytes as usize];
+            let (off, crc) = pf.write_slot(p as u64, &payload)?;
+            reqs.push((off, aligned_bytes as usize, crc));
+        }
+
+        // Baseline prior to #111: M * n_layer full-page read_slot + CRC32C passes
+        let ts0 = Instant::now();
+        for &(off, len, crc) in &reqs {
+            for _ in 0..sim_layers {
+                let _ = pf.read_slot(off, len, crc)?;
+            }
+        }
+        let single_us = ts0.elapsed().as_micros().max(1) as u64;
+
+        // v0.3 Phase 17 (#110 + #111): 1 coalesced batch read + 1 CRC32C pass per page
+        let tc0 = Instant::now();
+        let (_, stats) = pf.read_slots_coalesced_with_stats(&reqs)?;
+        let coal_us = tc0.elapsed().as_micros().max(1) as u64;
+        (single_us, coal_us, stats.io_spans_issued)
+    };
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    Ok(DirectReadSuiteReport {
+        total_logical_tokens,
+        configured_window: base_config.total_window(),
+        fixed_direct_tokens_no_evict: base_config.w_ring,
+        elastic_direct_tokens_no_evict: full_direct_budget,
+        fixed_evictions_within_window,
+        elastic_evictions_within_window,
+        elastic_peak_vram_slots: peak_slots,
+        startup_524k_us,
+        lazy_rope_table_bytes,
+        eager_524k_rope_table_bytes,
+        kv_budget_1gib_fp16_slots,
+        kv_budget_1gib_q8_0_slots,
+        kv_budget_1gib_q8_q4_slots,
+        kv_budget_1gib_q4_0_slots,
+        ssd_coalesced_pages: ssd_pages,
+        ssd_single_reads_issued: ssd_pages * sim_layers,
+        ssd_single_read_us: single_us,
+        ssd_coalesced_spans_issued: coal_spans,
+        ssd_coalesced_read_us: coal_us,
+        ssd_coalesced_speedup: (single_us as f64) / (coal_us as f64),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1632,5 +1910,23 @@ mod tests {
         let json = suite.to_json();
         assert!(json.contains("\"suite\":\"sota\""));
         assert!(json.contains("\"mugen_v02\""));
+    }
+
+    #[test]
+    fn f_d24_direct_read_suite_invariants_and_json_schema() {
+        let cfg = MugenConfig::default_8b_8k();
+        let rep = run_direct_read_suite(&cfg, 32_768).expect("direct suite ok");
+        assert_eq!(rep.elastic_evictions_within_window, 0);
+        assert!(rep.fixed_evictions_within_window > 0);
+        assert_eq!(rep.elastic_direct_tokens_no_evict, 8192 - 16);
+        assert!(rep.elastic_peak_vram_slots <= cfg.total_window());
+        assert_eq!(rep.lazy_rope_table_bytes, 0);
+        assert_eq!(rep.eager_524k_rope_table_bytes, 268_435_456);
+        assert!(rep.kv_budget_1gib_q4_0_slots > 3 * rep.kv_budget_1gib_fp16_slots);
+        assert_eq!(rep.ssd_coalesced_spans_issued, 1);
+        assert!(rep.ssd_coalesced_speedup > 1.0);
+        let j = rep.to_json();
+        assert!(j.contains("\"suite\":\"direct\""));
+        assert!(j.contains("\"coalesced_spans_issued\":1"));
     }
 }

@@ -1,6 +1,6 @@
 # Mugen
 
-固定物理 KV ウィンドウ $O(W)$ と NVMe SSD 階層化ストレージ（Zone 0 常駐アンカー / Zone 1 ハイブリッド動的想起 / Zone 2 スライディングリング）により、外部クレート依存ゼロの Pure Rust（`mugen-core`: `#![forbid(unsafe_code)]`, MSRV `1.80`）と無改造 `llama.cpp`（C11 / C++17）上で超長文脈・永続マルチターン推論を実現する Virtual KV & Context OS です。
+固定物理 KV ウィンドウ $O(W)$ と NVMe SSD 階層化ストレージ（Zone 0 常駐アンカー / Zone 1 ハイブリッド動的想起 / Zone 2 弾性スライディングリング）により、外部クレート依存ゼロの Pure Rust（`mugen-core`: `#![forbid(unsafe_code)]`, MSRV `1.80`）と無改造 `llama.cpp`（C11 / C++17）上で超長文脈・永続マルチターン推論を実現する Virtual KV & Context OS です。
 
 ## 1. アーキテクチャ特徴と 4 大競合陣営との比較
 
@@ -12,7 +12,7 @@
 | 揮発 RAM ブロック選択 (`Quest` / `InfLLM`) | 固定 $O(W)$（RAM 非有界） | RAM 上限内のみ可逆 | Block Key 内積 | ステップ毎振動あり | なし（0%） |
 | 外部テキスト RAG (`BM25 + Vector DB`) | 固定 $O(W)$ | 可逆（毎回 Re-Prefill） | 外部 Embedding 必須 | ターン開始時固定 | あり（Re-Prefill 大） |
 | 分散サービング KV (`vLLM` / `Mooncake`) | 要求長比例 $O(L)$ | Prefix 一致時のみ | 想起機構なし | 静的 Prefix のみ | バックエンド依存 |
-| **Mugen v0.2** | **固定 $O(W)$ (`5,648 <= 8,192`)** | **完全可逆（100.00%）** | **128-bit Pre-RoPE Key `SimHash` + オンライン IDF + UTF-8 3-gram** | **`<think>` 限定ヒステリシス（終了後フリップ `0` 回）** | **CRC32C 永続 `.mgidx`（256k 時 `240.94x` 短縮）** |
+| **Mugen v0.3** | **固定 $O(W)$（短中距離は `99.80%` 弾性直読み・524k 遅延初期化 `0 B`）** | **完全可逆（100.00%・合体 SSD I/O `17.55x`）** | **128-bit Pre-RoPE Key `SimHash` + オンライン IDF + UTF-8 3-gram** | **`<think>` 限定ヒステリシス（終了後フリップ `0` 回）** | **ゼロ再計算 Direct-KV スナップショット（`0` decode）+ CRC32C `.mgidx`（256k 時 `240.94x` 短縮）** |
 
 ## 2. ビルド
 
@@ -23,7 +23,7 @@ cargo build --release --workspace
 ```
 
 生成物:
-- `target/release/mugen`: SSD セッション管理・4 軸 SOTA ベンチマーク CLI
+- `target/release/mugen`: SSD セッション管理・4 軸 SOTA / v0.3 Direct-Read ベンチマーク CLI
 - `target/release/libmugen_ffi.a`（Windows: `mugen_ffi.lib`）および共有ライブラリ: C11 / C++17 リンク用ライブラリ
 
 ## 3. `llama.cpp`（`.gguf`）での使い方
@@ -43,7 +43,7 @@ cmake --build build_llama --config Release -j
 ### 実行とセッション再開
 
 ```bash
-# テキストファイルを取り込みながら SSD セッション (./my_session) に保存し、テレメトリ JSON も出力
+# テキストファイルを取り込みながら SSD セッション (./my_session) に保存（終了時に Direct-KV スナップショットも自動保存）
 ./build_llama/mugen_llama_cli \
   --model /path/to/model.gguf \
   --session ./my_session \
@@ -51,12 +51,22 @@ cmake --build build_llama --config Release -j
   --prompt "冒頭に記載された要件を要約してください。" \
   --telemetry-json ./turn1_telemetry.json
 
-# 同じ --session を指定して前回の続きからコールド再開
+# 同じ --session を指定してゼロ再計算 Direct-KV 復元（または不一致時自動 .mgring フォールバック）でコールド再開
 ./build_llama/mugen_llama_cli \
   --model /path/to/model.gguf \
   --session ./my_session \
   --prompt "先ほどの要件をもとに手順を3つ挙げてください。" \
   --telemetry-json ./turn2_telemetry.json
+
+# v0.3 直読み最大化モード: KV 量子化 + Flash Attention + YaRN + VRAM 予算からの自動ウィンドウ計算
+./build_llama/mugen_llama_cli \
+  --model /path/to/model.gguf \
+  --session ./my_direct_session \
+  --cache-type-k q8_0 --cache-type-v q4_0 --flash-attn on \
+  --rope-scaling yarn --yarn-factor 4.0 --yarn-orig-ctx 32768 \
+  --kv-budget-mib 1024 --direct-first \
+  --ingest-file ./large_repo.txt \
+  --prompt "全体の依存関係グラフを整理してください。"
 ```
 
 ### 主なオプション (`mugen_llama_cli`)
@@ -68,16 +78,30 @@ cmake --build build_llama --config Release -j
 | `--system <text>` | Zone 0 に常駐させるシステムプロンプト | — |
 | `--ingest-file <path>` | 1 MiB チャンクでストリーミング取り込みする UTF-8 ファイル | — |
 | `--prompt`, `-p <text>` | ユーザープロンプト | — |
-| `--telemetry-json <path>` | TTFT・LCP 節約トークン・`<think>` 再パック統計・RSS を JSON 保存 | — |
+| `--telemetry-json <path>` | TTFT・Direct-KV 復元トークン・LCP 節約・`<think>` 統計・RSS を JSON 保存 | — |
 | `--max-tokens`, `-n <N>` | 最大生成トークン数 | `256` |
 | `--w-pin <N>` | Zone 0（常駐アンカー）スロット数 | `256` |
 | `--w-swap <N>` | Zone 1（過去ページ動的マウント）スロット数 | `5888` |
-| `--w-ring <N>` | Zone 2（直近スライディングリング）スロット数 | `2048` |
+| `--w-ring <N>` | Zone 2（直近スライディングリング）スロット数（`524288` 以上も遅延初期化対応） | `2048` |
 | `--page-tokens <N>` | 1 ページあたりのトークン数（32 以上の 2 の冪） | `64` |
-| `--quant <type>` | Warm KV 量子化形式（`fp16`, `bf16`, `q8_0`, `q4_0`） | `q8_0` |
+| `--quant <type>` | Mugen Warm KV 量子化形式（`fp16`, `bf16`, `q8_0`, `q4_0`） | `q8_0` |
+| `--cache-type-k`, `-ctk <type>` | `llama.cpp` 物理 K キャッシュ型（`f16`, `bf16`, `q8_0`, `q4_0`） | `f16` |
+| `--cache-type-v`, `-ctv <type>` | `llama.cpp` 物理 V キャッシュ型（`f16`, `bf16`, `q8_0`, `q4_0`） | `f16` |
+| `--flash-attn`, `-fa <mode>` | Flash Attention 設定（`auto`, `on`, `off`） | `auto` |
+| `--kv-budget-mib <MiB>` | 指定 KV VRAM 予算（MiB）と K/V 型から物理ウィンドウ $W$ を自動算出 | — |
+| `--direct-first` | `--kv-budget-mib` 内で直読みリング容量を最大化し弾性スロット借用を有効化 | 無効 |
+| `--no-elastic-direct` | Zone 0/1 未使用スロットの Zone 2 弾性直読み借用を無効化 | 無効（借用有効） |
+| `--no-kv-snapshot` | セッション終了時のゼロ再計算 Direct-KV スナップショット保存・復元を無効化 | 無効（自動保存有効） |
 | `--head-dim <N>` | ヘッド次元数の手動上書き | 自動検出 |
 | `--rope-freq-base <F>` | RoPE base ($\theta$) の上書き | モデル設定 |
 | `--rope-freq-scale <F>` | RoPE 周波数スケールの上書き | モデル設定 |
+| `--rope-scaling <mode>` | RoPE スケーリング方式（`unspecified`, `none`, `linear`, `yarn`） | `unspecified` |
+| `--yarn-factor <F>` | YaRN 文脈拡張倍率（指定時は `freq_scale = 1 / F` を自動同期） | モデル設定 |
+| `--yarn-orig-ctx <N>` | YaRN 事前学習時の元コンテキスト長 | モデル設定 |
+| `--yarn-ext-factor <F>` | YaRN 外挿ミックス係数 | モデル設定 |
+| `--yarn-attn-factor <F>` | YaRN Attention スケーリング係数 | モデル設定 |
+| `--yarn-beta-fast <F>` | YaRN 高周波境界 `beta_fast` | `32.0` |
+| `--yarn-beta-slow <F>` | YaRN 低周波境界 `beta_slow` | `1.0` |
 | `--allow-yarn-redecode-fallback` | 非単位シフト倍率モデルで Zone 2 再デコード方式を許可 | 無効 |
 | `--ngl <N>` | GPU オフロード層数 | `99` |
 | `--temp <F>` | サンプリング温度（0 以下で Greedy） | `0.0` |
@@ -108,6 +132,9 @@ cmake --build build_llama --config Release -j
 
 # 4 軸・6 ベースライン SOTA 比較スイート & KVDiagnosis 分類器の実行
 ./target/release/mugen bench --suite sota --tokens 262144 --json
+
+# v0.3 直読み拡張スイート（弾性直読み・524k 遅延初期化・1 GiB KV 量子化窓・合体 SSD I/O）の実行
+./target/release/mugen bench --suite direct --tokens 262144 --json
 ```
 
 ## 5. C++17 からの利用 (`include/mugen_llamacpp.hpp`)
@@ -131,6 +158,14 @@ cb.kv_seq_rm = [&](int32_t seq, int32_t p0, int32_t p1) {
 cb.kv_seq_add = [&](int32_t seq, int32_t p0, int32_t p1, int32_t delta) {
     llama_memory_seq_add(llama_get_memory(ctx), seq, p0, p1, delta);
 };
+cb.kv_seq_save_file = [&](int32_t seq, const char* filepath) {
+    return llama_state_seq_save_file(ctx, filepath, seq, nullptr, 0) > 0;
+};
+cb.kv_seq_load_file = [&](int32_t seq, const char* filepath) {
+    llama_token dummy = 0;
+    size_t n_tok_out = 0;
+    return llama_state_seq_load_file(ctx, filepath, seq, &dummy, 1, &n_tok_out) > 0;
+};
 
 uint8_t weights_hash[16] = {0};
 auto ctrl = mugen::llamacpp::MugenLlamaController::open_session(
@@ -147,7 +182,8 @@ ctrl.prepare_turn_and_decode_prompt(prompt_tokens, prompt_piece_lens, prompt_utf
 // 生成ループ: 1 トークンずつ通知（<think> 区間ではヒステリシス付きで Zone 1 を動的更新）
 auto step = ctrl.step_generated_token(sampled_token, piece_utf8);
 
-// セッションテレメトリ JSON の取得
+// セッション終了時のゼロ再計算 Direct-KV スナップショット保存とテレメトリ JSON 取得
+ctrl.save_direct_kv_snapshot_if_supported();
 std::string telemetry_json = ctrl.telemetry().to_json();
 ```
 

@@ -82,3 +82,35 @@ assert int(think_by_pol["mugen_think_hysteresis"]["post_think_flips"]) == 0, "F-
 assert bool(think_by_pol["mugen_think_hysteresis"]["mid_think_discovery_recalled"]), "F-W34 mid-think discovery lost"
 print(f"F-W39 SOTA regression gate ok: slots={mugen['peak_vram_slots']}/{window}, axis1={mugen['axis1_multi_turn_recall']:.4f}, axis2_16x={mugen['axis2_16x_compression_recall']:.4f}")
 PY
+
+DIRECT_JSON_OUT="${TMP_ADAPTER_DIR}/direct_gate_64k.json"
+"${TARGET_DIR}/release/mugen" bench --suite direct --tokens 65536 --json > "${DIRECT_JSON_OUT}"
+
+python3 - "${DIRECT_JSON_OUT}" << 'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    d = json.load(fh)
+
+assert d["suite"] == "direct", "F-D24 suite tag mismatch"
+el = d["elastic_direct"]
+assert int(el["elastic_evictions_within_window"]) == 0, "F-D01/F-D24 elastic evictions inside W must be 0"
+assert int(el["elastic_direct_tokens_no_evict"]) > int(el["fixed_direct_tokens_no_evict"]), "F-D01 elastic window not expanded"
+assert int(el["peak_vram_slots"]) <= int(d["window"]), "F-D24 slot bound exceeded"
+
+lz = d["lazy_524k"]
+assert int(lz["lazy_rope_table_bytes"]) == 0, "F-D08 upfront 524k RoPE bytes must be 0"
+assert int(lz["startup_524k_us"]) < 25000, "F-D08 524k lazy startup exceeded 25ms"
+
+kvq = d["kv_quant_1gib_window"]
+assert int(kvq["q4_0_slots"]) > 3 * int(kvq["fp16_slots"]), "F-D15 Q4_0 window expansion < 3x"
+
+cio = d["coalesced_ssd_io"]
+assert int(cio["coalesced_spans_issued"]) == 1, "F-D21/F-D24 contiguous pages must coalesce into 1 span"
+assert float(cio["speedup"]) > 1.5, "F-D23/F-D25 coalesced I/O speedup regression"
+print(
+    f"F-D24/F-D25 Direct-Read gate ok: zero_evict_window={el['elastic_direct_tokens_no_evict']}/{d['window']}, "
+    f"524k_startup={lz['startup_524k_us']}us, q4_1gib_slots={kvq['q4_0_slots']}, coalesced_speedup={cio['speedup']:.2f}x"
+)
+PY
