@@ -20,7 +20,9 @@ use mugen_core::session::{
     assemble_valid_utf8_with_carry, encode_ring_tail_bytes, read_ring_tail_file,
     read_session_config_file, RestoredRingTail, RestoredSessionPage,
 };
-use mugen_core::storage::{PageBlockFile, TokenWal, TokenWalRecord, WAL_FILE_MAGIC};
+use mugen_core::storage::{
+    CoalescedReadStats, PageBlockFile, TokenWal, TokenWalRecord, WAL_FILE_MAGIC,
+};
 use mugen_core::tier_gc::WarmColdTierManager;
 use mugen_core::types::{LogicalPos, ModelGeometry, PageId, TierState, TokenId, DISK_PAGE_ALIGN};
 
@@ -29,6 +31,7 @@ use crate::os_lock::{LockAcquireError, OsFileLock};
 static FORK_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub type RingTailCheckpoint<'a> = (LogicalPos, &'a [u8], &'a [(TokenId, Vec<u8>)]);
+pub type CoalescedWarmPages = (Vec<(PageId, Box<[u8]>)>, CoalescedReadStats);
 
 /// Input descriptor for one evicted page inside an atomic ring-step eviction batch.
 pub struct EvictedPageInput<'a> {
@@ -1189,6 +1192,95 @@ impl DiskSessionStore {
             pages: outcomes,
             ring_tail_persisted,
         })
+    }
+
+    fn collect_warm_coalesced_requests(
+        &self,
+        page_ids: &[PageId],
+    ) -> Result<Vec<(u64, usize, u32)>> {
+        let mut reqs = Vec::with_capacity(page_ids.len());
+        for &pid in page_ids {
+            let Some(entry) = self.manifest.get(pid) else {
+                return Err(MugenError::PageNotFound(pid));
+            };
+            if entry.tier != TierState::WarmKv {
+                return Err(MugenError::CorruptRecord(format!(
+                    "page_id={pid} is in ColdTok tier, not WarmKv"
+                )));
+            }
+            if entry.kvpage_len as usize != self.quantized_page_bytes {
+                return Err(MugenError::CorruptRecord(format!(
+                    "page_id={pid} kvpage_len ({}) != expected ({})",
+                    entry.kvpage_len, self.quantized_page_bytes
+                )));
+            }
+            reqs.push((
+                entry.kvpage_offset,
+                entry.kvpage_len as usize,
+                entry.payload_crc32c,
+            ));
+        }
+        Ok(reqs)
+    }
+
+    /// Touches already-cached mounted WarmKv pages in the LRU tier manager without re-reading SSD.
+    pub fn touch_warm_pages(&mut self, page_ids: &[PageId], step_tick: u64) {
+        if let Some(ref mut mgr) = self.tier_mgr {
+            for &pid in page_ids {
+                let _ = mgr.touch(pid, step_tick, 0.25);
+            }
+        }
+    }
+
+    /// Batch-reads full quantized WarmKv pages via coalesced `.mgpage` spans without mutating
+    /// LRU tier state (`#111`, used for fast cold-restart `RunningKeyCenter` calibration).
+    pub fn peek_warm_pages_coalesced(&mut self, page_ids: &[PageId]) -> Result<CoalescedWarmPages> {
+        if page_ids.is_empty() {
+            return Ok((
+                Vec::new(),
+                CoalescedReadStats {
+                    requested_slots: 0,
+                    io_spans_issued: 0,
+                    bytes_read: 0,
+                },
+            ));
+        }
+        let reqs = self.collect_warm_coalesced_requests(page_ids)?;
+        let (payloads, stats) = self.page_file.read_slots_coalesced_with_stats(&reqs)?;
+        let out = page_ids
+            .iter()
+            .copied()
+            .zip(payloads.into_iter().map(Vec::into_boxed_slice))
+            .collect();
+        Ok((out, stats))
+    }
+
+    /// Batch-reads full quantized WarmKv pages for Zone 1 DMA mount in a single coalesced I/O pass,
+    /// verifying each page's CRC32C once instead of `n_layer` (`32x`) times (`#111`, `F-D23`).
+    pub fn read_warm_pages_coalesced(
+        &mut self,
+        page_ids: &[PageId],
+        step_tick: u64,
+    ) -> Result<CoalescedWarmPages> {
+        if page_ids.is_empty() {
+            return Ok((
+                Vec::new(),
+                CoalescedReadStats {
+                    requested_slots: 0,
+                    io_spans_issued: 0,
+                    bytes_read: 0,
+                },
+            ));
+        }
+        let reqs = self.collect_warm_coalesced_requests(page_ids)?;
+        let (payloads, stats) = self.page_file.read_slots_coalesced_with_stats(&reqs)?;
+        self.touch_warm_pages(page_ids, step_tick);
+        let out = page_ids
+            .iter()
+            .copied()
+            .zip(payloads.into_iter().map(Vec::into_boxed_slice))
+            .collect();
+        Ok((out, stats))
     }
 
     /// Reads quantized Pre-RoPE `K` bytes for `layer_idx` without mutating LRU tier state.

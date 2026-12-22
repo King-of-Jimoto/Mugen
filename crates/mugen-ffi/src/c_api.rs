@@ -230,6 +230,7 @@ pub struct MugenEngine {
     warm_kv_bytes: u64,
     page_tokens_store: HashMap<PageId, Box<[TokenId]>>,
     disk_session: Option<DiskSessionStore>,
+    preloaded_mounted_warm_pages: HashMap<PageId, Box<[u8]>>,
     ring_tail_dirty: bool,
     last_ring_actions: Vec<MugenRingActionC>,
     last_turn_mounts: Vec<MugenPageMountC>,
@@ -252,6 +253,7 @@ impl MugenEngine {
                 break;
             };
             self.warm_page_set.remove(&old_pid);
+            self.preloaded_mounted_warm_pages.remove(&old_pid);
             let n_layer = self.config.geometry.n_layer;
             for l in 0..n_layer {
                 self.evicted_warm_kv.remove(&(old_pid, l));
@@ -474,6 +476,7 @@ pub unsafe extern "C" fn mugen_engine_create(
             warm_kv_bytes: 0,
             page_tokens_store: HashMap::new(),
             disk_session: None,
+            preloaded_mounted_warm_pages: HashMap::new(),
             ring_tail_dirty: false,
             last_ring_actions: Vec::new(),
             last_turn_mounts: Vec::new(),
@@ -634,20 +637,26 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             if !warm_sketch_pids.is_empty() && !band.is_empty() && page_elems > 0 {
                 let sample_n = warm_sketch_pids.len().min(16);
                 let stride = (warm_sketch_pids.len() / sample_n).max(1);
-                let mut dq_buf = vec![0.0_f32; page_elems];
-                for s_i in 0..sample_n {
-                    let pid = warm_sketch_pids[(s_i * stride).min(warm_sketch_pids.len() - 1)];
-                    let mut pooled = vec![0.0_f32; page_elems];
-                    let mut hit_layers = 0u32;
-                    for &sl in &band {
-                        if let Ok(k_q) = store.peek_warm_layer_k(pid, sl) {
-                            if dequantize_tensor(
-                                &k_q,
-                                page_elems,
-                                rust_cfg.geometry.quant_type,
-                                &mut dq_buf,
-                            )
-                            .is_ok()
+                let sampled_pids: Vec<PageId> = (0..sample_n)
+                    .map(|s_i| warm_sketch_pids[(s_i * stride).min(warm_sketch_pids.len() - 1)])
+                    .collect();
+                let lt_q_bytes = store.layer_tensor_q_bytes();
+                if let Ok((preloaded_samples, _)) = store.peek_warm_pages_coalesced(&sampled_pids) {
+                    let mut dq_buf = vec![0.0_f32; page_elems];
+                    for (_, full_page) in preloaded_samples {
+                        let mut pooled = vec![0.0_f32; page_elems];
+                        let mut hit_layers = 0u32;
+                        for &sl in &band {
+                            let k_start = usize::from(sl) * (lt_q_bytes * 2);
+                            let k_end = k_start + lt_q_bytes;
+                            if k_end <= full_page.len()
+                                && dequantize_tensor(
+                                    &full_page[k_start..k_end],
+                                    page_elems,
+                                    rust_cfg.geometry.quant_type,
+                                    &mut dq_buf,
+                                )
+                                .is_ok()
                             {
                                 for (dst, &src) in pooled.iter_mut().zip(dq_buf.iter()) {
                                     *dst += src;
@@ -655,14 +664,14 @@ pub unsafe extern "C" fn mugen_engine_open_session(
                                 hit_layers += 1;
                             }
                         }
-                    }
-                    if hit_layers > 0 {
-                        let inv = 1.0 / (hit_layers as f32);
-                        for x in &mut pooled {
-                            *x *= inv;
-                        }
-                        for tok_vec in pooled.chunks_exact(per_tok) {
-                            restored_key_center.observe(tok_vec);
+                        if hit_layers > 0 {
+                            let inv = 1.0 / (hit_layers as f32);
+                            for x in &mut pooled {
+                                *x *= inv;
+                            }
+                            for tok_vec in pooled.chunks_exact(per_tok) {
+                                restored_key_center.observe(tok_vec);
+                            }
                         }
                     }
                 }
@@ -693,6 +702,7 @@ pub unsafe extern "C" fn mugen_engine_open_session(
             warm_kv_bytes: 0,
             page_tokens_store,
             disk_session: Some(store),
+            preloaded_mounted_warm_pages: HashMap::new(),
             ring_tail_dirty: false,
             last_ring_actions: Vec::new(),
             last_turn_mounts: Vec::new(),
@@ -986,6 +996,7 @@ pub unsafe extern "C" fn mugen_engine_set_memory_limits(
             };
             for pid in demoted {
                 eng.warm_page_set.remove(&pid);
+                eng.preloaded_mounted_warm_pages.remove(&pid);
                 if let Some(toks) = eng.page_tokens_store.get(&pid) {
                     eng.builtin_selector.attach_cold_tokens(pid, toks.to_vec());
                 }
@@ -1823,6 +1834,7 @@ fn commit_ring_actions_transactional(
                 let outcome = &outs[idx];
                 for &old_pid in &outcome.demoted_warm_page_ids {
                     eng.warm_page_set.remove(&old_pid);
+                    eng.preloaded_mounted_warm_pages.remove(&old_pid);
                     if let Some(toks) = eng.page_tokens_store.get(&old_pid) {
                         eng.builtin_selector
                             .attach_cold_tokens(old_pid, toks.to_vec());
@@ -2405,6 +2417,41 @@ unsafe fn prepare_zone1(
             return MugenStatus::ErrCapacity;
         };
 
+        // Retain already-preloaded WarmKv pages that stay mounted across turns (avoiding SSD re-reads
+        // even if slot_start shifted and Re-RoPE is re-run) and batch-preload newly mounted WarmKv
+        // pages from SSD in a single coalesced I/O pass (#111, F-D23).
+        eng.preloaded_mounted_warm_pages.retain(|pid, _| {
+            eng.warm_page_set.contains(pid)
+                && mount_plan
+                    .mounted_pages
+                    .iter()
+                    .any(|&(mpid, _)| mpid == *pid)
+        });
+        if let Some(ref mut ds) = eng.disk_session {
+            let retained_pids: Vec<PageId> =
+                eng.preloaded_mounted_warm_pages.keys().copied().collect();
+            if !retained_pids.is_empty() {
+                ds.touch_warm_pages(&retained_pids, eng.step_tick);
+            }
+            let dma_warm_pids: Vec<PageId> = mount_plan
+                .mounted_pages
+                .iter()
+                .map(|&(pid, _)| pid)
+                .filter(|pid| {
+                    eng.warm_page_set.contains(pid)
+                        && !eng.preloaded_mounted_warm_pages.contains_key(pid)
+                })
+                .collect();
+            if !dma_warm_pids.is_empty() {
+                if let Ok((pages, _)) = ds.read_warm_pages_coalesced(&dma_warm_pids, eng.step_tick)
+                {
+                    for (pid, full_page) in pages {
+                        eng.preloaded_mounted_warm_pages.insert(pid, full_page);
+                    }
+                }
+            }
+        }
+
         let page_tokens_u32 = u32::from(eng.config.geometry.page_tokens);
         eng.last_turn_mounts = mount_plan
             .mounted_pages
@@ -2627,7 +2674,24 @@ pub unsafe extern "C" fn mugen_materialize_mounted_page_kv(
         let mut k_buf = vec![0.0_f32; n_floats];
         let mut v_buf = vec![0.0_f32; n_floats];
 
-        if let Some(ref mut ds) = eng.disk_session {
+        if let Some(full_page) = eng.preloaded_mounted_warm_pages.get(&page_id) {
+            let Some(ref ds) = eng.disk_session else {
+                return MugenStatus::ErrInternal;
+            };
+            let lt_bytes = ds.layer_tensor_q_bytes();
+            let k_start = usize::from(layer_idx) * (lt_bytes * 2);
+            let k_end = k_start + lt_bytes;
+            let v_end = k_end + lt_bytes;
+            if v_end > full_page.len() {
+                return MugenStatus::ErrCorrupt;
+            }
+            if dequantize_tensor(&full_page[k_start..k_end], n_floats, quant, &mut k_buf).is_err() {
+                return MugenStatus::ErrCorrupt;
+            }
+            if dequantize_tensor(&full_page[k_end..v_end], n_floats, quant, &mut v_buf).is_err() {
+                return MugenStatus::ErrCorrupt;
+            }
+        } else if let Some(ref mut ds) = eng.disk_session {
             let Ok((kq, vq)) = ds.read_warm_layer_kv(page_id, layer_idx, eng.step_tick) else {
                 return MugenStatus::ErrCorrupt;
             };
@@ -2814,6 +2878,138 @@ pub unsafe extern "C" fn mugen_engine_ring_used(
 mod tests {
     use super::*;
     use mugen_core::rope::RopeTable;
+
+    #[test]
+    fn f_d23_coalesced_warm_kv_batch_preload_matches_per_layer_reads_in_single_span() {
+        unsafe {
+            let mut cfg_uninit = std::mem::MaybeUninit::<MugenConfigC>::uninit();
+            assert_eq!(
+                mugen_default_config(cfg_uninit.as_mut_ptr()),
+                MugenStatus::Ok
+            );
+            let mut cfg = cfg_uninit.assume_init();
+            cfg.n_layer = 4;
+            cfg.n_head_kv = 2;
+            cfg.head_dim = 32;
+            cfg.page_tokens = 32;
+            cfg.w_pin = 32;
+            cfg.w_swap = 256; // 8 pages
+            cfg.w_ring = 32;
+            cfg.evict_batch_pages = 1;
+
+            let dir = std::env::temp_dir().join(format!("mugen_fd23_sess_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let c_dir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+            let weights = [0x77_u8; 16];
+
+            let mut eng: *mut MugenEngine = ptr::null_mut();
+            assert_eq!(
+                mugen_engine_open_session(&cfg, c_dir.as_ptr(), weights.as_ptr(), 1234, &mut eng),
+                MugenStatus::Ok
+            );
+
+            let per_tok = usize::from(cfg.n_head_kv) * usize::from(cfg.head_dim);
+            let page_floats = usize::from(cfg.page_tokens) * per_tok;
+            let needle_tok = 99123_u32;
+
+            // Stream 9 pages (288 tokens) with tapped Pre-RoPE KV -> evicts 8 contiguous WarmKv pages (0..8)
+            for p in 0..9u32 {
+                let mut toks = [10_000 + p * 100; 32];
+                toks[0] = needle_tok;
+                let logical_base = u64::from(p) * 32;
+                for l in 0..cfg.n_layer {
+                    let k_pre: Vec<f32> = (0..page_floats)
+                        .map(|i| ((p as usize * 13 + usize::from(l) * 7 + i) as f32 * 0.017).sin())
+                        .collect();
+                    let v_raw: Vec<f32> = (0..page_floats)
+                        .map(|i| ((p as usize * 19 + usize::from(l) * 5 + i) as f32 * 0.013).cos())
+                        .collect();
+                    assert_eq!(
+                        mugen_tap_pre_rope(
+                            eng,
+                            l,
+                            logical_base,
+                            k_pre.as_ptr(),
+                            v_raw.as_ptr(),
+                            page_floats,
+                        ),
+                        MugenStatus::Ok
+                    );
+                }
+                let mut ev = 0u32;
+                let mut sh = 0u32;
+                assert_eq!(
+                    mugen_step_ring(eng, toks.as_ptr(), 32, &mut ev, &mut sh),
+                    MugenStatus::Ok
+                );
+            }
+
+            // Verify DiskSessionStore::read_warm_pages_coalesced reads all 8 contiguous pages in 1 I/O span
+            let pids: Vec<PageId> = (0..8).collect();
+            let (_, stats) = (*eng)
+                .disk_session
+                .as_mut()
+                .unwrap()
+                .read_warm_pages_coalesced(&pids, 100)
+                .unwrap();
+            assert_eq!(stats.requested_slots, 8);
+            assert_eq!(
+                stats.io_spans_issued, 1,
+                "F-D23: 8 WarmKv pages coalesced into 1 SSD read"
+            );
+
+            // Mount into Zone 1 via mugen_prepare_zone1 -> populates preloaded_mounted_warm_pages
+            let q = [needle_tok];
+            let mut plan = MugenTurnPlanC::default();
+            let mut applied = 0u8;
+            assert_eq!(
+                mugen_prepare_zone1(eng, q.as_ptr(), 1, 0, &mut plan, &mut applied),
+                MugenStatus::Ok
+            );
+            assert_eq!(applied, 1);
+            assert_eq!(plan.n_dma_pages, 8);
+            assert_eq!((*eng).preloaded_mounted_warm_pages.len(), 8);
+
+            // Compare preloaded materialize against fallback non-preloaded materialize bit-for-bit
+            for pid in 0..8u64 {
+                for l in 0..cfg.n_layer {
+                    let mut k_fast = vec![0.0_f32; page_floats];
+                    let mut v_fast = vec![0.0_f32; page_floats];
+                    assert_eq!(
+                        mugen_materialize_mounted_page_kv(
+                            eng,
+                            pid,
+                            l,
+                            k_fast.as_mut_ptr(),
+                            v_fast.as_mut_ptr(),
+                            page_floats,
+                        ),
+                        MugenStatus::Ok
+                    );
+                    let saved = (*eng).preloaded_mounted_warm_pages.remove(&pid).unwrap();
+                    let mut k_slow = vec![0.0_f32; page_floats];
+                    let mut v_slow = vec![0.0_f32; page_floats];
+                    assert_eq!(
+                        mugen_materialize_mounted_page_kv(
+                            eng,
+                            pid,
+                            l,
+                            k_slow.as_mut_ptr(),
+                            v_slow.as_mut_ptr(),
+                            page_floats,
+                        ),
+                        MugenStatus::Ok
+                    );
+                    (*eng).preloaded_mounted_warm_pages.insert(pid, saved);
+                    assert_eq!(k_fast, k_slow, "F-D23 K_rot bit-identical parity");
+                    assert_eq!(v_fast, v_slow, "F-D23 V bit-identical parity");
+                }
+            }
+
+            mugen_engine_destroy(eng);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn f_d06_to_f_d10_ffi_524k_lazy_session_roundtrip_and_tap_guard() {

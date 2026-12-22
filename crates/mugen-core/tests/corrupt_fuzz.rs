@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Phase 6-3: Deterministic Property-Based & Corruption Fuzzing Suite for Binary Parsers.
+//! Phase 6-3 & v0.3: Deterministic Property-Based & Corruption Fuzzing Suite for Binary Parsers.
 
 use mugen_core::config::MugenConfig;
 use mugen_core::manifest::{ManifestIndex, MugenModelSignature, PageEntry, SIGNATURE_LEN};
+use mugen_core::session::{
+    decode_direct_kv_meta_bytes, encode_direct_kv_meta_bytes, DirectKvSnapshotMeta,
+    DIRECT_KV_META_VERSION,
+};
 use mugen_core::storage::{PageBlockBuffer, TokenWal, TokenWalRecord};
 use mugen_core::types::TierState;
 
@@ -83,11 +87,46 @@ fn fuzz_5000_random_and_mutated_binary_inputs_zero_panics() {
         unix_ts: 1_700_000_000,
     }));
 
+    let valid_dkv_meta = DirectKvSnapshotMeta {
+        format_version: DIRECT_KV_META_VERSION,
+        model_weights_hash: [0xAA; 16],
+        vocab_hash: 0x1234_5678,
+        physical_window: 8192,
+        n_layer: 32,
+        n_head_kv: 8,
+        head_dim: 128,
+        page_tokens: 64,
+        cache_type_k: 2,
+        cache_type_v: 3,
+        rope_scaling_mode: 2,
+        reserved_flags: 0,
+        rope_freq_base: 500_000.0,
+        rope_freq_scale: 0.25,
+        yarn_ext_factor: 1.0,
+        yarn_attn_factor: 1.0,
+        yarn_beta_fast: 32.0,
+        yarn_beta_slow: 1.0,
+        yarn_orig_ctx: 32768,
+        evicted_pages: 3,
+        next_logical_pos: 204,
+        kv_blob_bytes: 65_536,
+        kv_blob_crc32c: 0x89AB_CDEF,
+        pinned_count: 4,
+        recalled_count: 0,
+        turn_count: 2,
+        ring_count: 6,
+        mirror_tokens: vec![1, 2, 3, 4, 10, 11, 20, 21, 22, 23, 24, 25],
+    };
+    let valid_dkv_bytes = encode_direct_kv_meta_bytes(&valid_dkv_meta).unwrap();
+
     for cut in 0..valid_manifest_bytes.len() {
         assert!(ManifestIndex::from_bytes(&valid_manifest_bytes[..cut]).is_err());
     }
     for cut in 0..valid_v2_manifest_bytes.len() {
         assert!(ManifestIndex::from_bytes(&valid_v2_manifest_bytes[..cut]).is_err());
+    }
+    for cut in 0..valid_dkv_bytes.len() {
+        assert!(decode_direct_kv_meta_bytes(&valid_dkv_bytes[..cut]).is_err());
     }
     for cut in 1..valid_wal.len() {
         if cut < 8 {
@@ -119,6 +158,7 @@ fn fuzz_5000_random_and_mutated_binary_inputs_zero_panics() {
         let _ = PageBlockBuffer::from_bytes(blob.clone(), 4096);
         let _ = TokenWal::decode_strict(&blob);
         let _ = TokenWal::recover_frames(&blob);
+        let _ = decode_direct_kv_meta_bytes(&blob);
 
         let mut m_mut = valid_manifest_bytes.clone();
         let bit_pos = (rng.next_u64() as usize) % (m_mut.len() * 8);
@@ -134,6 +174,14 @@ fn fuzz_5000_random_and_mutated_binary_inputs_zero_panics() {
         assert!(
             ManifestIndex::from_bytes(&v2_mut).is_err(),
             "iter {iter}: v2 bit flip at {v2_bit} must be caught by CRC/validation"
+        );
+
+        let mut dkv_mut = valid_dkv_bytes.clone();
+        let dkv_bit = (rng.next_u64() as usize) % (dkv_mut.len() * 8);
+        dkv_mut[dkv_bit / 8] ^= 1u8 << (dkv_bit % 8);
+        assert!(
+            decode_direct_kv_meta_bytes(&dkv_mut).is_err(),
+            "iter {iter}: direct_kv.mgkv.meta bit flip at {dkv_bit} must be caught by CRC/validation"
         );
 
         // Flip random bit across either the 4KiB .mgpage header or the slot payload
