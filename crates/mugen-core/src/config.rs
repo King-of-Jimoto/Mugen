@@ -101,6 +101,19 @@ impl MugenConfig {
         }
     }
 
+    /// Recommends a power-of-two `page_tokens` in `[64, 4096]` proportional to the physical
+    /// context window `total_window` (`#124`, `F-B01`, `F-B02`):
+    /// `clamp_pow2(floor(W / 2048), 64, 4096)` (e.g. `8k -> 64`, `256k -> 128`, `1M -> 512`, `2M+ -> 1024..4096`).
+    #[must_use]
+    pub fn recommend_page_tokens_for_window(total_window: u32) -> u16 {
+        let raw = total_window / 2048;
+        if raw <= 64 {
+            return 64;
+        }
+        let pow2 = 1u32 << (31 - raw.leading_zeros());
+        pow2.clamp(64, 4096) as u16
+    }
+
     #[must_use]
     pub fn total_window(&self) -> u32 {
         self.w_pin
@@ -448,5 +461,60 @@ mod tests {
         assert!(c_4g.validate().is_ok());
         assert!(c_4g.total_window() > c_1g.total_window() * 2);
         assert!(c_1g.w_pin >= 512);
+    }
+
+    #[test]
+    fn fb01_recommend_page_tokens_for_window_monotonic_pow2_and_divides_pow2_windows() {
+        let mut prev = 0u16;
+        let mut w = 512u32;
+        while w <= 8_388_608 {
+            let pt = MugenConfig::recommend_page_tokens_for_window(w);
+            assert!((64..=4096).contains(&pt), "out of bounds for W={w}: {pt}");
+            assert!(pt.is_power_of_two(), "not power of two for W={w}: {pt}");
+            assert!(pt >= prev, "non-monotonic at W={w}: {pt} < {prev}");
+            assert_eq!(w % u32::from(pt), 0, "W={w} not divisible by pt={pt}");
+            prev = pt;
+            w = w.saturating_mul(2);
+        }
+        // Dense monotonicity check across [512, 8_388_608]
+        let mut prev_dense = 0u16;
+        for step in (512u32..=8_388_608).step_by(4096) {
+            let pt = MugenConfig::recommend_page_tokens_for_window(step);
+            assert!((64..=4096).contains(&pt));
+            assert!(pt.is_power_of_two());
+            assert!(pt >= prev_dense);
+            prev_dense = pt;
+        }
+        assert_eq!(MugenConfig::recommend_page_tokens_for_window(8_192), 64);
+        assert_eq!(MugenConfig::recommend_page_tokens_for_window(131_072), 64);
+        assert_eq!(MugenConfig::recommend_page_tokens_for_window(262_144), 128);
+        assert_eq!(MugenConfig::recommend_page_tokens_for_window(524_288), 256);
+        assert_eq!(
+            MugenConfig::recommend_page_tokens_for_window(1_048_576),
+            512
+        );
+        assert_eq!(
+            MugenConfig::recommend_page_tokens_for_window(2_097_152),
+            1024
+        );
+        assert_eq!(
+            MugenConfig::recommend_page_tokens_for_window(4_194_304),
+            2048
+        );
+        assert_eq!(
+            MugenConfig::recommend_page_tokens_for_window(8_388_608),
+            4096
+        );
+    }
+
+    #[test]
+    fn fb02_default_8b_8k_and_explicit_page_tokens_non_regression() {
+        let cfg = MugenConfig::default_8b_8k();
+        assert_eq!(cfg.geometry.page_tokens, 64);
+        assert_eq!(cfg.w_pin, 1024);
+        assert_eq!(cfg.w_swap, 2048);
+        assert_eq!(cfg.w_ring, 5120);
+        assert_eq!(cfg.total_window(), 8192);
+        assert!(cfg.validate().is_ok());
     }
 }
