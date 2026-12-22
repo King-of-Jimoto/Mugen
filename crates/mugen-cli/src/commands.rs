@@ -14,7 +14,11 @@ use mugen_core::manifest::{
     crc32c, open_unique_sibling_temp_inheriting_perms, read_bounded_manifest_bytes,
     sync_parent_dir, CompatibilityVerdict, ManifestIndex,
 };
-use mugen_core::session::{read_ring_tail_file, read_session_config_file};
+use mugen_core::session::{
+    read_direct_kv_meta_file, read_ring_tail_file, read_session_config_file,
+    remove_direct_kv_snapshot, validate_direct_kv_blob_file, DIRECT_KV_BLOB_FILENAME,
+    DIRECT_KV_META_FILENAME,
+};
 use mugen_core::storage::{PageBlockFile, TokenWal, TokenWalRecord};
 use mugen_core::types::{QuantType, TierState};
 use mugen_ffi::os_lock::{LockAcquireError, OsFileLock};
@@ -606,6 +610,13 @@ fn verify_full_session_files(
         .map_err(|e| format!("corrupt ring_tail.mgring: {e}"))?
         .map_or(0, |t| t.entries.len());
 
+    if let Some(dkv_meta) = read_direct_kv_meta_file(&session_dir.join(DIRECT_KV_META_FILENAME))
+        .map_err(|e| format!("corrupt {DIRECT_KV_META_FILENAME}: {e}"))?
+    {
+        validate_direct_kv_blob_file(&session_dir.join(DIRECT_KV_BLOB_FILENAME), &dkv_meta)
+            .map_err(|e| format!("corrupt {DIRECT_KV_BLOB_FILENAME}: {e}"))?;
+    }
+
     Ok((idx, warm_verified, wal_records_count, ring_tail_tokens))
 }
 
@@ -1186,6 +1197,9 @@ fn run_gc(tail: &[String]) -> Result<String, String> {
     }
 
     recover_pending_gc_locked(&lock, &session_dir, &pages_path)?;
+    if demoted > 0 {
+        let _ = remove_direct_kv_snapshot(&session_dir);
+    }
 
     let reclaimed_bytes = if pages_path.exists() {
         let new_len = fs::metadata(&pages_path).map_err(|e| e.to_string())?.len();

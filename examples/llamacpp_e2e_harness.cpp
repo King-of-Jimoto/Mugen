@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -230,6 +231,80 @@ public:
                 return cells_.size() <= max_window_;
             };
         }
+
+        cb.save_sequence_kv_state = [this](
+                                        int32_t seq_id,
+                                        const std::string& filepath,
+                                        const uint32_t* tokens,
+                                        size_t n_tokens) -> bool {
+            if (seq_id != 0 || cells_.size() != n_tokens) {
+                return false;
+            }
+            flush_pending_rope_shifts();
+            std::ofstream ofs(filepath, std::ios::binary | std::ios::trunc);
+            if (!ofs) {
+                return false;
+            }
+            const uint32_t n32 = static_cast<uint32_t>(n_tokens);
+            const uint32_t d32 = static_cast<uint32_t>(per_tok_elems_);
+            ofs.write(reinterpret_cast<const char*>(&n32), sizeof(n32));
+            ofs.write(reinterpret_cast<const char*>(&d32), sizeof(d32));
+            for (size_t i = 0; i < n_tokens; ++i) {
+                const int32_t pos = static_cast<int32_t>(i);
+                auto it = cells_.find(pos);
+                if (it == cells_.end() || it->second.token_id != tokens[i]) {
+                    return false;
+                }
+                ofs.write(reinterpret_cast<const char*>(&tokens[i]), sizeof(uint32_t));
+                ofs.write(reinterpret_cast<const char*>(it->second.l0_k.data()), d32 * sizeof(float));
+                ofs.write(reinterpret_cast<const char*>(it->second.l0_v.data()), d32 * sizeof(float));
+                ofs.write(reinterpret_cast<const char*>(it->second.l1_k.data()), d32 * sizeof(float));
+                ofs.write(reinterpret_cast<const char*>(it->second.l1_v.data()), d32 * sizeof(float));
+            }
+            return ofs.good();
+        };
+
+        cb.load_sequence_kv_state = [this](
+                                        int32_t seq_id,
+                                        const std::string& filepath,
+                                        std::vector<uint32_t>& out_tokens) -> bool {
+            if (seq_id != 0) {
+                return false;
+            }
+            std::ifstream ifs(filepath, std::ios::binary);
+            if (!ifs) {
+                return false;
+            }
+            uint32_t n32 = 0;
+            uint32_t d32 = 0;
+            ifs.read(reinterpret_cast<char*>(&n32), sizeof(n32));
+            ifs.read(reinterpret_cast<char*>(&d32), sizeof(d32));
+            if (!ifs.good() || n32 > max_window_ || d32 != per_tok_elems_) {
+                return false;
+            }
+            cells_.clear();
+            out_tokens.resize(n32);
+            for (uint32_t i = 0; i < n32; ++i) {
+                SimulatedKvCell c{};
+                c.l0_k.resize(d32);
+                c.l0_v.resize(d32);
+                c.l1_k.resize(d32);
+                c.l1_v.resize(d32);
+                ifs.read(reinterpret_cast<char*>(&c.token_id), sizeof(uint32_t));
+                ifs.read(reinterpret_cast<char*>(c.l0_k.data()), d32 * sizeof(float));
+                ifs.read(reinterpret_cast<char*>(c.l0_v.data()), d32 * sizeof(float));
+                ifs.read(reinterpret_cast<char*>(c.l1_k.data()), d32 * sizeof(float));
+                ifs.read(reinterpret_cast<char*>(c.l1_v.data()), d32 * sizeof(float));
+                if (!ifs.good()) {
+                    cells_.clear();
+                    return false;
+                }
+                out_tokens[i] = c.token_id;
+                cells_[static_cast<int32_t>(i)] = std::move(c);
+            }
+            peak_live_cells_ = std::max(peak_live_cells_, cells_.size());
+            return true;
+        };
 
         return cb;
     }
@@ -1300,6 +1375,147 @@ int main() {
         require_true(mugen_engine_create(&c_q4, &test_eng) == MUGEN_OK && test_eng != nullptr,
                      "F-D15 recommended Q4 direct-first config creates live MugenEngine");
         mugen_engine_destroy(test_eng);
+    }
+
+    // =========================================================================
+    // Phase 9 (v0.3 Phase 16: Zero-Recompute SSD Direct-KV Snapshot — F-D16..F-D20):
+    // - F-D16/F-D17: Atomic direct_kv.mgkv + direct_kv.mgkv.meta publication & CRC32C validation.
+    // - F-D18: Cold reopen restores 12 Zone 0 + 136 Zone 2 = 148 KV cells with 0 Transformer
+    //   decode calls (`prefill_evaluated_tokens == 0`, `direct_kv_restored_tokens == 148`)!
+    // - F-D19: Next turn after snapshot restore produces bit-identical multi-layer KV tensors
+    //   (including causal context-dependent Layer 1 V!) to an uninterrupted live session!
+    // - F-D20: Corrupting direct_kv.mgkv or changing K/V cache type invalidates the snapshot
+    //   without touching engine cursor and falls back cleanly to ring_tail.mgring re-decode!
+    // =========================================================================
+    {
+        mugen_config_c_t snap_cfg = cfg;
+        snap_cfg.w_pin = 32;
+        snap_cfg.w_swap = 96;
+        snap_cfg.w_ring = 32; // W = 160
+        const uint32_t snap_window = snap_cfg.w_pin + snap_cfg.w_swap + snap_cfg.w_ring;
+        const fs::path snap_dir = base_tmp / "phase16_direct_kv_snapshot";
+
+        std::vector<uint32_t> doc136(136);
+        for (uint32_t i = 0; i < 136; ++i) {
+            doc136[i] = 88000u + i;
+        }
+        const std::vector<uint32_t> follow_q = {88100u, 88101u, 88102u, 88103u};
+        std::map<int32_t, SimulatedKvCell> uninterrupted_cells;
+
+        // 1. Live session: ingest 136 tokens (12 + 136 = 148 <= W=160), flush snapshot,
+        //    then run follow_q to capture uninterrupted reference multi-layer KV cells!
+        {
+            SimulatedLlamaKvBackend b_live(snap_window, snap_cfg.n_layer, per_tok_elems);
+            auto cb_live = b_live.make_callbacks(false);
+            cb_live.mode_b_layout = ModeBLayout::ContiguousShift;
+            cb_live.retain_turn_on_replay = true;
+            cb_live.elastic_direct_borrow = true;
+            cb_live.snapshot_cache_type_k = 2; // Q8_0
+            cb_live.snapshot_cache_type_v = 3; // Q4_0
+            cb_live.kv_seq_rm = [base_rm = cb_live.kv_seq_rm, snap_window](int32_t seq, int32_t lo, int32_t hi) {
+                return base_rm(seq, lo, hi == -1 ? static_cast<int32_t>(snap_window) : hi);
+            };
+            auto c_live = mugen::llamacpp::MugenLlamaController::open_session(
+                snap_cfg, snap_dir.string(), weights_hash, vocab_hash, std::move(cb_live));
+            c_live.initialize_zone0_prefix(sink_toks, sys_toks, false);
+            (void)c_live.ingest_streaming_tokens(doc136.data(), doc136.size(), "", false);
+            c_live.flush_session();
+
+            require_true(fs::exists(snap_dir / "direct_kv.mgkv") &&
+                         fs::exists(snap_dir / "direct_kv.mgkv.meta"),
+                         "F-D16 direct_kv.mgkv and direct_kv.mgkv.meta published atomically");
+
+            // Reference uninterrupted continuation in a separate volatile twin
+            SimulatedLlamaKvBackend b_ref(snap_window, snap_cfg.n_layer, per_tok_elems);
+            auto cb_ref = b_ref.make_callbacks(false);
+            cb_ref.mode_b_layout = ModeBLayout::ContiguousShift;
+            cb_ref.retain_turn_on_replay = true;
+            cb_ref.elastic_direct_borrow = true;
+            cb_ref.kv_seq_rm = [base_rm = cb_ref.kv_seq_rm, snap_window](int32_t seq, int32_t lo, int32_t hi) {
+                return base_rm(seq, lo, hi == -1 ? static_cast<int32_t>(snap_window) : hi);
+            };
+            auto c_ref = mugen::llamacpp::MugenLlamaController::create_volatile(snap_cfg, std::move(cb_ref));
+            c_ref.initialize_zone0_prefix(sink_toks, sys_toks, false);
+            (void)c_ref.ingest_streaming_tokens(doc136.data(), doc136.size(), "", false);
+            (void)c_ref.prepare_turn_and_decode_prompt(follow_q);
+            uninterrupted_cells = b_ref.cells();
+        }
+
+        // 2. Cold restart #1: restore directly from SSD Direct-KV snapshot with ZERO decode calls!
+        {
+            SimulatedLlamaKvBackend b_cold(snap_window, snap_cfg.n_layer, per_tok_elems);
+            auto cb_cold = b_cold.make_callbacks(false);
+            cb_cold.mode_b_layout = ModeBLayout::ContiguousShift;
+            cb_cold.retain_turn_on_replay = true;
+            cb_cold.elastic_direct_borrow = true;
+            cb_cold.snapshot_cache_type_k = 2;
+            cb_cold.snapshot_cache_type_v = 3;
+            cb_cold.kv_seq_rm = [base_rm = cb_cold.kv_seq_rm, snap_window](int32_t seq, int32_t lo, int32_t hi) {
+                return base_rm(seq, lo, hi == -1 ? static_cast<int32_t>(snap_window) : hi);
+            };
+            auto c_cold = mugen::llamacpp::MugenLlamaController::open_session(
+                snap_cfg, snap_dir.string(), weights_hash, vocab_hash, std::move(cb_cold));
+            const bool restored_ok = c_cold.try_restore_direct_kv_snapshot(sink_toks, sys_toks);
+            require_true(restored_ok, "F-D18 try_restore_direct_kv_snapshot succeeded");
+            require_true(c_cold.telemetry().prefill_evaluated_tokens == 0 &&
+                         c_cold.telemetry().direct_kv_restored_tokens == 148 &&
+                         c_cold.telemetry().to_json().find("\"direct_kv_restored_tokens\":148") != std::string::npos,
+                         "F-D18 148 tokens restored from SSD KV snapshot with 0 Transformer decode evaluations");
+
+            // F-D19: Run follow_q and verify ONLY 4 prompt tokens are decoded and ALL 152 KV cells
+            // match the uninterrupted reference bit-for-bit (including causal Layer 1 V!)
+            (void)c_cold.prepare_turn_and_decode_prompt(follow_q);
+            require_true(c_cold.telemetry().prefill_evaluated_tokens == 4,
+                         "F-D18/F-D19 follow-up turn evaluated strictly the 4 new prompt tokens");
+            require_true(b_cold.cells().size() == uninterrupted_cells.size(),
+                         "F-D19 restored KV cell count matches uninterrupted session");
+            for (const auto& kv_pair : uninterrupted_cells) {
+                const auto& got = b_cold.cells().at(kv_pair.first);
+                require_true(got.token_id == kv_pair.second.token_id &&
+                             got.l0_k == kv_pair.second.l0_k &&
+                             got.l0_v == kv_pair.second.l0_v &&
+                             got.l1_k == kv_pair.second.l1_k &&
+                             got.l1_v == kv_pair.second.l1_v,
+                             "F-D19 bit-identical multi-layer K/V parity after Direct-KV cold restart");
+            }
+            c_cold.flush_session();
+        }
+
+        // 3. F-D20: Corrupt 1 byte in direct_kv.mgkv -> snapshot rejected & invalidated,
+        //    automatic fallback to initialize_zone0_prefix + restore_session_ring_tail succeeds 100%!
+        {
+            const fs::path kv_blob_p = snap_dir / "direct_kv.mgkv";
+            {
+                std::fstream corrupt_fs(kv_blob_p, std::ios::in | std::ios::out | std::ios::binary);
+                char byte0 = 0;
+                corrupt_fs.read(&byte0, 1);
+                byte0 = static_cast<char>(byte0 ^ 0x55);
+                corrupt_fs.seekp(0);
+                corrupt_fs.write(&byte0, 1);
+            }
+
+            SimulatedLlamaKvBackend b_fb(snap_window, snap_cfg.n_layer, per_tok_elems);
+            auto cb_fb = b_fb.make_callbacks(false);
+            cb_fb.mode_b_layout = ModeBLayout::ContiguousShift;
+            cb_fb.retain_turn_on_replay = true;
+            cb_fb.elastic_direct_borrow = true;
+            cb_fb.snapshot_cache_type_k = 2;
+            cb_fb.snapshot_cache_type_v = 3;
+            cb_fb.kv_seq_rm = [base_rm = cb_fb.kv_seq_rm, snap_window](int32_t seq, int32_t lo, int32_t hi) {
+                return base_rm(seq, lo, hi == -1 ? static_cast<int32_t>(snap_window) : hi);
+            };
+            auto c_fb = mugen::llamacpp::MugenLlamaController::open_session(
+                snap_cfg, snap_dir.string(), weights_hash, vocab_hash, std::move(cb_fb));
+            require_true(!c_fb.try_restore_direct_kv_snapshot(sink_toks, sys_toks),
+                         "F-D20 corrupted direct_kv.mgkv detected by CRC32C and rejected");
+            require_true(!fs::exists(snap_dir / "direct_kv.mgkv.meta"),
+                         "F-D20 stale corrupted snapshot metadata cleaned up automatically");
+
+            c_fb.initialize_zone0_prefix(sink_toks, sys_toks, false);
+            const uint32_t fb_tail = c_fb.restore_session_ring_tail(false);
+            require_true(fb_tail == 140 && b_fb.cells().size() == 152,
+                         "F-D20 fallback to ring_tail.mgring re-decoded all 12 + 140 = 152 tokens cleanly");
+        }
     }
 
     std::error_code ec;

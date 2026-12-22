@@ -58,6 +58,7 @@ struct CliOptions {
     bool direct_first = false;
     bool allow_yarn_redecode_fallback = false;
     bool elastic_direct_borrow = true;
+    bool no_kv_snapshot = false;
     int32_t n_gpu_layers = 99;
     uint32_t n_batch = 512;
     uint32_t max_new_tokens = 256;
@@ -319,6 +320,8 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             opt.allow_yarn_redecode_fallback = true;
         } else if (a == "--no-elastic-direct") {
             opt.elastic_direct_borrow = false;
+        } else if (a == "--no-kv-snapshot") {
+            opt.no_kv_snapshot = true;
         } else if (a == "--ngl") {
             if (!parse_i32_checked("--ngl", need_val("--ngl"), opt.n_gpu_layers)) {
                 return false;
@@ -968,6 +971,47 @@ int main(int argc, char** argv) {
         cb.kv_seq_add = [ctx](int32_t seq_id, int32_t p0, int32_t p1, int32_t delta) {
             llama_kv_add_compat(ctx, seq_id, p0, p1, delta);
         };
+        cb.snapshot_cache_type_k = static_cast<uint8_t>(opt.cache_type_k);
+        cb.snapshot_cache_type_v = static_cast<uint8_t>(opt.cache_type_v);
+        cb.snapshot_rope_scaling_mode = static_cast<int8_t>(opt.rope_yarn.scaling_mode);
+        cb.snapshot_yarn_ext_factor = opt.rope_yarn.yarn_ext_factor;
+        cb.snapshot_yarn_attn_factor = opt.rope_yarn.yarn_attn_factor;
+        cb.snapshot_yarn_beta_fast = opt.rope_yarn.yarn_beta_fast;
+        cb.snapshot_yarn_beta_slow = opt.rope_yarn.yarn_beta_slow;
+        cb.snapshot_yarn_orig_ctx = opt.rope_yarn.yarn_orig_ctx;
+
+        if (!opt.no_kv_snapshot && !opt.session_dir.empty()) {
+            cb.save_sequence_kv_state = [ctx](
+                                            int32_t seq_id,
+                                            const std::string& filepath,
+                                            const uint32_t* toks,
+                                            size_t n_toks) -> bool {
+                std::vector<llama_token> ltoks(n_toks);
+                for (size_t i = 0; i < n_toks; ++i) {
+                    ltoks[i] = static_cast<llama_token>(toks[i]);
+                }
+                return llama_state_seq_save_file(
+                           ctx, filepath.c_str(), seq_id, ltoks.data(), ltoks.size()) > 0;
+            };
+            cb.load_sequence_kv_state = [ctx, physical_window](
+                                            int32_t seq_id,
+                                            const std::string& filepath,
+                                            std::vector<uint32_t>& out_toks) -> bool {
+                std::vector<llama_token> ltoks(physical_window);
+                size_t n_out = 0;
+                const size_t rd = llama_state_seq_load_file(
+                    ctx, filepath.c_str(), seq_id, ltoks.data(), ltoks.size(), &n_out);
+                if (rd == 0 || n_out > ltoks.size()) {
+                    return false;
+                }
+                out_toks.resize(n_out);
+                for (size_t i = 0; i < n_out; ++i) {
+                    out_toks[i] = static_cast<uint32_t>(ltoks[i]);
+                }
+                return true;
+            };
+        }
+
         cb.decode_tokens_at_positions = [ctx](
                                             const uint32_t* toks,
                                             const int32_t* positions,
@@ -1022,9 +1066,20 @@ int main(int argc, char** argv) {
         }
         std::vector<uint32_t> sink_slice(sys_all.begin(), sys_all.begin() + mcfg.sink_tokens);
         std::vector<uint32_t> extra_anchor(sys_all.begin() + mcfg.sink_tokens, sys_all.end());
-        controller.initialize_zone0_prefix(sink_slice, extra_anchor, false);
 
-        const uint32_t restored_tail = controller.restore_session_ring_tail(false);
+        uint32_t restored_tail = 0;
+        bool direct_kv_restored = false;
+        if (!opt.session_dir.empty() && !opt.no_kv_snapshot) {
+            direct_kv_restored = controller.try_restore_direct_kv_snapshot(sink_slice, extra_anchor);
+            if (direct_kv_restored) {
+                restored_tail = static_cast<uint32_t>(
+                    controller.telemetry().direct_kv_restored_tokens);
+            }
+        }
+        if (!direct_kv_restored) {
+            controller.initialize_zone0_prefix(sink_slice, extra_anchor, false);
+            restored_tail = controller.restore_session_ring_tail(false);
+        }
         const auto restored_info = controller.restored_session_info();
         if (!opt.session_dir.empty()) {
             std::fprintf(

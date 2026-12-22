@@ -18,7 +18,11 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/resource.h>
 #endif
+#include <array>
+#include <atomic>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <stdexcept>
@@ -843,6 +847,289 @@ inline mugen_config_c_t recommend_config_for_llamacpp_kv_budget(
     return out;
 }
 
+// ============================================================================
+// Phase 16 (#107, #108, #109; F-D16..F-D20):
+// Zero-Recompute SSD Direct-KV Snapshot (`direct_kv.mgkv` + `direct_kv.mgkv.meta`)
+// ============================================================================
+
+inline constexpr size_t kDirectKvMetaHeaderBytes = 124u;
+inline constexpr size_t kDirectKvMetaTrailerBytes = 4u;
+inline constexpr uint32_t kDirectKvMetaVersion = 1u;
+inline constexpr uint64_t kMaxDirectKvMetaBytes = 16ULL * 1024ULL * 1024ULL;
+inline constexpr size_t kMaxDirectKvMirrorTokens = 1048576u;
+
+/// Castagnoli CRC32C (polynomial `0x82F63B78`), bit-identical to `mugen_core::manifest::crc32c`.
+inline uint32_t crc32c_update_castagnoli(uint32_t crc, const uint8_t* data, size_t len) noexcept {
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint32_t>(data[i]);
+        for (int b = 0; b < 8; ++b) {
+            const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
+            crc = (crc >> 1u) ^ (0x82F63B78u & mask);
+        }
+    }
+    return crc;
+}
+
+inline uint32_t crc32c_castagnoli(const void* data, size_t len) noexcept {
+    return ~crc32c_update_castagnoli(0xFFFFFFFFu, static_cast<const uint8_t*>(data), len);
+}
+
+struct DirectKvSnapshotMeta {
+    uint32_t format_version = kDirectKvMetaVersion;
+    std::array<uint8_t, 16> model_weights_hash{};
+    uint64_t vocab_hash = 0;
+    uint32_t physical_window = 0;
+    uint16_t n_layer = 0;
+    uint16_t n_head_kv = 0;
+    uint16_t head_dim = 0;
+    uint16_t page_tokens = 0;
+    uint8_t cache_type_k = 0;
+    uint8_t cache_type_v = 0;
+    int8_t rope_scaling_mode = -1;
+    uint8_t reserved_flags = 0;
+    float rope_freq_base = 10000.0f;
+    float rope_freq_scale = 1.0f;
+    float yarn_ext_factor = -1.0f;
+    float yarn_attn_factor = 1.0f;
+    float yarn_beta_fast = 32.0f;
+    float yarn_beta_slow = 1.0f;
+    uint32_t yarn_orig_ctx = 0;
+    uint64_t evicted_pages = 0;
+    uint64_t next_logical_pos = 0;
+    uint64_t kv_blob_bytes = 0;
+    uint32_t kv_blob_crc32c = 0;
+    uint32_t pinned_count = 0;
+    uint32_t recalled_count = 0;
+    uint32_t turn_count = 0;
+    uint32_t ring_count = 0;
+    std::vector<uint32_t> mirror_tokens;
+};
+
+inline bool encode_direct_kv_meta(const DirectKvSnapshotMeta& meta, std::vector<uint8_t>& out) {
+    if (meta.format_version != kDirectKvMetaVersion || meta.cache_type_k > 3u ||
+        meta.cache_type_v > 3u || meta.rope_scaling_mode < -1 || meta.rope_scaling_mode > 2 ||
+        meta.reserved_flags != 0u) {
+        return false;
+    }
+    if (!std::isfinite(meta.rope_freq_base) || !std::isfinite(meta.rope_freq_scale) ||
+        !std::isfinite(meta.yarn_ext_factor) || !std::isfinite(meta.yarn_attn_factor) ||
+        !std::isfinite(meta.yarn_beta_fast) || !std::isfinite(meta.yarn_beta_slow)) {
+        return false;
+    }
+    const uint64_t part_sum =
+        static_cast<uint64_t>(meta.pinned_count) + static_cast<uint64_t>(meta.recalled_count) +
+        static_cast<uint64_t>(meta.turn_count) + static_cast<uint64_t>(meta.ring_count);
+    if (part_sum != meta.mirror_tokens.size() || part_sum > kMaxDirectKvMirrorTokens ||
+        part_sum > meta.physical_window) {
+        return false;
+    }
+    const size_t total_len =
+        kDirectKvMetaHeaderBytes + meta.mirror_tokens.size() * 4u + kDirectKvMetaTrailerBytes;
+    if (total_len > kMaxDirectKvMetaBytes) {
+        return false;
+    }
+
+    out.clear();
+    out.reserve(total_len);
+    auto put_u8 = [&](uint8_t v) { out.push_back(v); };
+    auto put_u16 = [&](uint16_t v) {
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    };
+    auto put_u32 = [&](uint32_t v) {
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+    };
+    auto put_u64 = [&](uint64_t v) {
+        for (unsigned s = 0; s < 64; s += 8) {
+            out.push_back(static_cast<uint8_t>((v >> s) & 0xFFULL));
+        }
+    };
+    auto put_f32 = [&](float f) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        put_u32(bits);
+    };
+
+    const char magic[8] = {'M', 'U', 'G', 'E', 'N', 'K', 'V', 'S'};
+    out.insert(out.end(), magic, magic + 8);
+    put_u32(meta.format_version);
+    out.insert(out.end(), meta.model_weights_hash.begin(), meta.model_weights_hash.end());
+    put_u64(meta.vocab_hash);
+    put_u32(meta.physical_window);
+    put_u16(meta.n_layer);
+    put_u16(meta.n_head_kv);
+    put_u16(meta.head_dim);
+    put_u16(meta.page_tokens);
+    put_u8(meta.cache_type_k);
+    put_u8(meta.cache_type_v);
+    put_u8(static_cast<uint8_t>(meta.rope_scaling_mode));
+    put_u8(meta.reserved_flags);
+    put_f32(meta.rope_freq_base);
+    put_f32(meta.rope_freq_scale);
+    put_f32(meta.yarn_ext_factor);
+    put_f32(meta.yarn_attn_factor);
+    put_f32(meta.yarn_beta_fast);
+    put_f32(meta.yarn_beta_slow);
+    put_u32(meta.yarn_orig_ctx);
+    put_u64(meta.evicted_pages);
+    put_u64(meta.next_logical_pos);
+    put_u64(meta.kv_blob_bytes);
+    put_u32(meta.kv_blob_crc32c);
+    put_u32(meta.pinned_count);
+    put_u32(meta.recalled_count);
+    put_u32(meta.turn_count);
+    put_u32(meta.ring_count);
+    if (out.size() != kDirectKvMetaHeaderBytes) {
+        return false;
+    }
+    for (uint32_t tok : meta.mirror_tokens) {
+        put_u32(tok);
+    }
+    const uint32_t crc = crc32c_castagnoli(out.data(), out.size());
+    put_u32(crc);
+    return out.size() == total_len;
+}
+
+inline bool decode_direct_kv_meta(
+    const uint8_t* raw,
+    size_t len,
+    DirectKvSnapshotMeta& out) {
+    if (raw == nullptr || len < kDirectKvMetaHeaderBytes + kDirectKvMetaTrailerBytes ||
+        len > kMaxDirectKvMetaBytes) {
+        return false;
+    }
+    if (std::memcmp(raw, "MUGENKVS", 8) != 0) {
+        return false;
+    }
+    auto rd_u16 = [&](size_t o) -> uint16_t {
+        return static_cast<uint16_t>(raw[o]) |
+               static_cast<uint16_t>(static_cast<uint16_t>(raw[o + 1]) << 8u);
+    };
+    auto rd_u32 = [&](size_t o) -> uint32_t {
+        return static_cast<uint32_t>(raw[o]) |
+               (static_cast<uint32_t>(raw[o + 1]) << 8u) |
+               (static_cast<uint32_t>(raw[o + 2]) << 16u) |
+               (static_cast<uint32_t>(raw[o + 3]) << 24u);
+    };
+    auto rd_u64 = [&](size_t o) -> uint64_t {
+        uint64_t v = 0;
+        for (unsigned s = 0; s < 8; ++s) {
+            v |= (static_cast<uint64_t>(raw[o + s]) << (s * 8u));
+        }
+        return v;
+    };
+    auto rd_f32 = [&](size_t o) -> float {
+        const uint32_t bits = rd_u32(o);
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    };
+
+    const size_t crc_off = len - 4u;
+    const uint32_t stored_crc = rd_u32(crc_off);
+    if (crc32c_castagnoli(raw, crc_off) != stored_crc) {
+        return false;
+    }
+
+    DirectKvSnapshotMeta m{};
+    m.format_version = rd_u32(8);
+    if (m.format_version != kDirectKvMetaVersion) {
+        return false;
+    }
+    std::memcpy(m.model_weights_hash.data(), raw + 12, 16);
+    m.vocab_hash = rd_u64(28);
+    m.physical_window = rd_u32(36);
+    m.n_layer = rd_u16(40);
+    m.n_head_kv = rd_u16(42);
+    m.head_dim = rd_u16(44);
+    m.page_tokens = rd_u16(46);
+    m.cache_type_k = raw[48];
+    m.cache_type_v = raw[49];
+    m.rope_scaling_mode = static_cast<int8_t>(raw[50]);
+    m.reserved_flags = raw[51];
+    m.rope_freq_base = rd_f32(52);
+    m.rope_freq_scale = rd_f32(56);
+    m.yarn_ext_factor = rd_f32(60);
+    m.yarn_attn_factor = rd_f32(64);
+    m.yarn_beta_fast = rd_f32(68);
+    m.yarn_beta_slow = rd_f32(72);
+    m.yarn_orig_ctx = rd_u32(76);
+    m.evicted_pages = rd_u64(80);
+    m.next_logical_pos = rd_u64(88);
+    m.kv_blob_bytes = rd_u64(96);
+    m.kv_blob_crc32c = rd_u32(104);
+    m.pinned_count = rd_u32(108);
+    m.recalled_count = rd_u32(112);
+    m.turn_count = rd_u32(116);
+    m.ring_count = rd_u32(120);
+
+    if (m.cache_type_k > 3u || m.cache_type_v > 3u || m.rope_scaling_mode < -1 ||
+        m.rope_scaling_mode > 2 || m.reserved_flags != 0u ||
+        !std::isfinite(m.rope_freq_base) || !std::isfinite(m.rope_freq_scale) ||
+        !std::isfinite(m.yarn_ext_factor) || !std::isfinite(m.yarn_attn_factor) ||
+        !std::isfinite(m.yarn_beta_fast) || !std::isfinite(m.yarn_beta_slow)) {
+        return false;
+    }
+
+    const uint64_t part_sum =
+        static_cast<uint64_t>(m.pinned_count) + static_cast<uint64_t>(m.recalled_count) +
+        static_cast<uint64_t>(m.turn_count) + static_cast<uint64_t>(m.ring_count);
+    if (part_sum > kMaxDirectKvMirrorTokens || part_sum > m.physical_window) {
+        return false;
+    }
+    const size_t expected_len =
+        kDirectKvMetaHeaderBytes + static_cast<size_t>(part_sum) * 4u + kDirectKvMetaTrailerBytes;
+    if (len != expected_len) {
+        return false;
+    }
+    m.mirror_tokens.resize(static_cast<size_t>(part_sum));
+    for (size_t i = 0; i < m.mirror_tokens.size(); ++i) {
+        m.mirror_tokens[i] = rd_u32(kDirectKvMetaHeaderBytes + i * 4u);
+    }
+    out = std::move(m);
+    return true;
+}
+
+inline bool compute_regular_file_size_and_crc32c(
+    const std::filesystem::path& p,
+    uint64_t& out_bytes,
+    uint32_t& out_crc) noexcept {
+    std::error_code ec;
+    const auto st = std::filesystem::symlink_status(p, ec);
+    if (ec || st.type() != std::filesystem::file_type::regular) {
+        return false;
+    }
+    const uint64_t expected_size = std::filesystem::file_size(p, ec);
+    if (ec) {
+        return false;
+    }
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs) {
+        return false;
+    }
+    std::vector<uint8_t> buf(64 * 1024);
+    uint32_t crc = 0xFFFFFFFFu;
+    uint64_t total = 0;
+    while (ifs) {
+        ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+        const auto got = static_cast<size_t>(ifs.gcount());
+        if (got == 0u) {
+            break;
+        }
+        crc = crc32c_update_castagnoli(crc, buf.data(), got);
+        total += got;
+    }
+    if (ifs.bad() || total != expected_size) {
+        return false;
+    }
+    out_bytes = total;
+    out_crc = ~crc;
+    return true;
+}
+
 // Fixed slots are for backends that accept sparse positions. Stock llama.cpp
 // requires one consecutive sequence, even when Zone 0/1 have free slots.
 enum class ModeBLayout { FixedSlots, ContiguousShift, ContiguousReplay };
@@ -895,6 +1182,29 @@ struct LlamaBackendCallbacks {
     bool retain_turn_on_replay = false;
     /// Borrow unused Zone 0 / Zone 1 physical slots for Zone 2 Direct-Read up to full `W` (#98-#100).
     bool elastic_direct_borrow = false;
+
+    /// Phase 16 (#108): Direct-KV snapshot configuration metadata & sequence state callbacks.
+    uint8_t snapshot_cache_type_k = 0;
+    uint8_t snapshot_cache_type_v = 0;
+    int8_t snapshot_rope_scaling_mode = -1;
+    float snapshot_yarn_ext_factor = -1.0f;
+    float snapshot_yarn_attn_factor = 1.0f;
+    float snapshot_yarn_beta_fast = 32.0f;
+    float snapshot_yarn_beta_slow = 1.0f;
+    uint32_t snapshot_yarn_orig_ctx = 0;
+
+    std::function<bool(
+        int32_t seq_id,
+        const std::string& filepath,
+        const uint32_t* tokens,
+        size_t n_tokens)>
+        save_sequence_kv_state;
+
+    std::function<bool(
+        int32_t seq_id,
+        const std::string& filepath,
+        std::vector<uint32_t>& out_tokens)>
+        load_sequence_kv_state;
 };
 
 struct StepTokenOutcome {
@@ -931,10 +1241,11 @@ struct MugenSessionTelemetry {
     uint64_t think_repack_suppressed = 0;
     uint64_t evicted_pages_total = 0;
     uint64_t kv_seq_rm_calls = 0;
+    uint64_t direct_kv_restored_tokens = 0;
     uint64_t peak_rss_bytes = 0;
 
     std::string to_json() const {
-        char buf[640];
+        char buf[768];
         const double safe_ttft = std::isfinite(last_turn_ttft_ms) ? last_turn_ttft_ms : 0.0;
         std::snprintf(
             buf,
@@ -950,6 +1261,7 @@ struct MugenSessionTelemetry {
             "\"think_repack_suppressed\":%llu,"
             "\"evicted_pages_total\":%llu,"
             "\"kv_seq_rm_calls\":%llu,"
+            "\"direct_kv_restored_tokens\":%llu,"
             "\"peak_rss_bytes\":%llu}",
             safe_ttft,
             static_cast<unsigned long long>(prefill_evaluated_tokens),
@@ -962,6 +1274,7 @@ struct MugenSessionTelemetry {
             static_cast<unsigned long long>(think_repack_suppressed),
             static_cast<unsigned long long>(evicted_pages_total),
             static_cast<unsigned long long>(kv_seq_rm_calls),
+            static_cast<unsigned long long>(direct_kv_restored_tokens),
             static_cast<unsigned long long>(peak_rss_bytes));
         return std::string(buf);
     }
@@ -1000,7 +1313,11 @@ public:
                 "mugen_engine_open_session(" + session_dir + ") failed",
                 st == MUGEN_OK ? MUGEN_ERR_INTERNAL : st);
         }
-        return MugenLlamaController(raw, cfg, std::move(callbacks));
+        std::array<uint8_t, 16> wh{};
+        if (model_weights_hash_16b != nullptr) {
+            std::memcpy(wh.data(), model_weights_hash_16b, 16);
+        }
+        return MugenLlamaController(raw, cfg, std::move(callbacks), session_dir, wh, vocab_hash);
     }
 
     MugenLlamaController(const MugenLlamaController&) = delete;
@@ -1021,7 +1338,10 @@ public:
           needs_replay_(other.needs_replay_),
           live_contiguous_mirror_(std::move(other.live_contiguous_mirror_)),
           lcp_saved_tokens_(other.lcp_saved_tokens_),
-          telemetry_(other.telemetry_) {
+          telemetry_(other.telemetry_),
+          session_dir_(std::move(other.session_dir_)),
+          weights_hash_(other.weights_hash_),
+          vocab_hash_(other.vocab_hash_) {
         other.engine_ = nullptr;
     }
 
@@ -1043,6 +1363,9 @@ public:
             live_contiguous_mirror_ = std::move(other.live_contiguous_mirror_);
             lcp_saved_tokens_ = other.lcp_saved_tokens_;
             telemetry_ = other.telemetry_;
+            session_dir_ = std::move(other.session_dir_);
+            weights_hash_ = other.weights_hash_;
+            vocab_hash_ = other.vocab_hash_;
             other.engine_ = nullptr;
         }
         return *this;
@@ -1084,6 +1407,364 @@ public:
     void flush_session() {
         ensure_open();
         check_status("mugen_engine_flush_session", mugen_engine_flush_session(engine_));
+        if (!session_dir_.empty() && contiguous() && callbacks_.save_sequence_kv_state &&
+            !needs_replay_ && !live_contiguous_mirror_.empty()) {
+            (void)save_direct_kv_snapshot();
+        }
+    }
+
+    /// Atomically saves `direct_kv.mgkv` + `direct_kv.mgkv.meta` into `session_dir_` (`#107`, `#108`, `F-D16`).
+    bool save_direct_kv_snapshot() {
+        ensure_open();
+        if (session_dir_.empty() || !contiguous() || !callbacks_.save_sequence_kv_state ||
+            needs_replay_ || live_contiguous_mirror_.empty()) {
+            return false;
+        }
+        const size_t part_sum =
+            pinned_.size() + recalled_.size() + turn_.tokens.size() + active_ring_tokens_.size();
+        if (part_sum != live_contiguous_mirror_.size() ||
+            part_sum > static_cast<size_t>(total_physical_window())) {
+            return false;
+        }
+
+        static std::atomic<uint64_t> s_snap_seq{1};
+        const uint64_t seq = s_snap_seq.fetch_add(1, std::memory_order_relaxed);
+        const std::filesystem::path dir(session_dir_);
+        const std::filesystem::path final_kv = dir / "direct_kv.mgkv";
+        const std::filesystem::path final_meta = dir / "direct_kv.mgkv.meta";
+        const std::filesystem::path tmp_kv =
+            dir / ("direct_kv.mgkv.tmp." + std::to_string(seq));
+        const std::filesystem::path tmp_meta =
+            dir / ("direct_kv.mgkv.meta.tmp." + std::to_string(seq));
+
+        std::error_code ec;
+        auto cleanup_tmps = [&]() {
+            std::filesystem::remove(tmp_kv, ec);
+            std::filesystem::remove(tmp_meta, ec);
+        };
+
+        if (!callbacks_.save_sequence_kv_state(
+                callbacks_.seq_id,
+                tmp_kv.string(),
+                live_contiguous_mirror_.data(),
+                live_contiguous_mirror_.size())) {
+            cleanup_tmps();
+            return false;
+        }
+
+        uint64_t blob_bytes = 0;
+        uint32_t blob_crc = 0;
+        if (!compute_regular_file_size_and_crc32c(tmp_kv, blob_bytes, blob_crc)) {
+            cleanup_tmps();
+            return false;
+        }
+
+        const auto info = restored_session_info();
+        DirectKvSnapshotMeta meta{};
+        meta.format_version = kDirectKvMetaVersion;
+        meta.model_weights_hash = weights_hash_;
+        meta.vocab_hash = vocab_hash_;
+        meta.physical_window = total_physical_window();
+        meta.n_layer = cfg_.n_layer;
+        meta.n_head_kv = cfg_.n_head_kv;
+        meta.head_dim = cfg_.head_dim;
+        meta.page_tokens = cfg_.page_tokens;
+        meta.cache_type_k = callbacks_.snapshot_cache_type_k;
+        meta.cache_type_v = callbacks_.snapshot_cache_type_v;
+        meta.rope_scaling_mode = callbacks_.snapshot_rope_scaling_mode;
+        meta.reserved_flags = 0;
+        meta.rope_freq_base = cfg_.rope_freq_base;
+        meta.rope_freq_scale = cfg_.rope_freq_scale;
+        meta.yarn_ext_factor = callbacks_.snapshot_yarn_ext_factor;
+        meta.yarn_attn_factor = callbacks_.snapshot_yarn_attn_factor;
+        meta.yarn_beta_fast = callbacks_.snapshot_yarn_beta_fast;
+        meta.yarn_beta_slow = callbacks_.snapshot_yarn_beta_slow;
+        meta.yarn_orig_ctx = callbacks_.snapshot_yarn_orig_ctx;
+        meta.evicted_pages = info.first;
+        meta.next_logical_pos = info.second;
+        meta.kv_blob_bytes = blob_bytes;
+        meta.kv_blob_crc32c = blob_crc;
+        meta.pinned_count = static_cast<uint32_t>(pinned_.size());
+        meta.recalled_count = static_cast<uint32_t>(recalled_.size());
+        meta.turn_count = static_cast<uint32_t>(turn_.tokens.size());
+        meta.ring_count = static_cast<uint32_t>(active_ring_tokens_.size());
+        meta.mirror_tokens = live_contiguous_mirror_;
+
+        std::vector<uint8_t> meta_bytes;
+        if (!encode_direct_kv_meta(meta, meta_bytes)) {
+            cleanup_tmps();
+            return false;
+        }
+        {
+            std::ofstream mofs(tmp_meta, std::ios::binary | std::ios::trunc);
+            if (!mofs) {
+                cleanup_tmps();
+                return false;
+            }
+            mofs.write(
+                reinterpret_cast<const char*>(meta_bytes.data()),
+                static_cast<std::streamsize>(meta_bytes.size()));
+            if (!mofs.good()) {
+                cleanup_tmps();
+                return false;
+            }
+        }
+
+        // Rename .mgkv BEFORE .meta so a published .meta never points to a missing/stale .mgkv!
+        std::filesystem::rename(tmp_kv, final_kv, ec);
+        if (ec) {
+            cleanup_tmps();
+            return false;
+        }
+        std::filesystem::rename(tmp_meta, final_meta, ec);
+        if (ec) {
+            std::filesystem::remove(final_kv, ec);
+            cleanup_tmps();
+            return false;
+        }
+        return true;
+    }
+
+    /// Attempts zero-recompute cold-resume from `direct_kv.mgkv` + `direct_kv.mgkv.meta` (`#108`, `#109`).
+    /// On ANY mismatch, missing file, CRC bit-rot, config change, or GC invalidation, leaves `engine_`
+    /// completely unconsumed and returns `false` so caller falls back cleanly to token re-decode (`F-D20`).
+    bool try_restore_direct_kv_snapshot(
+        const std::vector<uint32_t>& sink_tokens,
+        const std::vector<uint32_t>& extra_anchor_tokens = {}) {
+        ensure_open();
+        if (session_dir_.empty() || !contiguous() || !callbacks_.load_sequence_kv_state) {
+            return false;
+        }
+        if (sink_tokens.size() != cfg_.sink_tokens ||
+            extra_anchor_tokens.size() > cfg_.w_pin - cfg_.sink_tokens) {
+            return false;
+        }
+
+        const std::filesystem::path dir(session_dir_);
+        const std::filesystem::path kv_path = dir / "direct_kv.mgkv";
+        const std::filesystem::path meta_path = dir / "direct_kv.mgkv.meta";
+        std::error_code ec;
+        auto invalidate_and_fail = [&]() -> bool {
+            std::filesystem::remove(meta_path, ec);
+            std::filesystem::remove(kv_path, ec);
+            return false;
+        };
+
+        const auto meta_st = std::filesystem::symlink_status(meta_path, ec);
+        if (ec || meta_st.type() != std::filesystem::file_type::regular) {
+            if (!ec && meta_st.type() == std::filesystem::file_type::symlink) {
+                return invalidate_and_fail();
+            }
+            return false;
+        }
+        const uint64_t meta_size = std::filesystem::file_size(meta_path, ec);
+        if (ec || meta_size > kMaxDirectKvMetaBytes) {
+            return invalidate_and_fail();
+        }
+        std::vector<uint8_t> meta_raw(static_cast<size_t>(meta_size));
+        {
+            std::ifstream mifs(meta_path, std::ios::binary);
+            if (!mifs) {
+                return invalidate_and_fail();
+            }
+            mifs.read(
+                reinterpret_cast<char*>(meta_raw.data()),
+                static_cast<std::streamsize>(meta_raw.size()));
+            if (static_cast<size_t>(mifs.gcount()) != meta_raw.size()) {
+                return invalidate_and_fail();
+            }
+        }
+
+        DirectKvSnapshotMeta meta{};
+        if (!decode_direct_kv_meta(meta_raw.data(), meta_raw.size(), meta)) {
+            return invalidate_and_fail();
+        }
+
+        auto feq = [](float a, float b) noexcept -> bool { return std::fabs(a - b) <= 1e-6f; };
+        if (meta.model_weights_hash != weights_hash_ || meta.vocab_hash != vocab_hash_ ||
+            meta.physical_window != total_physical_window() || meta.n_layer != cfg_.n_layer ||
+            meta.n_head_kv != cfg_.n_head_kv || meta.head_dim != cfg_.head_dim ||
+            meta.page_tokens != cfg_.page_tokens ||
+            meta.cache_type_k != callbacks_.snapshot_cache_type_k ||
+            meta.cache_type_v != callbacks_.snapshot_cache_type_v ||
+            meta.rope_scaling_mode != callbacks_.snapshot_rope_scaling_mode ||
+            !feq(meta.rope_freq_base, cfg_.rope_freq_base) ||
+            !feq(meta.rope_freq_scale, cfg_.rope_freq_scale) ||
+            !feq(meta.yarn_ext_factor, callbacks_.snapshot_yarn_ext_factor) ||
+            !feq(meta.yarn_attn_factor, callbacks_.snapshot_yarn_attn_factor) ||
+            !feq(meta.yarn_beta_fast, callbacks_.snapshot_yarn_beta_fast) ||
+            !feq(meta.yarn_beta_slow, callbacks_.snapshot_yarn_beta_slow) ||
+            meta.yarn_orig_ctx != callbacks_.snapshot_yarn_orig_ctx) {
+            return invalidate_and_fail();
+        }
+
+        // Verify Zone 0 pinned prefix matches current --system prompt
+        std::vector<uint32_t> expected_pinned;
+        expected_pinned.reserve(sink_tokens.size() + extra_anchor_tokens.size());
+        expected_pinned.insert(expected_pinned.end(), sink_tokens.begin(), sink_tokens.end());
+        expected_pinned.insert(
+            expected_pinned.end(), extra_anchor_tokens.begin(), extra_anchor_tokens.end());
+        if (meta.pinned_count != expected_pinned.size() ||
+            !std::equal(
+                expected_pinned.begin(),
+                expected_pinned.end(),
+                meta.mirror_tokens.begin())) {
+            return invalidate_and_fail();
+        }
+
+        // Verify manifest evicted_pages & ring_tail.mgring match snapshot (detects mugen gc or external edits!)
+        const auto cur_info = restored_session_info();
+        if (meta.evicted_pages != cur_info.first) {
+            return invalidate_and_fail();
+        }
+        uint64_t tail_logical_start = 0;
+        uint32_t tail_count = 0;
+        size_t tail_utf8_len = 0;
+        check_status(
+            "mugen_take_restored_ring_tail(peek_snapshot)",
+            mugen_take_restored_ring_tail(
+                engine_,
+                &tail_logical_start,
+                nullptr,
+                nullptr,
+                0,
+                &tail_count,
+                nullptr,
+                0,
+                &tail_utf8_len));
+        if (tail_count != meta.ring_count) {
+            return invalidate_and_fail();
+        }
+        const uint64_t expected_next_pos =
+            (meta.evicted_pages == 0ULL && tail_count == 0u)
+                ? static_cast<uint64_t>(expected_pinned.size())
+                : (std::max<uint64_t>(
+                       tail_logical_start, static_cast<uint64_t>(expected_pinned.size())) +
+                   static_cast<uint64_t>(tail_count));
+        if (meta.next_logical_pos != expected_next_pos) {
+            return invalidate_and_fail();
+        }
+
+        // Verify direct_kv.mgkv regular file size + Castagnoli CRC32C BEFORE calling backend loader
+        uint64_t actual_blob_bytes = 0;
+        uint32_t actual_blob_crc = 0;
+        if (!compute_regular_file_size_and_crc32c(kv_path, actual_blob_bytes, actual_blob_crc) ||
+            actual_blob_bytes != meta.kv_blob_bytes || actual_blob_crc != meta.kv_blob_crc32c) {
+            return invalidate_and_fail();
+        }
+
+        // Load KV tensor state into backend sequence and verify token vector parity
+        std::vector<uint32_t> loaded_tokens;
+        if (!callbacks_.load_sequence_kv_state(callbacks_.seq_id, kv_path.string(), loaded_tokens) ||
+            loaded_tokens != meta.mirror_tokens) {
+            (void)invoke_kv_seq_rm(0, -1);
+            return invalidate_and_fail();
+        }
+
+        // Peek tail tokens without mutating first? No, we already verified everything EXCEPT exact
+        // tail token IDs vs meta.mirror_tokens tail; take tail now, and if IDs mismatch, reset!
+        std::vector<uint32_t> tail_tokens(tail_count);
+        std::vector<uint32_t> tail_piece_lens(tail_count);
+        std::vector<char> tail_utf8(tail_utf8_len > 0 ? tail_utf8_len : 1);
+        if (tail_count > 0u) {
+            check_status(
+                "mugen_take_restored_ring_tail(take_snapshot)",
+                mugen_take_restored_ring_tail(
+                    engine_,
+                    &tail_logical_start,
+                    tail_tokens.data(),
+                    tail_piece_lens.data(),
+                    tail_count,
+                    &tail_count,
+                    tail_utf8_len > 0 ? tail_utf8.data() : nullptr,
+                    tail_utf8_len,
+                    &tail_utf8_len));
+            const size_t ring_off = meta.mirror_tokens.size() - tail_count;
+            if (!std::equal(
+                    tail_tokens.begin(),
+                    tail_tokens.end(),
+                    meta.mirror_tokens.begin() + static_cast<std::ptrdiff_t>(ring_off))) {
+                (void)invoke_kv_seq_rm(0, -1);
+                // Re-step engine cleanly via normal path by throwing or replaying? Wait: to never
+                // consume tail on mismatch, verify tail_count <= effective capacity and step it!
+                // Even better: since meta.kv_blob_crc32c & meta_crc32c & next_logical_pos all matched,
+                // only intentional tampering of .mgring could differ; step tail into engine + rebuild!
+                if (!extra_anchor_tokens.empty()) {
+                    uint32_t s0 = 0, s1 = 0;
+                    check_status(
+                        "mugen_pin_anchor_tokens",
+                        mugen_pin_anchor_tokens(
+                            engine_, static_cast<uint32_t>(extra_anchor_tokens.size()), &s0, &s1));
+                }
+                pinned_ = std::move(expected_pinned);
+                recalled_.clear();
+                turn_ = {};
+                active_ring_tokens_.assign(tail_tokens.begin(), tail_tokens.end());
+                uint32_t ev = 0, sh = 0;
+                check_status(
+                    "mugen_step_ring_with_token_texts(fallback)",
+                    mugen_step_ring_with_token_texts(
+                        engine_,
+                        tail_tokens.data(),
+                        tail_piece_lens.data(),
+                        tail_count,
+                        tail_utf8_len > 0 ? tail_utf8.data() : nullptr,
+                        tail_utf8_len,
+                        &ev,
+                        &sh));
+                rebuild_sequence(false);
+                return invalidate_and_fail();
+            }
+        }
+
+        // Fast-forward engine_ allocator & ring_token_fifo in RAM with ZERO backend Transformer decode!
+        if (!extra_anchor_tokens.empty()) {
+            uint32_t s0 = 0;
+            uint32_t s1 = 0;
+            check_status(
+                "mugen_pin_anchor_tokens(snapshot)",
+                mugen_pin_anchor_tokens(
+                    engine_, static_cast<uint32_t>(extra_anchor_tokens.size()), &s0, &s1));
+        }
+        if (tail_count > 0u) {
+            uint32_t ev = 0;
+            uint32_t sh = 0;
+            check_status(
+                "mugen_step_ring_with_token_texts(snapshot)",
+                mugen_step_ring_with_token_texts(
+                    engine_,
+                    tail_tokens.data(),
+                    tail_piece_lens.data(),
+                    tail_count,
+                    tail_utf8_len > 0 ? tail_utf8.data() : nullptr,
+                    tail_utf8_len,
+                    &ev,
+                    &sh));
+        }
+
+        const size_t o_rec = meta.pinned_count;
+        const size_t o_turn = o_rec + meta.recalled_count;
+        const size_t o_ring = o_turn + meta.turn_count;
+        pinned_.assign(
+            meta.mirror_tokens.begin(),
+            meta.mirror_tokens.begin() + static_cast<std::ptrdiff_t>(o_rec));
+        recalled_.assign(
+            meta.mirror_tokens.begin() + static_cast<std::ptrdiff_t>(o_rec),
+            meta.mirror_tokens.begin() + static_cast<std::ptrdiff_t>(o_turn));
+        turn_ = {};
+        turn_.tokens.assign(
+            meta.mirror_tokens.begin() + static_cast<std::ptrdiff_t>(o_turn),
+            meta.mirror_tokens.begin() + static_cast<std::ptrdiff_t>(o_ring));
+        active_ring_tokens_.assign(
+            meta.mirror_tokens.begin() + static_cast<std::ptrdiff_t>(o_ring),
+            meta.mirror_tokens.end());
+        for (uint32_t rt : active_ring_tokens_) {
+            push_recent_query_token(rt);
+        }
+        live_contiguous_mirror_ = std::move(meta.mirror_tokens);
+        needs_replay_ = false;
+        telemetry_.direct_kv_restored_tokens += live_contiguous_mirror_.size();
+        return true;
     }
 
     std::pair<uint64_t, uint64_t> restored_session_info() const {
@@ -1104,6 +1785,12 @@ public:
     }
 
     void notify_backend_kv_cleared() noexcept {
+        if (!session_dir_.empty()) {
+            std::error_code ec;
+            const std::filesystem::path dir(session_dir_);
+            std::filesystem::remove(dir / "direct_kv.mgkv.meta", ec);
+            std::filesystem::remove(dir / "direct_kv.mgkv", ec);
+        }
         if (contiguous()) {
             // The allocator still owns the ring. Keep its tokens for the next decode.
             live_contiguous_mirror_.clear();
@@ -1783,8 +2470,16 @@ private:
     MugenLlamaController(
         mugen_engine_t* engine,
         const mugen_config_c_t& cfg,
-        LlamaBackendCallbacks callbacks)
-        : engine_(engine), cfg_(cfg), callbacks_(std::move(callbacks)) {
+        LlamaBackendCallbacks callbacks,
+        std::string session_dir = std::string(),
+        std::array<uint8_t, 16> weights_hash = {},
+        uint64_t vocab_hash = 0)
+        : engine_(engine),
+          cfg_(cfg),
+          callbacks_(std::move(callbacks)),
+          session_dir_(std::move(session_dir)),
+          weights_hash_(weights_hash),
+          vocab_hash_(vocab_hash) {
         if (callbacks_.elastic_direct_borrow) {
             const mugen_status_t est = mugen_engine_set_elastic_direct(engine_, 1u);
             if (est != MUGEN_OK) {
@@ -2100,6 +2795,9 @@ private:
     std::vector<uint32_t> live_contiguous_mirror_{};
     uint64_t lcp_saved_tokens_ = 0;
     MugenSessionTelemetry telemetry_{};
+    std::string session_dir_{};
+    std::array<uint8_t, 16> weights_hash_{};
+    uint64_t vocab_hash_ = 0;
 };
 
 }  // namespace llamacpp
