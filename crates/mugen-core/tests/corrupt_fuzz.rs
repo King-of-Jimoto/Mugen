@@ -253,6 +253,9 @@ fn fuzz_5000_random_and_mutated_binary_inputs_zero_panics() {
             let bit = 1u8 << (rng.next_u64() as u8 & 7);
             mutated[idx] ^= bit;
         }
-        let _ = SelectorCheckpoint::from_bytes(&mutated, Some(&sig));
+        assert!(
+            SelectorCheckpoint::from_bytes(&mutated, Some(&sig)).is_err(),
+            "bit-flip in SelectorCheckpoint must be rejected"
+        );
     }
 }

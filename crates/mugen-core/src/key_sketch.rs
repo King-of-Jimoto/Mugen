@@ -307,7 +307,9 @@ pub fn compute_dual_pooled_page_sketch(
                 .and_then(|m| m.get(d))
                 .copied()
                 .unwrap_or(if use_self_center { mean_vec[d] } else { 0.0 });
-            let dev = x - mu;
+            let dev_f64 =
+                (f64::from(x) - f64::from(mu)).clamp(-f64::from(f32::MAX), f64::from(f32::MAX));
+            let dev = dev_f64 as f32;
             let abs_dev = dev.abs();
             if abs_dev > max_abs_dev[d] {
                 max_abs_dev[d] = abs_dev;

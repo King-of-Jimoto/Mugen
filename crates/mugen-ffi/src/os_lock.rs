@@ -153,7 +153,18 @@ mod sys {
 }
 
 fn is_readonly_or_perm_error(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(30)
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // EROFS (Read-only file system) = 30 on Linux/macOS; on Windows 30 is ERROR_READ_FAULT.
+        err.raw_os_error() == Some(30)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 fn open_or_create_lock_target(lock_path: &Path) -> Result<File, LockAcquireError> {

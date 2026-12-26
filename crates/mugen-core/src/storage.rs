@@ -737,6 +737,7 @@ impl TokenWal {
             bytes_read: 0,
         };
 
+        let mut span_buf: Vec<u8> = Vec::new();
         let mut i = 0usize;
         while i < sorted.len() {
             let span_start = sorted[i].1;
@@ -764,9 +765,9 @@ impl TokenWal {
             }
 
             let span_len = (span_end - span_start) as usize;
-            let mut buf = vec![0u8; span_len];
+            span_buf.resize(span_len, 0);
             file.seek(SeekFrom::Start(span_start))?;
-            file.read_exact(&mut buf)?;
+            file.read_exact(&mut span_buf[..span_len])?;
             stats.io_spans_issued += 1;
             stats.bytes_read = stats.bytes_read.saturating_add(span_len as u64);
 
@@ -775,7 +776,7 @@ impl TokenWal {
             while k < j {
                 let (orig_idx, off, flen) = sorted[k];
                 let rel = (off - span_start) as usize;
-                let (rec, next_rel) = decode_wal_frame_at(&buf, rel)?;
+                let (rec, next_rel) = decode_wal_frame_at(&span_buf[..span_len], rel)?;
                 if next_rel - rel != flen {
                     return Err(MugenError::CorruptRecord(format!(
                         "WAL frame length mismatch at offset {off}: expected {flen}, decoded {}",
