@@ -621,7 +621,7 @@ pub fn read_direct_kv_meta_file(path: &Path) -> Result<Option<DirectKvSnapshotMe
         .read_to_end(&mut raw)?;
     if (raw.len() as u64) > MAX_DIRECT_KV_META_BYTES {
         return Err(MugenError::OutOfCapacity(
-            "direct_kv.mgkv.meta grew past 16 MiB cap while reading".to_string(),
+            "direct_kv.mgkv.meta grew past 32 MiB cap while reading".to_string(),
         ));
     }
     decode_direct_kv_meta_bytes(&raw).map(Some)

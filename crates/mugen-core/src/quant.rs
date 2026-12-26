@@ -329,7 +329,7 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if norm_a == 0.0 || norm_b == 0.0 {
         return 0.0;
     }
-    (dot / (norm_a.sqrt() * norm_b.sqrt())) as f32
+    (dot / (norm_a.sqrt() * norm_b.sqrt())).clamp(-1.0, 1.0) as f32
 }
 
 #[must_use]
