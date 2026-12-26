@@ -24,8 +24,11 @@ use crate::types::{PageId, TierState};
 
 pub const SELECTOR_CHECKPOINT_MAGIC: &[u8; 8] = b"MUGENSL1";
 pub const SELECTOR_CHECKPOINT_VERSION: u32 = 1;
-pub const MAX_SELECTOR_CHECKPOINT_BYTES: usize = 512 * 1024 * 1024;
-pub const MAX_CHECKPOINT_PAGES: usize = 16_777_216;
+/// Maximum encoded `selector.mgidx` size (1 GiB: covers 1B tokens @ 512 tok/page = ~1.95M pages
+/// at 348 B/page (~680 MiB) plus macro-block & anchor postings overhead).
+pub const MAX_SELECTOR_CHECKPOINT_BYTES: usize = 1024 * 1024 * 1024;
+/// Consistent upper bound on pages fitting within `MAX_SELECTOR_CHECKPOINT_BYTES` (348 B/page).
+pub const MAX_CHECKPOINT_PAGES: usize = 2_621_440;
 pub const MAX_CHECKPOINT_MACRO_BLOCKS: usize = 262_144;
 pub const MAX_CHECKPOINT_ANCHOR_KEYS: usize = 4_194_304;
 pub const SELECTOR_CHECKPOINT_FILENAME: &str = "selector.mgidx";
@@ -104,14 +107,23 @@ impl SelectorCheckpoint {
             DfTable::CountMin256K { .. } => CM_256K_WIDTH * 4 * 2,
             DfTable::CountMin512K { .. } => CM_512K_WIDTH * 4 * 2,
         };
+        let anchor_bytes: usize = sorted_anchors
+            .iter()
+            .map(|(_, entry)| match entry {
+                AnchorPostingEntry::Saturated => 9,
+                AnchorPostingEntry::Blocks(blocks) => {
+                    13usize.saturating_add(blocks.len().saturating_mul(4))
+                }
+            })
+            .fold(0usize, usize::saturating_add);
         let approx_cap = HEADER_LEN
             + df_bytes
             + 4
-            + n_pages.saturating_mul(360)
+            + n_pages.saturating_mul(348)
             + 4
             + snap.macro_blocks.len().saturating_mul(672)
             + 8
-            + sorted_anchors.len().saturating_mul(16)
+            + anchor_bytes
             + 4;
         if approx_cap > MAX_SELECTOR_CHECKPOINT_BYTES {
             return Err(MugenError::CorruptRecord(
