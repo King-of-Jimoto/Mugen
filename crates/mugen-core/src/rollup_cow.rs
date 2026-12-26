@@ -373,7 +373,9 @@ impl CowBranchSession {
 
     pub fn remove_page(&mut self, page_id: PageId) {
         self.overlay.remove(&page_id);
-        self.tombstones.insert(page_id);
+        if self.base.pages.contains_key(&page_id) {
+            self.tombstones.insert(page_id);
+        }
     }
 
     #[must_use]

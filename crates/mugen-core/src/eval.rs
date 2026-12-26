@@ -1718,6 +1718,7 @@ pub fn run_direct_read_suite(
     let mut cfg_524k = base_config.clone();
     cfg_524k.w_ring = 524_288;
     cfg_524k.defer_shadow_staging_check = true;
+    cfg_524k.fallback_policy = crate::config::FallbackPolicy::AutoDemoteModeB;
     let t0 = Instant::now();
     let alloc_524k = ThreeZoneAllocator::new(&cfg_524k)?;
     let lazy_rope = LazyRopeRotator::new(

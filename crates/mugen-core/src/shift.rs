@@ -519,8 +519,14 @@ pub fn evaluate_shift_drift(
     let hd = usize::from(head_dim);
     let k_pre = generate_test_k_pre(hd);
     let final_slot: i64 = 3072 + 7;
-    let total_delta = (n_shifts as i64) * i64::from(delta_per_shift);
-    let start_slot = final_slot + total_delta;
+    let n_shifts_i64 = i64::try_from(n_shifts)
+        .map_err(|_| MugenError::OutOfCapacity("n_shifts overflowed i64".into()))?;
+    let total_delta = n_shifts_i64
+        .checked_mul(i64::from(delta_per_shift))
+        .ok_or_else(|| MugenError::OutOfCapacity("shift drift delta overflowed i64".into()))?;
+    let start_slot = final_slot
+        .checked_add(total_delta)
+        .ok_or_else(|| MugenError::OutOfCapacity("shift drift start_slot overflowed i64".into()))?;
 
     let mut ground_truth = k_pre.clone();
     apply_rope_in_place(
