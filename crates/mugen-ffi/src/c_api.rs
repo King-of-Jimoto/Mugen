@@ -84,9 +84,39 @@ pub struct MugenMountCandidateC {
     pub score: f32,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(
     std::mem::size_of::<MugenMountCandidateC>() == std::mem::size_of::<MugenCandidateKind>() + 28
 );
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(
+    std::mem::size_of::<MugenMountCandidateC>() >= std::mem::size_of::<MugenCandidateKind>() + 20
+);
+
+/// Validates an incoming FFI raw pointer and element count before constructing a Rust slice,
+/// preventing null, misaligned, or `> isize::MAX` byte-length UB (#166).
+#[inline]
+unsafe fn ffi_try_slice<'a, T>(
+    ptr: *const T,
+    len: usize,
+) -> std::result::Result<&'a [T], MugenStatus> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(MugenStatus::ErrNullPtr);
+    }
+    if !ptr.is_aligned() {
+        return Err(MugenStatus::ErrInvalidConfig);
+    }
+    let Some(byte_len) = len.checked_mul(std::mem::size_of::<T>()) else {
+        return Err(MugenStatus::ErrCapacity);
+    };
+    if byte_len > isize::MAX as usize {
+        return Err(MugenStatus::ErrCapacity);
+    }
+    Ok(unsafe { slice::from_raw_parts(ptr, len) })
+}
 
 pub type OnPageEvictedFn = unsafe extern "C" fn(
     user_ctx: *mut c_void,
@@ -1223,8 +1253,14 @@ pub unsafe extern "C" fn mugen_tap_pre_rope(
             return MugenStatus::ErrCapacity;
         }
 
-        let k_slice = unsafe { slice::from_raw_parts(k_pre_ptr, n_floats) };
-        let v_slice = unsafe { slice::from_raw_parts(v_ptr, n_floats) };
+        let k_slice = match unsafe { ffi_try_slice(k_pre_ptr, n_floats) } {
+            Ok(s) => s,
+            Err(st) => return st,
+        };
+        let v_slice = match unsafe { ffi_try_slice(v_ptr, n_floats) } {
+            Ok(s) => s,
+            Err(st) => return st,
+        };
         if k_slice.iter().any(|x| !x.is_finite()) || v_slice.iter().any(|x| !x.is_finite()) {
             return MugenStatus::ErrCorrupt;
         }
@@ -1401,15 +1437,17 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
             };
         }
 
-        let toks = if n_new_tokens > 0 {
-            unsafe { slice::from_raw_parts(new_tokens, n_new_tokens as usize) }
-        } else {
-            &[]
+        let toks = match unsafe { ffi_try_slice(new_tokens, n_new_tokens as usize) } {
+            Ok(s) => s,
+            Err(st) => return st,
         };
 
         let mut per_tok_bytes: Vec<Vec<u8>> = Vec::with_capacity(toks.len());
         if !token_utf8_lens.is_null() && n_new_tokens > 0 {
-            let lens = unsafe { slice::from_raw_parts(token_utf8_lens, toks.len()) };
+            let lens = match unsafe { ffi_try_slice(token_utf8_lens, toks.len()) } {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
             let mut sum_bytes = 0usize;
             for &l in lens {
                 let Some(ns) = sum_bytes.checked_add(l as usize) else {
@@ -1420,10 +1458,9 @@ pub unsafe extern "C" fn mugen_step_ring_with_token_texts(
             if sum_bytes != utf8_len {
                 return MugenStatus::ErrInvalidConfig;
             }
-            let raw_u8 = if utf8_len > 0 {
-                unsafe { slice::from_raw_parts(utf8_bytes.cast::<u8>(), utf8_len) }
-            } else {
-                &[]
+            let raw_u8 = match unsafe { ffi_try_slice(utf8_bytes.cast::<u8>(), utf8_len) } {
+                Ok(s) => s,
+                Err(st) => return st,
             };
             let mut off = 0usize;
             for &l in lens {
@@ -2140,10 +2177,9 @@ unsafe fn prepare_zone1(
             return MugenStatus::ErrNullPtr;
         }
         let eng = unsafe { &mut *engine };
-        let query = if n_tokens > 0 {
-            unsafe { slice::from_raw_parts(latest_tokens, n_tokens as usize) }
-        } else {
-            &[]
+        let query = match unsafe { ffi_try_slice(latest_tokens, n_tokens as usize) } {
+            Ok(s) => s,
+            Err(st) => return st,
         };
 
         let stream = matches!(request, Some((true, _)));
@@ -2197,13 +2233,14 @@ unsafe fn prepare_zone1(
                         && !item.synth_tokens.is_null()
                         && item.n_tokens > 0
                     {
-                        let span = unsafe {
-                            slice::from_raw_parts(item.synth_tokens, item.n_tokens as usize)
-                        };
-                        parsed.push(MountCandidate::SynthSpan {
-                            tokens: span.to_vec(),
-                            score: item.score,
-                        });
+                        if let Ok(span) =
+                            unsafe { ffi_try_slice(item.synth_tokens, item.n_tokens as usize) }
+                        {
+                            parsed.push(MountCandidate::SynthSpan {
+                                tokens: span.to_vec(),
+                                score: item.score,
+                            });
+                        }
                     }
                 }
                 let max_known = eng.allocator.next_page_id().checked_sub(1);
@@ -2627,7 +2664,10 @@ pub unsafe extern "C" fn mugen_observe_stream_token(
         }
         let eng = unsafe { &mut *engine };
         let frag_owned = if utf8_len > 0 {
-            let raw = unsafe { slice::from_raw_parts(utf8_fragment.cast::<u8>(), utf8_len) };
+            let raw = match unsafe { ffi_try_slice(utf8_fragment.cast::<u8>(), utf8_len) } {
+                Ok(s) => s,
+                Err(st) => return st,
+            };
             assemble_valid_utf8_with_carry(&[raw.to_vec()], &mut eng.stream_utf8_carry)
         } else {
             String::new()
@@ -2866,7 +2906,10 @@ pub unsafe extern "C" fn mugen_set_query_key_probe(
         if per_tok == 0 || n_floats == 0 || n_floats % per_tok != 0 {
             return MugenStatus::ErrInvalidConfig;
         }
-        let slice = unsafe { slice::from_raw_parts(k_or_q_pre_ptr, n_floats) };
+        let slice = match unsafe { ffi_try_slice(k_or_q_pre_ptr, n_floats) } {
+            Ok(s) => s,
+            Err(st) => return st,
+        };
         if slice.iter().any(|x| !x.is_finite()) {
             return MugenStatus::ErrCorrupt;
         }
@@ -4976,5 +5019,26 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_ffi_try_slice_rejects_unaligned_and_oversized_buffers() {
+        let buf = [0u8; 16];
+        let unaligned_u32 = unsafe { buf.as_ptr().add(1).cast::<u32>() };
+        assert!(!unaligned_u32.is_aligned());
+        assert_eq!(
+            unsafe { ffi_try_slice(unaligned_u32, 1) },
+            Err(MugenStatus::ErrInvalidConfig)
+        );
+        let aligned_u32 = buf.as_ptr().cast::<u32>();
+        assert_eq!(
+            unsafe { ffi_try_slice(aligned_u32, usize::MAX) },
+            Err(MugenStatus::ErrCapacity)
+        );
+        assert_eq!(unsafe { ffi_try_slice::<u32>(ptr::null(), 0) }, Ok(&[][..]));
+        assert_eq!(
+            unsafe { ffi_try_slice::<u32>(ptr::null(), 1) },
+            Err(MugenStatus::ErrNullPtr)
+        );
     }
 }

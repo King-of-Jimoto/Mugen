@@ -1706,14 +1706,9 @@ public:
                 // consume tail on mismatch, verify tail_count <= effective capacity and step it!
                 // Even better: since meta.kv_blob_crc32c & meta_crc32c & next_logical_pos all matched,
                 // only intentional tampering of .mgring could differ; step tail into engine + rebuild!
-                if (!extra_anchor_tokens.empty()) {
-                    uint32_t s0 = 0, s1 = 0;
-                    check_status(
-                        "mugen_pin_anchor_tokens",
-                        mugen_pin_anchor_tokens(
-                            engine_, static_cast<uint32_t>(extra_anchor_tokens.size()), &s0, &s1));
-                }
-                pinned_ = std::move(expected_pinned);
+                // Do not call `mugen_pin_anchor_tokens` here: returning `false` causes the caller
+                // (`mugen_llama_cli.cpp`) to run `initialize_zone0_prefix` + `restore_session_ring_tail`,
+                // which pins `extra_anchor_tokens` once and avoids double-pinning (#164).
                 recalled_.clear();
                 turn_ = {};
                 active_ring_tokens_.assign(tail_tokens.begin(), tail_tokens.end());
@@ -1729,7 +1724,6 @@ public:
                         tail_utf8_len,
                         &ev,
                         &sh));
-                rebuild_sequence(false);
                 return invalidate_and_fail();
             }
         }
@@ -2734,10 +2728,14 @@ private:
         const auto start = static_cast<uint32_t>(pinned_.size() + recalled_.size());
         const uint32_t ring_cap = effective_contiguous_ring_cap();
         if (active_ring_tokens_.size() >= ring_cap) {
-            const uint32_t drop = cfg_.evict_batch_pages * cfg_.page_tokens;
-            const size_t next_ring = active_ring_tokens_.size() - drop + count;
-            retain_evicted_turn(start, drop, next_ring);
-            active_ring_tokens_.erase(active_ring_tokens_.begin(), active_ring_tokens_.begin() + drop);
+            const size_t requested_drop =
+                static_cast<size_t>(cfg_.evict_batch_pages) * static_cast<size_t>(cfg_.page_tokens);
+            const size_t drop = std::min<size_t>(active_ring_tokens_.size(), requested_drop);
+            const size_t next_ring = (active_ring_tokens_.size() - drop) + static_cast<size_t>(count);
+            retain_evicted_turn(start, static_cast<uint32_t>(drop), next_ring);
+            active_ring_tokens_.erase(
+                active_ring_tokens_.begin(),
+                active_ring_tokens_.begin() + static_cast<std::ptrdiff_t>(drop));
         } else if (callbacks_.elastic_direct_borrow && !turn_.tokens.empty()) {
             const uint32_t end_now =
                 start + static_cast<uint32_t>(turn_.tokens.size() + active_ring_tokens_.size());
