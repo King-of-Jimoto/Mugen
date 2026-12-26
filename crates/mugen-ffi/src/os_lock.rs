@@ -175,7 +175,7 @@ fn open_or_create_lock_target(lock_path: &Path) -> Result<File, LockAcquireError
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o666);
+        opts.mode(0o644);
     }
     match opts.open(lock_path) {
         Ok(file) => {
@@ -183,8 +183,8 @@ fn open_or_create_lock_target(lock_path: &Path) -> Result<File, LockAcquireError
             {
                 use std::fs;
                 use std::os::unix::fs::PermissionsExt;
-                // Ensure empty sentinel remains readable across admin/service accounts regardless of umask (`D43`)
-                let _ = fs::set_permissions(lock_path, fs::Permissions::from_mode(0o666));
+                // Ensure empty sentinel remains readable across admin/service accounts without world-write (`D43`)
+                let _ = fs::set_permissions(lock_path, fs::Permissions::from_mode(0o644));
             }
             Ok(file)
         }

@@ -1201,7 +1201,9 @@ fn run_gc(tail: &[String]) -> Result<String, String> {
 
     recover_pending_gc_locked(&lock, &session_dir, &pages_path)?;
     if demoted > 0 {
-        let _ = remove_direct_kv_snapshot(&session_dir);
+        remove_direct_kv_snapshot(&session_dir).map_err(|e| {
+            format!("failed to invalidate direct_kv snapshot after GC demotion: {e}")
+        })?;
     }
 
     let reclaimed_bytes = if pages_path.exists() {
