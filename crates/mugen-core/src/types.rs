@@ -142,6 +142,36 @@ impl ModelGeometry {
     }
 
     #[must_use]
+    pub fn checked_total_elements_per_page(&self) -> Option<u64> {
+        u64::from(self.n_layer)
+            .checked_mul(2)?
+            .checked_mul(u64::from(self.page_tokens))?
+            .checked_mul(u64::from(self.n_head_kv))?
+            .checked_mul(u64::from(self.head_dim))
+    }
+
+    #[must_use]
+    pub fn checked_quantized_page_bytes(&self) -> Option<u64> {
+        let total_elems = self.checked_total_elements_per_page()?;
+        let group = QUANT_GROUP_SIZE as u64;
+        if total_elems % group != 0 {
+            return None;
+        }
+        (total_elems / group).checked_mul(self.quant_type.bytes_per_group32() as u64)
+    }
+
+    #[must_use]
+    pub fn checked_aligned_page_bytes(&self) -> Option<u64> {
+        let raw = self.checked_quantized_page_bytes()?;
+        let rem = raw % DISK_PAGE_ALIGN;
+        if rem == 0 {
+            Some(raw.max(DISK_PAGE_ALIGN))
+        } else {
+            raw.checked_add(DISK_PAGE_ALIGN - rem)
+        }
+    }
+
+    #[must_use]
     pub fn aligned_page_bytes(&self) -> u64 {
         let raw = self.quantized_page_bytes() as u64;
         let rem = raw % DISK_PAGE_ALIGN;

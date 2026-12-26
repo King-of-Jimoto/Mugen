@@ -4,6 +4,15 @@ use crate::config::MugenConfig;
 use crate::error::{MugenError, Result};
 use crate::types::{LogicalPos, PageId, PhysicalSlot};
 
+/// Physical slot relocation required for live Zone 2 tokens when elastic direct
+/// borrowing shifts `active_zone2_start()` due to Zone 0 or Zone 1 growth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Zone2Relocation {
+    pub src_start: PhysicalSlot,
+    pub dst_start: PhysicalSlot,
+    pub len: u32,
+}
+
 /// Result of planning a Zone 1 (Swap-In Window) mount for a single step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Zone1MountPlan {
@@ -20,6 +29,9 @@ pub struct Zone1MountPlan {
     pub zone1_used: u32,
     /// Monotonic step tick associated with this mount plan.
     pub step_tick: u64,
+    /// Required Zone 2 physical slot relocation when elastic direct borrowing moves
+    /// `active_zone2_start()` while `ring_used > 0`.
+    pub zone2_relocation: Option<Zone2Relocation>,
 }
 
 /// Metadata describing a single evicted page from the head of Zone 2.
@@ -106,8 +118,34 @@ impl ThreeZoneAllocator {
         })
     }
 
+    /// Checked mode toggle for elastic direct borrowing.
+    /// Rejects transitions that would exceed fixed Zone 2 capacity (`ring_used > w_ring`)
+    /// or invalidate already-mounted Zone 1 slots.
+    pub fn try_set_elastic_direct_borrow(&mut self, enabled: bool) -> Result<()> {
+        if enabled == self.elastic_direct_borrow {
+            return Ok(());
+        }
+        if !enabled && self.ring_used > self.w_ring {
+            return Err(MugenError::OutOfCapacity(format!(
+                "cannot disable elastic_direct_borrow while ring_used ({}) > w_ring ({}); reclaim first",
+                self.ring_used, self.w_ring
+            )));
+        }
+        if self.zone1_used != 0 || !self.mounted_pages.is_empty() {
+            return Err(MugenError::InvalidConfig(
+                "cannot toggle elastic_direct_borrow while Zone 1 has mounted pages".to_string(),
+            ));
+        }
+        self.elastic_direct_borrow = enabled;
+        Ok(())
+    }
+
     #[inline]
     pub fn set_elastic_direct_borrow(&mut self, enabled: bool) {
+        // Guard against out-of-bounds physical slot corruption when ring_used > w_ring.
+        if !enabled && self.ring_used > self.w_ring {
+            return;
+        }
         self.elastic_direct_borrow = enabled;
     }
 
@@ -311,7 +349,10 @@ impl ThreeZoneAllocator {
         Ok(actions)
     }
 
-    pub fn pin_anchor_tokens(&mut self, n_tokens: u32) -> Result<(PhysicalSlot, PhysicalSlot)> {
+    pub fn pin_anchor_tokens_with_relocation(
+        &mut self,
+        n_tokens: u32,
+    ) -> Result<((PhysicalSlot, PhysicalSlot), Option<Zone2Relocation>)> {
         let start = self.anchor_used;
         let end = start.checked_add(n_tokens).ok_or_else(|| {
             MugenError::OutOfCapacity(format!(
@@ -335,8 +376,25 @@ impl ThreeZoneAllocator {
                 self.zone1_used, self.ring_used, self.total_window
             )));
         }
+        let old_z2_start = self.active_zone2_start();
         self.anchor_used = end;
-        Ok((start, end))
+        let new_z2_start = self.active_zone2_start();
+        let relocation =
+            if self.elastic_direct_borrow && self.ring_used > 0 && new_z2_start != old_z2_start {
+                Some(Zone2Relocation {
+                    src_start: old_z2_start,
+                    dst_start: new_z2_start,
+                    len: self.ring_used,
+                })
+            } else {
+                None
+            };
+        Ok(((start, end), relocation))
+    }
+
+    pub fn pin_anchor_tokens(&mut self, n_tokens: u32) -> Result<(PhysicalSlot, PhysicalSlot)> {
+        self.pin_anchor_tokens_with_relocation(n_tokens)
+            .map(|(range, _)| range)
     }
 
     pub fn plan_zone1_mount(
@@ -421,10 +479,22 @@ impl ThreeZoneAllocator {
             None
         };
 
+        let old_z2_start = self.active_zone2_start();
         self.mounted_pages = mounted_pages.clone();
         self.synth_slot_range = synth_slot_range;
         self.zone1_used = total_needed;
         self.last_mount_tick = Some(step_tick);
+        let new_z2_start = self.active_zone2_start();
+        let zone2_relocation =
+            if self.elastic_direct_borrow && self.ring_used > 0 && new_z2_start != old_z2_start {
+                Some(Zone2Relocation {
+                    src_start: old_z2_start,
+                    dst_start: new_z2_start,
+                    len: self.ring_used,
+                })
+            } else {
+                None
+            };
 
         Ok(Zone1MountPlan {
             mounted_pages,
@@ -433,6 +503,7 @@ impl ThreeZoneAllocator {
             synth_slot_range,
             zone1_used: total_needed,
             step_tick,
+            zone2_relocation,
         })
     }
 
@@ -690,6 +761,53 @@ mod tests {
         assert_eq!(r_pin, (20, 32));
         assert!(
             alloc.anchor_used() + alloc.zone1_used() + alloc.ring_used() <= alloc.total_window()
+        );
+    }
+
+    #[test]
+    fn p0_elastic_relocation_emitted_and_unsafe_mode_toggle_rejected() {
+        let mut cfg = MugenConfig::default_8b_8k();
+        cfg.w_pin = 64;
+        cfg.w_swap = 128;
+        cfg.w_ring = 320;
+        cfg.sink_tokens = 16;
+        cfg.evict_batch_pages = 2;
+        cfg.geometry.page_tokens = 32;
+        let mut alloc = ThreeZoneAllocator::new(&cfg).expect("allocator");
+        alloc
+            .try_set_elastic_direct_borrow(true)
+            .expect("enable elastic");
+        alloc.append_ring_tokens(496).expect("fill borrowed ring");
+
+        // Disabling elastic while ring_used (496) > w_ring (320) must be rejected.
+        assert!(alloc.try_set_elastic_direct_borrow(false).is_err());
+        alloc.set_elastic_direct_borrow(false);
+        assert!(
+            alloc.elastic_direct_borrow(),
+            "guard must keep elastic enabled"
+        );
+
+        // Reclaim enough slots to mount 2 pages (64 tokens) in Zone 1 and pin 16 more anchor tokens.
+        let _ = alloc
+            .reclaim_borrowed_ring_to_capacity(320)
+            .expect("reclaim");
+        let plan = alloc.plan_zone1_mount(&[0, 1], 0, 1).expect("mount");
+        assert_eq!(
+            plan.zone2_relocation,
+            Some(Zone2Relocation {
+                src_start: 16,
+                dst_start: 80,
+                len: alloc.ring_used(),
+            })
+        );
+        let (_, pin_reloc) = alloc.pin_anchor_tokens_with_relocation(16).expect("pin");
+        assert_eq!(
+            pin_reloc,
+            Some(Zone2Relocation {
+                src_start: 80,
+                dst_start: 96,
+                len: alloc.ring_used(),
+            })
         );
     }
 }

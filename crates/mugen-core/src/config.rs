@@ -306,7 +306,11 @@ impl MugenConfig {
             ));
         }
 
-        let aligned_page_bytes = g.aligned_page_bytes();
+        let aligned_page_bytes = g.checked_aligned_page_bytes().ok_or_else(|| {
+            MugenError::InvalidConfig(
+                "page geometry overflows u64 or is not aligned to QUANT_GROUP_SIZE".into(),
+            )
+        })?;
         if self.max_warm_bytes < aligned_page_bytes {
             return Err(MugenError::InvalidConfig(
                 "max_warm_bytes must fit at least one aligned page".into(),
@@ -516,5 +520,17 @@ mod tests {
         assert_eq!(cfg.w_ring, 5120);
         assert_eq!(cfg.total_window(), 8192);
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn p0_validate_rejects_overflowing_page_geometry_without_panic() {
+        let mut cfg = MugenConfig::default_8b_8k();
+        cfg.geometry.n_layer = u16::MAX;
+        cfg.geometry.n_head_kv = u16::MAX;
+        cfg.geometry.head_dim = 32_768;
+        cfg.geometry.page_tokens = 32_768;
+        cfg.max_warm_bytes = u64::MAX;
+        cfg.max_host_staging_bytes = u64::MAX;
+        assert!(cfg.validate().is_err());
     }
 }
