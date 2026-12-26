@@ -130,7 +130,11 @@ impl AsyncPagingWorker {
                                 .into_iter()
                                 .filter(|id| guard.flushed.contains_key(id))
                                 .collect();
-                            guard.prefetched_ready = ready;
+                            for pid in ready {
+                                if !guard.prefetched_ready.contains(&pid) {
+                                    guard.prefetched_ready.push(pid);
+                                }
+                            }
                             guard.in_flight -= 1;
                             cv_space_or_idle.notify_all();
                         }

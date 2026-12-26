@@ -2298,6 +2298,16 @@ unsafe fn prepare_zone1(
                                 tokens: toks.to_vec(),
                                 score,
                             })
+                            .or_else(|| {
+                                eng.disk_session
+                                    .as_ref()
+                                    .and_then(|ds| ds.get_page_tokens_cached(page_id))
+                                    .filter(|toks| !toks.is_empty())
+                                    .map(|toks| MountCandidate::SynthSpan {
+                                        tokens: toks.to_vec(),
+                                        score,
+                                    })
+                            })
                     }
                     other => Some(other),
                 })

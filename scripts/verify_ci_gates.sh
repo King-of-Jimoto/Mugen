@@ -24,30 +24,36 @@ TMP_ADAPTER_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mugen_adapter_gate.XXXXXX")"
 trap 'rm -rf "${TMP_ADAPTER_DIR}"' EXIT
 
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+UNAME_S="$(uname -s)"
+if [[ "${UNAME_S}" == "Darwin" ]]; then
+  PLATFORM_LINK_FLAGS="-lpthread -lm"
+else
+  PLATFORM_LINK_FLAGS="-lpthread -ldl -lm"
+fi
 
 # Verify C11 adapter in both debug-assertions build and -O2 -DNDEBUG release build (Devin D13, F-W38)
 gcc -std=c11 -Wall -Wextra -Werror -pedantic \
   -Iinclude examples/llama_cpp_adapter.c \
-  "${TARGET_DIR}/release/libmugen_ffi.a" -lpthread -ldl -lm \
+  "${TARGET_DIR}/release/libmugen_ffi.a" ${PLATFORM_LINK_FLAGS} \
   -o "${TMP_ADAPTER_DIR}/llama_cpp_adapter_dbg"
 "${TMP_ADAPTER_DIR}/llama_cpp_adapter_dbg"
 
 gcc -std=c11 -O2 -DNDEBUG -Wall -Wextra -Werror -pedantic \
   -Iinclude examples/llama_cpp_adapter.c \
-  "${TARGET_DIR}/release/libmugen_ffi.a" -lpthread -ldl -lm \
+  "${TARGET_DIR}/release/libmugen_ffi.a" ${PLATFORM_LINK_FLAGS} \
   -o "${TMP_ADAPTER_DIR}/llama_cpp_adapter_rel"
 "${TMP_ADAPTER_DIR}/llama_cpp_adapter_rel"
 
 # Verify C++17 llama.cpp RAII controller & SSD session E2E harness in debug and -O2 -DNDEBUG (F-W37)
 g++ -std=c++17 -Wall -Wextra -Werror -pedantic \
   -Iinclude examples/llamacpp_e2e_harness.cpp \
-  "${TARGET_DIR}/release/libmugen_ffi.a" -lpthread -ldl -lm \
+  "${TARGET_DIR}/release/libmugen_ffi.a" ${PLATFORM_LINK_FLAGS} \
   -o "${TMP_ADAPTER_DIR}/llamacpp_e2e_harness_dbg"
 "${TMP_ADAPTER_DIR}/llamacpp_e2e_harness_dbg"
 
 g++ -std=c++17 -O2 -DNDEBUG -Wall -Wextra -Werror -pedantic \
   -Iinclude examples/llamacpp_e2e_harness.cpp \
-  "${TARGET_DIR}/release/libmugen_ffi.a" -lpthread -ldl -lm \
+  "${TARGET_DIR}/release/libmugen_ffi.a" ${PLATFORM_LINK_FLAGS} \
   -o "${TMP_ADAPTER_DIR}/llamacpp_e2e_harness_rel"
 "${TMP_ADAPTER_DIR}/llamacpp_e2e_harness_rel"
 
