@@ -172,16 +172,28 @@ impl MacroBlockDescriptor {
             }
         }
         let mut best_pair_dist = u32::MAX;
-        let mut replace_slot = 0usize;
+        let mut pair = (0usize, 1usize);
         for i in 0..MACRO_KEY_MEDOIDS {
             for j in (i + 1)..MACRO_KEY_MEDOIDS {
                 let d = key_sketch_hamming(self.key_medoids[i], self.key_medoids[j]);
                 if d < best_pair_dist {
                     best_pair_dist = d;
-                    replace_slot = j;
+                    pair = (i, j);
                 }
             }
         }
+        // Replace whichever member of the closest pair is more redundant with the other medoids.
+        let sum_dist = |slot: usize| -> u32 {
+            (0..MACRO_KEY_MEDOIDS)
+                .filter(|&k| k != slot)
+                .map(|k| key_sketch_hamming(self.key_medoids[slot], self.key_medoids[k]))
+                .sum()
+        };
+        let replace_slot = if sum_dist(pair.0) <= sum_dist(pair.1) {
+            pair.0
+        } else {
+            pair.1
+        };
         if d_new > best_pair_dist {
             self.key_medoids[replace_slot] = sketch;
         }

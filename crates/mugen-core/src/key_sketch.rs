@@ -182,6 +182,11 @@ pub fn project_vector_64(
         return None;
     }
 
+    if let Some(mc) = mean_center {
+        if mc.len() != vec.len() {
+            return None;
+        }
+    }
     let mut acc = [0.0f64; 64];
     let mut norm_sq = 0.0f64;
 
@@ -290,7 +295,7 @@ pub fn compute_dual_pooled_page_sketch(
         }
     }
     if let Some(mc) = mean_center {
-        if mc.iter().take(dim).any(|v| !v.is_finite()) {
+        if mc.len() != dim || mc.iter().any(|v| !v.is_finite()) {
             return None;
         }
     }

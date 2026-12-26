@@ -438,7 +438,7 @@ impl SelectorCheckpoint {
                 "macro block count exceeds cap".into(),
             ));
         }
-        if n_macro > 0 && n_pages > 0 && n_macro < n_pages.div_ceil(MACRO_BLOCK_PAGES) {
+        if n_pages > 0 && n_macro < n_pages.div_ceil(MACRO_BLOCK_PAGES) {
             return Err(MugenError::CorruptRecord(
                 "macro block count smaller than required for page count".into(),
             ));

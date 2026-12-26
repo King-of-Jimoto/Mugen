@@ -1268,6 +1268,14 @@ impl ManifestIndex {
 
     /// Writes and `sync_all()`s a unique sibling temporary manifest file without renaming yet (`D52-R2-1`).
     pub fn stage_to_sibling_temp(&self, target_path: &Path) -> Result<PathBuf> {
+        if let Ok(meta) = fs::symlink_metadata(target_path) {
+            if meta.file_type().is_symlink() {
+                return Err(MugenError::InvalidConfig(format!(
+                    "refusing to stage manifest over symlink target: {}",
+                    target_path.display()
+                )));
+            }
+        }
         let bytes = self.try_to_bytes()?;
         let (mut tmp_file, tmp_path) =
             open_unique_sibling_temp_inheriting_perms(target_path, Some(target_path))?;
@@ -1289,6 +1297,14 @@ impl ManifestIndex {
     /// 2. Creates a unique `create_new(true)` sibling temp file so concurrent saves never race (`D05`).
     /// 3. Syncs file data, renames over `path`, and syncs the parent directory (resolving `""` to `"."`, `D08`).
     pub fn write_atomic(&self, path: &Path) -> Result<()> {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(MugenError::InvalidConfig(format!(
+                    "refusing to write manifest over symlink target: {}",
+                    path.display()
+                )));
+            }
+        }
         let bytes = self.try_to_bytes()?;
         let (mut tmp_file, tmp_path) = open_unique_sibling_temp(path)?;
 

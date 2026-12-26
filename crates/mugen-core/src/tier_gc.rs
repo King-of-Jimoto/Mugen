@@ -398,6 +398,25 @@ impl WarmColdTierManager {
         self.latest_tick = self.latest_tick.max(tick);
         let clean_score = Self::sanitize_score(importance_score);
 
+        // Reuse existing WarmKv slot without unnecessary victim demotion when not forbidden.
+        if let Some(existing) = self.pages.get_mut(&page_id) {
+            if existing.tier == TierState::WarmKv {
+                if let Some(slot_idx) = existing.slot_idx {
+                    if !forbidden_slots.contains(&slot_idx) {
+                        existing.last_access_tick = tick;
+                        existing.importance_score = clean_score;
+                        let byte_offset = self.slot_byte_offset(slot_idx)?;
+                        return Ok(AllocationOutcome {
+                            slot_idx,
+                            byte_offset,
+                            demoted_page_ids: Vec::new(),
+                            reused_freelist_slot: false,
+                        });
+                    }
+                }
+            }
+        }
+
         let mut demoted_page_ids = Vec::new();
         while (self.warm_count as u64) >= self.max_warm_slots {
             let victim_id = self
@@ -437,7 +456,7 @@ impl WarmColdTierManager {
 
         let byte_offset = self.slot_byte_offset(slot_idx)?;
         let mut old_slot_to_free = None;
-        if let Some(existing) = self.pages.get_mut(&page_id) {
+        let existed = if let Some(existing) = self.pages.get_mut(&page_id) {
             if existing.tier == TierState::ColdTok {
                 self.cold_count = self.cold_count.saturating_sub(1);
             } else if existing.tier == TierState::WarmKv {
@@ -448,11 +467,15 @@ impl WarmColdTierManager {
             existing.slot_idx = Some(slot_idx);
             existing.last_access_tick = tick;
             existing.importance_score = clean_score;
-        }
+            true
+        } else {
+            false
+        };
         if let Some(old_s) = old_slot_to_free {
             self.push_free_slot(old_s);
             self.trim_high_water_slots();
-        } else {
+        }
+        if !existed {
             self.pages.insert(
                 page_id,
                 TierPageMeta {
@@ -508,6 +531,13 @@ impl WarmColdTierManager {
 
     pub fn relocate_warm_slot(&mut self, page_id: PageId, new_slot: u64) -> Result<u64> {
         let new_offset = self.slot_byte_offset(new_slot)?;
+        if self.pages.values().any(|m| {
+            m.page_id != page_id && m.tier == TierState::WarmKv && m.slot_idx == Some(new_slot)
+        }) {
+            return Err(MugenError::InvalidConfig(format!(
+                "cannot relocate page {page_id} into already-occupied WarmKv slot {new_slot}"
+            )));
+        }
         let Some(meta) = self.pages.get_mut(&page_id) else {
             return Err(MugenError::PageNotFound(page_id));
         };
