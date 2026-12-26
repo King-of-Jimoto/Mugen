@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Unified 6-Baseline 4-Axis SOTA Benchmark Runner for Mugen v0.2 (Phase 11: Issues #64, #82-#87).
 
-Executes `mugen bench --suite sota --tokens <N> --json` (and optional live GGUF
-`mugen_llama_cli` probes when `--model` and `--mugen-llama-cli` are supplied),
-verifies F-W31..F-W36 invariants, and emits a reproducible JSON + Markdown table summary.
+Executes `mugen bench --suite sota --tokens <N> --json` (via `--mugen-bin` or
+`cargo run --release -p mugen-cli`), verifies F-W31..F-W36 invariants, and emits a
+reproducible JSON + Markdown table summary.
 """
 
 from __future__ import annotations
