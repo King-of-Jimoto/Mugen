@@ -892,11 +892,18 @@ impl BuiltinMinHashSelector {
     /// When enabled, evicted pages do not retain `PageAux.features`, `PageAux.tokens`, or
     /// `PageAux.cold_tokens` in host RAM; exact rescoring & micro-anchors fetch from `tokens.mgtok`.
     pub fn set_on_disk_backed(&mut self, enabled: bool) {
+        let was_on_disk = self.on_disk_backed;
         self.on_disk_backed = enabled;
         if enabled {
-            // Promote `DfProfile::Auto` to `CountMin256K` before clearing `aux.features` so
-            // reaching `AUTO_DF_UPGRADE_PAGE_THRESHOLD` later can never zero-wipe DF counts.
-            if self.config.df_profile == DfProfile::Auto
+            // Promote `DfProfile::Auto` to `CountMin256K` only when we can rebuild DF counts
+            // losslessly (either empty selector or populated `aux.features`). When restoring from
+            // a checkpoint (`aux.features` already stripped while `descriptors` is non-empty),
+            // preserve the restored `Compact16K` table instead of wiping it to all zeros (#159).
+            let has_restored_without_aux =
+                !self.descriptors.is_empty() && self.aux.iter().all(|a| a.features.is_empty());
+            if !was_on_disk
+                && !has_restored_without_aux
+                && self.config.df_profile == DfProfile::Auto
                 && matches!(self.df_table, DfTable::Compact16K(_))
             {
                 let mut upgraded = DfTable::from_profile(DfProfile::CountMin256K);
@@ -1718,7 +1725,18 @@ impl BuiltinMinHashSelector {
             }
         }
 
-        if !(existing_idx.is_some() && self.on_disk_backed) {
+        if existing_idx.is_some() && self.on_disk_backed {
+            // Avoid double-counting hashes already observed, while ensuring brand-new hashes
+            // introduced on re-evict do not remain at df == 0 (#160).
+            let novel_hashes: Vec<u64> = unique_hashes
+                .iter()
+                .copied()
+                .filter(|&h| self.df_table.estimate(h) == 0)
+                .collect();
+            if !novel_hashes.is_empty() {
+                self.df_table.add_page_hashes(&novel_hashes);
+            }
+        } else {
             self.df_table.add_page_hashes(&unique_hashes);
         }
 
@@ -1776,6 +1794,8 @@ impl BuiltinMinHashSelector {
             self.wides[idx] = wide;
             self.key_sketches[idx] = preserved_sketch;
             self.aux[idx] = new_aux;
+            self.wal_offsets[idx] = 0;
+            self.wal_frame_lens[idx] = 0;
             idx
         } else {
             let idx = self.descriptors.len();
@@ -2325,5 +2345,52 @@ mod tests {
             "F-B17: on_disk_backed selector must retain 0 raw token/feature payloads in RAM"
         );
         assert_eq!(sel.get_wal_location(49_999), Some((8 + 49_999 * 128, 128)));
+    }
+
+    #[test]
+    fn p0_checkpoint_restore_set_on_disk_preserves_compact_df_and_reevict_resets_wal() {
+        let mut sel = BuiltinMinHashSelector::new();
+        sel.on_page_evicted_with_text(
+            0,
+            &[101, 202, 303],
+            Some("alpha 12345"),
+            0.5,
+            TierState::WarmKv,
+            10,
+        );
+        sel.on_page_evicted_with_text(
+            1,
+            &[404, 505, 606],
+            Some("beta 67890"),
+            0.5,
+            TierState::WarmKv,
+            20,
+        );
+        sel.set_wal_location(0, 4096, 128);
+        let snap = sel.export_checkpoint_snapshot();
+
+        let mut restored =
+            BuiltinMinHashSelector::from_checkpoint_snapshot(SelectorConfig::default(), snap)
+                .expect("restore");
+        let df_before = restored.idf_weight_of_token(101);
+        assert!(df_before > 0.05);
+        restored.set_on_disk_backed(true);
+        assert_eq!(
+            restored.idf_weight_of_token(101),
+            df_before,
+            "DF table must not be zero-wiped"
+        );
+
+        // Re-evict page 0 with a new token 99999: WAL location resets and new token gets DF >= 1.
+        restored.on_page_evicted_with_text(
+            0,
+            &[99999],
+            Some("gamma 99999"),
+            0.7,
+            TierState::WarmKv,
+            30,
+        );
+        assert_eq!(restored.get_wal_location(0), None);
+        assert!(restored.idf_weight_of_token(99999) > 0.05);
     }
 }

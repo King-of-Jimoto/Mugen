@@ -269,16 +269,18 @@ impl PageBlockFile {
         aligned_page_bytes: u64,
     ) -> Result<Self> {
         validate_aligned_page_bytes(aligned_page_bytes)?;
+        let path_ref = path.as_ref();
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
-            .open(path)?;
+            .open(path_ref)?;
 
         let header = encode_page_header(&sig, aligned_page_bytes);
         file.write_all(&header)?;
-        file.sync_data()?;
+        file.sync_all()?;
+        crate::manifest::sync_parent_dir(path_ref)?;
 
         Ok(Self {
             sig,
@@ -299,7 +301,7 @@ impl PageBlockFile {
         file.seek(SeekFrom::Start(0))?;
         file.set_len(0)?;
         file.write_all(&header)?;
-        file.sync_data()?;
+        file.sync_all()?;
         Ok(Self {
             sig,
             file,
