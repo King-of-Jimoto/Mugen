@@ -203,8 +203,13 @@ pub fn evaluate_attention_kl(
     let k_pre_flat: Vec<f32> = (0..n_tokens * hd).map(|_| next_f32()).collect();
     let v_flat: Vec<f32> = (0..n_tokens * hd).map(|_| next_f32()).collect();
 
+    let n_tokens_u16 = u16::try_from(n_tokens).map_err(|_| {
+        MugenError::InvalidDimension(format!(
+            "evaluate_attention_kl seq_len ({n_tokens}) exceeds u16::MAX"
+        ))
+    })?;
     let mut k_ref = k_pre_flat.clone();
-    rope.apply_page_in_place(&mut k_ref, n_tokens as u16, 1, 0)?;
+    rope.apply_page_in_place(&mut k_ref, n_tokens_u16, 1, 0)?;
 
     let k_q_bytes = quantize_tensor(&k_pre_flat, quant)?;
     let v_q_bytes = quantize_tensor(&v_flat, quant)?;
@@ -212,7 +217,7 @@ pub fn evaluate_attention_kl(
     let mut v_hat = vec![0.0f32; v_flat.len()];
     dequantize_tensor(&k_q_bytes, k_pre_flat.len(), quant, &mut k_hat)?;
     dequantize_tensor(&v_q_bytes, v_flat.len(), quant, &mut v_hat)?;
-    rope.apply_page_in_place(&mut k_hat, n_tokens as u16, 1, 0)?;
+    rope.apply_page_in_place(&mut k_hat, n_tokens_u16, 1, 0)?;
 
     let scale = 1.0f32 / (hd as f32).sqrt();
     let logits_ref: Vec<f32> = k_ref
@@ -825,17 +830,14 @@ pub fn run_scbench_multiturn_benchmark(
                 0,
             ),
             SotaMethod::TextChunkRag => (
-                if rag_hits(&q_t1_toks, mid_a_init_pid, eval_swap_pages) {
+                if rag_hits(&q_t1_toks, mid_a_init_pid, swap_pages) {
                     1.0
                 } else {
                     0.0
                 },
-                u64::from(eval_w_swap),
+                u64::from(config.w_swap),
             ),
-            SotaMethod::MugenV02 => (
-                if mugen_t1_hit { 1.0 } else { 0.0 },
-                t5_plan.synth_tokens.len() as u64,
-            ),
+            SotaMethod::MugenV02 => (if mugen_t1_hit { 1.0 } else { 0.0 }, 0),
         };
         diag.record(r1, r1 > 0.0, true);
         turns.push(ScBenchTurnScore {
@@ -868,12 +870,12 @@ pub fn run_scbench_multiturn_benchmark(
                 0,
             ),
             SotaMethod::TextChunkRag => (
-                if rag_hits(&q_t2_toks, head_b_pid, eval_swap_pages) {
+                if rag_hits(&q_t2_toks, head_b_pid, swap_pages) {
                     1.0
                 } else {
                     0.0
                 },
-                u64::from(eval_w_swap),
+                u64::from(config.w_swap),
             ),
             SotaMethod::MugenV02 => (if mugen_t2_hit { 1.0 } else { 0.0 }, 0),
         };
@@ -908,12 +910,12 @@ pub fn run_scbench_multiturn_benchmark(
                 0,
             ),
             SotaMethod::TextChunkRag => (
-                if rag_hits(&q_t3_toks, semantic_bridge_pid, eval_swap_pages) {
+                if rag_hits(&q_t3_toks, semantic_bridge_pid, swap_pages) {
                     1.0
                 } else {
                     0.0
                 },
-                u64::from(eval_w_swap),
+                u64::from(config.w_swap),
             ),
             SotaMethod::MugenV02 => (if mugen_t3_hit { 1.0 } else { 0.0 }, 0),
         };
@@ -928,28 +930,34 @@ pub fn run_scbench_multiturn_benchmark(
         });
 
         // Turn 4: Tight 1-slot latest state override (200 supersedes 50)
-        let (r4, chrono_ok4, rep4) = match method {
-            SotaMethod::FullKv => (1.0, true, 0),
-            SotaMethod::SlidingSink => (0.0, true, 0),
+        let (r4, cand4, chrono_ok4, rep4) = match method {
+            SotaMethod::FullKv => (1.0, true, true, 0),
+            SotaMethod::SlidingSink => (0.0, false, true, 0),
             SotaMethod::IrreversibleEvict => {
                 // Locked to Turn 1's initial value (50), missing Turn 4's override (200)
-                let hit = irreversible_survivors.contains(&tail_a_override_pid)
-                    && !irreversible_survivors.contains(&mid_a_init_pid);
-                (if hit { 1.0 } else { 0.0 }, hit, 0)
+                let has_override = irreversible_survivors.contains(&tail_a_override_pid);
+                let hit = has_override && !irreversible_survivors.contains(&mid_a_init_pid);
+                (if hit { 1.0 } else { 0.0 }, has_override, hit, 0)
             }
-            SotaMethod::VolatileBlockTopk => (0.5, false, 0), // un-superseded tie ambiguity under 1-slot top-1
+            SotaMethod::VolatileBlockTopk => (0.5, true, false, 0), // un-superseded tie ambiguity under 1-slot top-1
             SotaMethod::TextChunkRag => {
                 // Earliest-ID tie-break picks mid_a_init_pid (50) instead of tail_a_override_pid (200)
                 let hit = rag_hits(&q_t4_toks, tail_a_override_pid, 1);
                 (
                     if hit { 1.0 } else { 0.0 },
                     hit,
+                    hit,
                     u64::from(config.geometry.page_tokens),
                 )
             }
-            SotaMethod::MugenV02 => (if mugen_t4_hit { 1.0 } else { 0.0 }, mugen_t4_hit, 0),
+            SotaMethod::MugenV02 => (
+                if mugen_t4_hit { 1.0 } else { 0.0 },
+                mugen_t4_hit,
+                mugen_t4_hit,
+                0,
+            ),
         };
-        diag.record(r4, r4 > 0.0 || !chrono_ok4, chrono_ok4);
+        diag.record(r4, cand4, chrono_ok4);
         turns.push(ScBenchTurnScore {
             turn: 4,
             label: "turn4_counterfactual_latest_override",

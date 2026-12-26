@@ -390,6 +390,17 @@ impl DirectKvSnapshotMeta {
                 "invalid rope_scaling_mode or reserved_flags in direct_kv.mgkv.meta".to_string(),
             ));
         }
+        if self.n_layer == 0
+            || self.n_head_kv == 0
+            || self.head_dim == 0
+            || self.head_dim % 2 != 0
+            || self.page_tokens == 0
+            || self.physical_window == 0
+        {
+            return Err(MugenError::CorruptHeader(
+                "invalid geometry or physical_window in direct_kv.mgkv.meta".to_string(),
+            ));
+        }
         for val in [
             self.rope_freq_base,
             self.rope_freq_scale,
@@ -403,6 +414,22 @@ impl DirectKvSnapshotMeta {
                     "non-finite RoPE/YaRN parameter in direct_kv.mgkv.meta".to_string(),
                 ));
             }
+        }
+        if self.rope_freq_base <= 0.0 || self.rope_freq_scale <= 0.0 {
+            return Err(MugenError::CorruptHeader(
+                "rope_freq_base and rope_freq_scale must be > 0 in direct_kv.mgkv.meta".to_string(),
+            ));
+        }
+        if self.rope_scaling_mode == 2
+            && (self.yarn_orig_ctx == 0
+                || !(0.0..=1.0).contains(&self.yarn_ext_factor)
+                || self.yarn_attn_factor <= 0.0
+                || self.yarn_beta_slow <= 0.0
+                || self.yarn_beta_fast <= self.yarn_beta_slow)
+        {
+            return Err(MugenError::CorruptHeader(
+                "invalid YaRN parameters in direct_kv.mgkv.meta".to_string(),
+            ));
         }
         let sum = self
             .pinned_count

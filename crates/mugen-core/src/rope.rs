@@ -40,9 +40,9 @@ impl YarnConfig {
                 "yarn.factor must be finite and > 0.0".into(),
             ));
         }
-        if !self.ext_factor.is_finite() || self.ext_factor < 0.0 {
+        if !self.ext_factor.is_finite() || !(0.0..=1.0).contains(&self.ext_factor) {
             return Err(MugenError::InvalidConfig(
-                "yarn.ext_factor must be finite and >= 0.0".into(),
+                "yarn.ext_factor must be finite and within [0.0, 1.0]".into(),
             ));
         }
         if !self.attn_factor.is_finite() || self.attn_factor <= 0.0 {

@@ -206,7 +206,7 @@ impl<S: RollupSummarizer> RollupEngine<S> {
             summarizer,
             level_pages: vec![Vec::new()],
             pending_windows: vec![Vec::new()],
-            next_meta_id: 1_000_000_000,
+            next_meta_id: (1u64 << 63) | 1,
         })
     }
 

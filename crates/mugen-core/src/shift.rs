@@ -209,6 +209,12 @@ impl Zone2ShiftEngine {
         self.zone2_base_slot
     }
 
+    /// Updates the dynamic physical start slot of Zone 2 (e.g. when Elastic Direct-Borrow
+    /// shifts `active_zone2_start()` while the ring is empty or relocated).
+    pub fn set_zone2_base_slot(&mut self, new_base: PhysicalSlot) {
+        self.zone2_base_slot = new_base;
+    }
+
     #[must_use]
     pub fn rope_freq_scale(&self) -> f32 {
         self.rope_freq_scale
