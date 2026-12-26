@@ -30,7 +30,10 @@ import math
 import os
 from pathlib import Path
 import re
-import resource
+try:
+    import resource
+except ImportError:  # Windows does not provide stdlib `resource`
+    resource = None
 import subprocess
 import sys
 import tempfile
@@ -92,6 +95,8 @@ def _ru_maxrss_to_mib(ru_maxrss: int, platform: str | None = None) -> float:
 
 
 def get_peak_child_rss_mib() -> float:
+    if resource is None:
+        return 0.0
     return _ru_maxrss_to_mib(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
 
 
@@ -199,7 +204,7 @@ def build_expected_meta(args: argparse.Namespace, approximate: bool) -> dict[str
         "rope_scaling": str(args.rope_scaling),
         "yarn_factor": float(args.yarn_factor) if args.rope_scaling == "yarn" else None,
         "yarn_orig_ctx": int(args.yarn_orig_ctx) if args.rope_scaling == "yarn" else None,
-        "kv_cache_type": DEFAULT_KV_CACHE_TYPE,
+        "kv_cache_type": str(getattr(args, "kv_cache_type", DEFAULT_KV_CACHE_TYPE)),
         "token_count_approximate": bool(approximate),
     }
 
@@ -394,9 +399,9 @@ def run_llama(args: argparse.Namespace, prompt: str, checkpoint: int) -> tuple[s
         "-c",
         str(max(args.ctx_size, checkpoint + args.predict + 512)),
         "-ctk",
-        DEFAULT_KV_CACHE_TYPE,
+        str(getattr(args, "kv_cache_type", DEFAULT_KV_CACHE_TYPE)),
         "-ctv",
-        DEFAULT_KV_CACHE_TYPE,
+        str(getattr(args, "kv_cache_type", DEFAULT_KV_CACHE_TYPE)),
         "--temp",
         "0",
         "-n",
@@ -539,6 +544,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--yarn-factor", type=float, default=2.0)
     parser.add_argument("--yarn-orig-ctx", type=int, default=262144)
     parser.add_argument("--ctx-size", type=int, default=524288)
+    parser.add_argument(
+        "--kv-cache-type",
+        default=DEFAULT_KV_CACHE_TYPE,
+        help=f"llama.cpp KV cache quantization type for -ctk/-ctv (default: {DEFAULT_KV_CACHE_TYPE})",
+    )
     parser.add_argument("--predict", type=int, default=64)
     parser.add_argument("--gpu-layers", type=int, default=99)
     parser.add_argument("--timeout", type=int, default=7200, help="per-run seconds")
@@ -606,7 +616,7 @@ def main(argv: list[str] | None = None) -> int:
                 "approx_input_tokens": approx_toks,
                 "rope_scaling": args.rope_scaling,
                 "yarn_factor": args.yarn_factor if args.rope_scaling == "yarn" else None,
-                "kv_cache_type": DEFAULT_KV_CACHE_TYPE,
+                "kv_cache_type": str(args.kv_cache_type),
                 "token_count_approximate": approximate,
                 **telemetry,
             }

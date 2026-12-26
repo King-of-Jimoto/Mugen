@@ -237,6 +237,13 @@ def main(argv: list[str] | None = None) -> int:
         "llama-3.1-8b": args.llama_gguf,
         "lfm3-hybrid": args.lfm3_gguf,
     }
+    if not any(mapping.values()):
+        print(
+            "error: at least one of --qwen-gguf, --llama-gguf, or --lfm3-gguf is required unless --dry-run",
+            file=sys.stderr,
+        )
+        return 2
+
     results = []
     for prof in PROFILES:
         mpath = mapping.get(prof.family_id, "")
